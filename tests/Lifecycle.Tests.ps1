@@ -15,7 +15,7 @@ BeforeAll {
         $identity=@{ApplicationId='probe';TargetId=$TargetId;ExpectedRuntimeAccount='example\probe-service';RuntimeEnvironment='Staging'}
         $pool=@{Name=$init.ApplicationPoolName;AutoStart=$false;State='Stopped';ManagedRuntimeVersion='';
             ManagedPipelineMode='Integrated';Enable32BitAppOnWin64=$false;
-            ProcessModel=@{IdentityType='ApplicationPoolIdentity';UserName='';MaxProcesses=1;LoadUserProfile=$true};
+            ProcessModel=@{IdentityType='ApplicationPoolIdentity';UserName='';MaxProcesses=1;LoadUserProfile=$true;manualGroupMembership=$false;LogonType='LogonBatch'};
             Recycling=@{DisallowOverlappingRotation=$true}}
         $directory=@{Path='/';PhysicalPath=$layout.application}
         $app=@{Path='/';ApplicationPoolName=$pool.Name;VirtualDirectories=@{'/'=$directory}}
@@ -47,6 +47,7 @@ BeforeAll {
         Mock Get-ClcIisState -ModuleName Clc.Deployment { $global:ClcTestLifecycle.iis.Clone() }
         Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment {
             if ($Account -ieq 'example\probe-service') { return 'S-1-5-21-1-2-3-42' }
+            if ($Account -ieq 'IIS APPPOOL\Probe.Dev') { return 'S-1-5-82-1-2-3-4-5' }
             return 'S-1-5-21-1-2-3-43'
         }
         Mock Assert-ClcRuntimeIdentity -ModuleName Clc.Deployment {}
@@ -246,12 +247,13 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
     }
 
     It 'rejects mismatched identity, TLS, runtime access, environment, or application path' -ForEach @(
-        @{Case='Account';Code='Clc.RuntimeIdentity'},@{Case='TLS';Code='Clc.HttpsBinding'},
+        @{Case='Account';Code='Clc.RuntimeIdentity'},@{Case='PoolGroups';Code='Clc.RuntimeIdentity'},@{Case='TLS';Code='Clc.HttpsBinding'},
         @{Case='ACL';Code='Clc.RuntimeAccess'},@{Case='Environment';Code='Clc.IisEnvironment'},@{Case='Path';Code='Clc.TargetMismatch'}
     ) {
         Initialize-TestTarget $fixture
         switch ($Case) {
             Account { $fixture.pool.ProcessModel.UserName='wrong\synthetic-account' }
+            PoolGroups { $fixture.pool.ProcessModel.manualGroupMembership=$null }
             TLS { $fixture.site.Bindings[1].SslFlags=2 }
             ACL { $fixture.acl=$false }
             Environment { $fixture.environment=$false }
@@ -279,6 +281,22 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         (Test-ClcDeploymentHost @identity).findings.code | Should -Contain 'Clc.RuntimeAccess'
         Should -Invoke Assert-ClcApplicationAcl -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
             $Path -eq $global:ClcTestLifecycle.layout.application -and $RuntimeSid -eq 'S-1-5-21-1-2-3-42'
+        }
+    }
+
+    It 'checks key ACLs with the pool SID and the configured IIS_IUSRS membership' {
+        Initialize-TestTarget $fixture
+        (Test-ClcDeploymentHost @identity).ready | Should -BeTrue
+        Should -Invoke Assert-ClcKeyAccess -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
+            $Kind -eq 'File' -and ($WorkerGroups -join ',') -eq 'S-1-5-82-1-2-3-4-5,S-1-5-32-568,S-1-5-3'
+        }
+        $context=& (Get-Module Clc.Deployment) { param($inputs) Open-ClcHostContext @inputs } $identity
+        $fixture.pool.ProcessModel.manualGroupMembership=$true
+        { Invoke-TestPrivate Assert-ClcEffectContext @($context) } | Should -Throw -ErrorId 'Clc.IisSettings*'
+        $fixture.pool.ProcessModel.LogonType=1 # IIS schema value for LogonService
+        (Test-ClcDeploymentHost @identity).ready | Should -BeTrue
+        Should -Invoke Assert-ClcKeyAccess -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
+            $Kind -eq 'File' -and ($WorkerGroups -join ',') -eq 'S-1-5-82-1-2-3-4-5,S-1-5-6'
         }
     }
 }

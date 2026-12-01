@@ -28,9 +28,10 @@ function Assert-ClcEffectContext {
         if ($resources.site.Id -ne $Context.siteId -or -not (Test-ClcIisPoolSettings $resources.pool) -or
             $resources.pool.ProcessModel.IdentityType.ToString() -cne 'SpecificUser' -or
             (Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne $Context.runtimeSid -or
+            ((Get-ClcIisWorkerGroups $resources.pool) -join ',') -cne ($Context.workerGroups -join ',') -or
             $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature -or
             -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig)) {
-            Stop-ClcError Clc.IisSettings 'The site, pool, runtime account or HTTPS binding changed during deployment.'
+            Stop-ClcError Clc.IisSettings 'The site, pool, worker identity or group settings, or HTTPS binding changed during deployment.'
         }
     } finally { $manager.Dispose() }
     foreach ($name in $script:ClcHostDirectories) {
@@ -40,7 +41,7 @@ function Assert-ClcEffectContext {
     foreach ($path in @($Context.layout.root,$Context.layout.deployment)) {
         Assert-ClcRuntimeAccess $path $Context.runtimeSid Protected
     }
-    Assert-ClcSafeDescendants $Context.layout.keys -KeyRuntimeSid $Context.runtimeSid
+    Assert-ClcSafeDescendants $Context.layout.keys -KeyRuntimeSid $Context.runtimeSid -WorkerGroups $Context.workerGroups
     $file=$Context.configurationFile
     Assert-ClcRuntimeAccess $Context.layout.config $Context.runtimeSid Read
     Assert-ClcRuntimeAccess $Context.layout.logs $Context.runtimeSid Write

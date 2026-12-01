@@ -27,8 +27,8 @@ function Get-ClcSecurityObservation {
 }
 
 function Get-ClcEffectiveAccess {
-    param([byte[]] $Descriptor, [string] $Sid)
-    try { return [long][Clc.Host.Native]::AccessBounded($Descriptor,$Sid,($Sid -ceq (Get-ClcCallerSid))) }
+    param([byte[]] $Descriptor, [string] $Sid, [string[]] $WorkerGroups=@())
+    try { return [long][Clc.Host.Native]::AccessBounded($Descriptor,$Sid,($Sid -ceq (Get-ClcCallerSid)),$WorkerGroups) }
     catch { Stop-ClcError Clc.HostPreflightFailed }
 }
 

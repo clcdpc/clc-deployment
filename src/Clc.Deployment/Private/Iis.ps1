@@ -121,6 +121,22 @@ function Test-ClcIisPoolSettings {
         $Pool.ProcessModel.LoadUserProfile -and $Pool.Recycling.DisallowOverlappingRotation
 }
 
+function Get-ClcIisWorkerGroups {
+    param($Pool)
+    $poolSid=Resolve-ClcRuntimeSid ('IIS APPPOOL\'+$Pool.Name)
+    $manual=$Pool.ProcessModel['manualGroupMembership']
+    if ($poolSid -notlike 'S-1-5-82-*' -or $manual -isnot [bool]) {
+        Stop-ClcError Clc.RuntimeIdentity 'Verify the IIS pool identity and its manualGroupMembership setting.'
+    }
+    $poolSid
+    if (-not $manual) { 'S-1-5-32-568' } # IIS adds IIS_IUSRS to the worker token.
+    switch ([string]$Pool.ProcessModel['logonType']) {
+        { $_ -in 'LogonBatch','0' }   { 'S-1-5-3' }
+        { $_ -in 'LogonService','1' } { 'S-1-5-6' }
+        default      { Stop-ClcError Clc.RuntimeIdentity 'Verify the batch or service logon type on the IIS pool.' }
+    }
+}
+
 function Add-ClcIisResources {
     param($Manager,$Target)
     $resources=Get-ClcIisResources $Manager $Target

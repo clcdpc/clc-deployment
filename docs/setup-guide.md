@@ -36,7 +36,9 @@ The administrator provides the application dependencies and operational settings
 
 Grant the runtime account only its required access. Provision existing Data Protection material and permissions if the application requires it. Keep configuration and credentials on the server. The application owns their format and the readiness response.
 
-On `Keys`, apply Modify to **this folder, subfolders and files** for the pool account. Each existing subdirectory must let the account list, traverse and create files. New files must inherit enough access to write a temporary key, rename it and read it later. Rename requires Delete on the new file or Delete subfolders and files on its parent. Existing administrator-provisioned keys need only effective Read for the pool account. A protected file ACL can grant that read access directly or through group membership.
+On `Keys`, grant the pool account Modify on **this folder, subfolders and files** for the usual setup. Each existing subdirectory must let the worker list, traverse and create files. The worker writes a new key through the handle returned at creation. The inherited file ACL can be read-only when the parent permits Delete subfolders and files for the rename. Delete on the new file also permits the rename.
+
+Existing administrator-provisioned keys need effective Read. Protected files can grant it directly or through a group, and List folder on the parent supplies Read attributes. Key preflight includes the pool SID (`IIS APPPOOL\<pool name>`), the configured Batch or Service logon group, and the `IIS_IUSRS` group IIS adds when `manualGroupMembership` is false. Both allow and deny entries for those groups apply.
 
 If preflight reports `Clc.KeyStoreAccess`, inspect the named location in Advanced Security Settings. Check the owner, Effective Access for the configured pool account, deny entries and the **Applies to** scope on its parent. Correct the specific entry or inheritance scope and rerun host validation. Keep writable trustees limited to Administrators, SYSTEM, the runtime account and applicable Creator Owner entries. Preserve existing key material.
 

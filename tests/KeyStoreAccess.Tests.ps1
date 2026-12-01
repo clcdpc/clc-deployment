@@ -7,8 +7,11 @@ BeforeAll {
         $acl.SetSecurityDescriptorSddlForm("D:P$Aces",[Security.AccessControl.AccessControlSections]::Access)
         [IO.FileSystemAclExtensions]::SetAccessControl($item,$acl)
     }
-    function Assert-FixtureKeyStore($Root,$Sid) {
-        & (Get-Module Clc.Deployment) { param($Path,$Account) Assert-ClcSafeDescendants $Path -KeyRuntimeSid $Account } $Root $Sid
+    function Assert-FixtureKeyStore($Root,$Sid,[string[]]$WorkerGroups=@()) {
+        & (Get-Module Clc.Deployment) {
+            param($Path,$Account,$Groups)
+            Assert-ClcSafeDescendants $Path -KeyRuntimeSid $Account -WorkerGroups $Groups
+        } $Root $Sid $WorkerGroups
     }
 }
 
@@ -43,6 +46,49 @@ Describe 'Key-store preflight with NTFS ACLs and Windows Authz for the current t
         (Get-Acl -LiteralPath $key).AreAccessRulesProtected | Should -BeTrue
         Assert-FixtureKeyStore $root $sid
     }
+    It 'reads a protected file whose parent supplies Read Attributes' {
+        [IO.File]::WriteAllBytes($key,[byte[]]@(42))
+        Set-FixtureDacl $key "(A;;0x120009;;;$sid)"
+        Assert-FixtureKeyStore $root $sid
+        [IO.File]::ReadAllBytes($key) | Should -Be 42
+    }
+    It 'applies an injected pool SID to <Location> for both allow and deny' -ForEach @(
+        @{Location='existing file'},@{Location='future file'}
+    ) {
+        $poolSid='S-1-5-82-1-2-3-4-5'
+        $groups=@($poolSid,'S-1-5-32-568')
+        if ($Location -eq 'existing file') {
+            $path=$key
+            # The observing process can inspect metadata. Only the modeled pool SID can read data.
+            Set-FixtureDacl $path "(A;;0x120088;;;$sid)(A;;FR;;;$poolSid)"
+        } else {
+            $path=$nested
+            Set-FixtureDacl $key "(A;;FR;;;$sid)"
+            Set-FixtureDacl $path "(A;;FA;;;$sid)(A;OIIO;FR;;;$poolSid)"
+        }
+        { Assert-FixtureKeyStore $root $sid } | Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage "*'$path'*"
+        Assert-FixtureKeyStore $root $sid $groups
+        if ($Location -eq 'existing file') {
+            Set-FixtureDacl $path "(D;;0x1;;;$poolSid)(A;;FR;;;$sid)"
+        } else {
+            Set-FixtureDacl $path "(D;OIIO;0x1;;;$poolSid)(A;OICI;0x1301bf;;;$sid)"
+        }
+        Assert-FixtureKeyStore $root $sid
+        { Assert-FixtureKeyStore $root $sid $groups } | Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage "*'$path'*"
+    }
+    It 'evaluates a batch deny and service allow using the configured worker logon' {
+        $poolSid='S-1-5-82-1-2-3-4-5'
+        Set-FixtureDacl $key "(D;;0x1;;;S-1-5-3)(D;;0x1;;;IU)(D;;0x1;;;NU)(A;;0x120088;;;$sid)(A;;FR;;;S-1-5-6)"
+        Assert-FixtureKeyStore $root $sid @($poolSid,'S-1-5-32-568','S-1-5-6')
+        { Assert-FixtureKeyStore $root $sid @($poolSid,'S-1-5-32-568','S-1-5-3') } |
+            Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage "*'$key'*"
+    }
+    It 'honors an IIS_IUSRS deny inherited by a future key' {
+        Set-FixtureDacl $key "(A;;FR;;;$sid)"
+        Set-FixtureDacl $nested "(D;OIIO;0x1;;;S-1-5-32-568)(A;OICI;0x1301bf;;;$sid)"
+        { Assert-FixtureKeyStore $root $sid @('S-1-5-82-1-2-3-4-5','S-1-5-32-568','S-1-5-3') } |
+            Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage "*'$nested'*"
+    }
     It 'identifies a protected file with <Reason>' -ForEach @(
         @{Reason='no effective data read';Aces='(A;;0x120088;;;WD)'}
         @{Reason='explicit group deny of data read';Aces='(D;;0x1;;;WD)(A;;FR;;;WD)'}
@@ -61,7 +107,7 @@ Describe 'Key-store preflight with NTFS ACLs and Windows Authz for the current t
     It 'rejects <Location> where <Reason>' -ForEach @(
         @{Location='root';Reason='allow applies only to the directory';Child=''}
         @{Location='nested';Reason='only directories inherit';Child='(A;CIIO;0x1301bf;;;{0})'}
-        @{Location='nested';Reason='child write is denied';Child='(D;OIIO;0x2;;;WD)(A;OIIO;0x1301bf;;;{0})'}
+        @{Location='nested';Reason='child data read is denied';Child='(D;OIIO;0x1;;;WD)(A;OIIO;0x1301bf;;;{0})'}
         @{Location='root';Reason='new files cannot be renamed';Child='(A;OIIO;FRFW;;;{0})'}
     ) {
         $path=if ($Location -eq 'root') { $root } else { $nested }
@@ -69,15 +115,19 @@ Describe 'Key-store preflight with NTFS ACLs and Windows Authz for the current t
         Set-FixtureDacl $path ($inheritance+"(A;;0x1301bf;;;$sid)")
         { Assert-FixtureKeyStore $root $sid } | Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage "*'$path'*"
     }
-    It 'accepts minimal nested directory rights, parent delete-child and file-only Creator Owner inheritance' {
+    It 'publishes and reads a key with <Rename> and no inherited write grant' -ForEach @(
+        @{Rename='file Delete';DirectoryMask='0x100023';ChildMask='FRSD'}
+        @{Rename='parent DeleteChild';DirectoryMask='0x100063';ChildMask='FR'}
+    ) {
         Set-FixtureDacl $key "(A;;FR;;;$sid)"
-        Set-FixtureDacl $nested "(A;;0x100063;;;$sid)(A;OIIONP;FRFW;;;CO)"
+        Set-FixtureDacl $nested "(A;;$DirectoryMask;;;$sid)(A;OIIONP;$ChildMask;;;CO)"
         Assert-FixtureKeyStore $root $sid
         $temp=Join-Path $nested 'new.tmp'
         $published=Join-Path $nested 'new.xml'
-        [IO.File]::OpenWrite($temp).Dispose()
+        $stream=[IO.File]::OpenWrite($temp)
+        try { $stream.WriteByte(42) } finally { $stream.Dispose() }
         [IO.File]::Move($temp,$published)
-        [IO.File]::OpenRead($published).Dispose()
+        [IO.File]::ReadAllBytes($published) | Should -Be 42
     }
     It 'checks the directory policy even after caching the same descriptor for file read' {
         Set-FixtureDacl $key "(A;;FR;;;$sid)"
