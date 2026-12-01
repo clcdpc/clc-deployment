@@ -23,7 +23,7 @@ function Invoke-ClcIisDeployment {
         Stop-ClcError Clc.ReleaseMismatch 'Stable release tags require the Production runtime environment.'
     }
     $handles=[Collections.Generic.List[IDisposable]]::new()
-    $lock=$null; $attempt=$null; $committed=$false; $iisEffects=$false
+    $lock=$null; $attempt=$null; $pending=$false; $iisEffects=$false
     try {
         $facts=Get-ClcPathObservation $ArchivePath $handles
         $archive=Open-ClcReadFile $ArchivePath $facts $handles
@@ -50,20 +50,24 @@ function Invoke-ClcIisDeployment {
 
         $reference=@{attemptId=[guid]::NewGuid().ToString('D');tag=$tag.tag;archiveSha256=$package.archiveSha256;manifestSha256=$package.manifestSha256}
         $paths=Get-ClcAttemptPaths $layout $reference.attemptId
+        Assert-ClcDeploymentPaths $layout $paths $previousFiles $manifest.files
+        $candidateSize=Get-ClcPayloadFootprint $manifest.files
+        $stageVolume=Get-ClcVolumeCapacity $layout.deployment
+        Assert-ClcFreeSpace $stageVolume $candidateSize.bytes
         $attempt=[ordered]@{schemaVersion=1;recordKind='attempt';applicationId=$ApplicationId;targetId=$TargetId;
             release=$reference;previous=$(if ($null -ne $context.state.current) {$context.state.current.release});
             phase='Preparing';backupVerified=$false;helper=$null;reason=$null;errorCode=$null;
             startedUtc=(Get-ClcUtc);toolkitVersion=(Get-ClcToolkitVersion)}
-        $context.state.pending=$reference
-        $context.state.highWater=$reference
-        Write-ClcLocalRecord $layout.state $context.state -Replace
-        $committed=$true
         New-ClcHostDirectory $paths.root
         Write-ClcLocalRecord $paths.journal $attempt
         Write-ClcLocalBytes $paths.manifest $package.manifestBytes
+        $context.state.pending=$reference
+        $context.state.highWater=$reference
+        Write-ClcAttemptState $context $reference ([ref]$pending)
         Expand-ClcApplication $archive $manifest $paths.stage
         $configuration=Invoke-ClcApplicationValidation $context $attempt $paths $manifest $paths.stage
 
+        Assert-ClcReplacementCapacity $layout (Get-ClcPayloadFootprint $previousFiles) $candidateSize
         $attempt.phase='Stopping'
         Write-ClcLocalRecord $paths.journal $attempt -Replace
         $iisEffects=$true
@@ -89,11 +93,10 @@ function Invoke-ClcIisDeployment {
         Write-ClcLocalRecord $paths.journal $attempt -Replace
         $context.state.current=New-ClcCurrent $reference $configuration
         $context.state.pending=$null
-        Write-ClcLocalRecord $layout.state $context.state -Replace
-        $committed=$false
+        Write-ClcAttemptState $context $reference ([ref]$pending)
         return New-ClcDeploymentResult 'Deployed' $context $reference $paths $iis $manifest.releaseId
     } catch {
-        if ($committed) { Stop-ClcFailedAttempt $_ $context $attempt $paths $iisEffects }
+        if ($pending) { Stop-ClcFailedAttempt $_ $context $attempt $paths $iisEffects }
         $finding=Get-ClcSafeFinding $_
         Stop-ClcError $finding.code $finding.message
     } finally {

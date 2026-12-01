@@ -91,8 +91,7 @@ function Restore-ClcIisDeployment {
         $attempt.phase='Restored'
         Write-ClcLocalRecord $paths.journal $attempt -Replace
         $context.state.pending=$null
-        Write-ClcLocalRecord $layout.state $context.state -Replace
-        $recovering=$false
+        Write-ClcAttemptState $context $reference ([ref]$recovering)
         return New-ClcDeploymentResult $status $context $reference $paths $iis $releaseId
     } catch {
         if ($recovering) { Stop-ClcFailedAttempt $_ $context $attempt $paths $iisEffects }

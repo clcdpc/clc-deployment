@@ -122,7 +122,7 @@ BeforeAll {
     }
 
     function New-LifecycleRelease {
-        param($Fixture,[int] $Sequence,[string] $ApplicationId='probe',[string] $ReleaseId,[string] $Tag)
+        param($Fixture,[int] $Sequence,[string] $ApplicationId='probe',[string] $ReleaseId,[string] $Tag,[string] $ExtraPath)
         if (-not $Tag) { $Tag='v1.0.0-dev.'+$Sequence }
         $build=Join-Path $Fixture.parent ('build-'+[guid]::NewGuid().ToString('N'))
         $inputs=New-TestPublish $build
@@ -132,6 +132,11 @@ BeforeAll {
         $metadata.releaseId=if ($ReleaseId) {$ReleaseId} else {$Tag.Replace('.','-')}
         Write-TestJson $inputs.MetadataPath $metadata
         [IO.File]::WriteAllText((Join-Path $inputs.PublishRoot 'Probe.dll'),('synthetic release '+$Sequence))
+        if ($ExtraPath) {
+            $extra=Join-Path $inputs.PublishRoot $ExtraPath
+            $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($extra))
+            [IO.File]::WriteAllBytes($extra,[Security.Cryptography.RandomNumberGenerator]::GetBytes(4096))
+        }
         $package=New-ClcRelease @inputs
         $parameters=$Fixture.identity.Clone()
         $parameters.ArchivePath=$package.archivePath
@@ -338,6 +343,205 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         [IO.File]::Exists($fixture.layout.lock) | Should -BeFalse
         $fixture.operations.Count | Should -Be 0
         (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+    }
+
+    It 'keeps recovery evidence consistent across the <Fault> boundary' -Tag Transaction -ForEach @(
+        @{Fault='directory'},@{Fault='journal'},@{Fault='manifest'},@{Fault='before publish'},
+        @{Fault='during publish'},@{Fault='published then threw'},@{Fault='after publish'}
+    ) {
+        $deploy=New-LifecycleRelease $fixture 1
+        $fixture.fault=$Fault
+        $original=(Get-FileHash $fixture.layout.state).Hash
+        Mock New-ClcHostDirectory -ModuleName Clc.Deployment -ParameterFilter {
+            $global:ClcTestLifecycle.fault -eq 'directory' -and $Path -like '*\attempt-*'
+        } { throw 'injected directory failure' }
+        Mock Write-ClcLocalBytes -ModuleName Clc.Deployment -ParameterFilter {
+            ($global:ClcTestLifecycle.fault -eq 'journal' -and $Path -like '*\attempt.json') -or
+            ($global:ClcTestLifecycle.fault -eq 'manifest' -and $Path -like '*\manifest.json') -or
+            ($global:ClcTestLifecycle.fault -eq 'before publish' -and $Path -eq $global:ClcTestLifecycle.layout.state)
+        } { throw 'injected write failure' }
+        Mock Set-ClcManagedOwner -ModuleName Clc.Deployment -ParameterFilter {
+            $global:ClcTestLifecycle.fault -eq 'during publish' -and
+                [IO.Path]::GetDirectoryName($Path) -eq $global:ClcTestLifecycle.layout.deployment
+        } { throw 'injected pre-rename failure' }
+        Mock Write-ClcLocalBytes -ModuleName Clc.Deployment -ParameterFilter {
+            $global:ClcTestLifecycle.fault -eq 'published then threw' -and $Path -eq $global:ClcTestLifecycle.layout.state
+        } {
+            $temp=$Path+'.published'
+            [IO.File]::WriteAllBytes($temp,$Bytes)
+            [IO.File]::Move($temp,$Path,$true)
+            throw 'injected post-rename failure'
+        }
+        Mock Expand-ClcApplication -ModuleName Clc.Deployment -ParameterFilter {
+            $global:ClcTestLifecycle.fault -eq 'after publish'
+        } { throw 'injected interruption before extraction' }
+
+        { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.OperationFailed*'
+        $fixture.operations.Count | Should -Be 0
+        Should -Invoke Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -Times 0 -Exactly
+        $fixture.fault=''
+        $state=Get-LifecycleState $fixture
+        if ($Fault -in @('published then threw','after publish')) {
+            $attempt=Get-UnresolvedAttempt $fixture
+            $state.highWater.attemptId | Should -BeExactly $attempt.id
+            $journal=Get-Content (Join-Path $attempt.root 'attempt.json') -Raw | ConvertFrom-Json
+            $journal.phase | Should -BeExactly 'Preparing'
+            $journal.errorCode | Should -BeExactly 'Clc.OperationFailed'
+            $journal.release.attemptId | Should -BeExactly $attempt.id
+            (Get-FileHash (Join-Path $attempt.root 'manifest.json')).Hash.ToLowerInvariant() | Should -BeExactly $state.pending.manifestSha256
+            (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'preparing').status | Should -Be 'RestoredEmpty'
+            (Get-LifecycleState $fixture).highWater.attemptId | Should -BeExactly $attempt.id
+        } else {
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $original
+            (Invoke-ClcIisDeployment @deploy).status | Should -Be 'Deployed'
+        }
+    }
+
+    It 'preserves the commissioned site when the final <Operation> state rename reports an error' -Tag Transaction -ForEach @(
+        @{Operation='deploy'},@{Operation='restore'}
+    ) {
+        $deploy=New-LifecycleRelease $fixture 1
+        $null=Invoke-ClcIisDeployment @deploy
+        $upgrade=New-LifecycleRelease $fixture 2
+        if ($Operation -eq 'restore') {
+            $fixture.health=$false
+            { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+            $attempt=Get-UnresolvedAttempt $fixture
+            $fixture.health=$true
+        }
+        Mock Write-ClcLocalBytes -ModuleName Clc.Deployment -ParameterFilter {
+            $Path -eq $global:ClcTestLifecycle.layout.state -and
+                $null -eq ([Text.Encoding]::UTF8.GetString($Bytes) | ConvertFrom-Json).pending
+        } {
+            $temp=$Path+'.published'
+            [IO.File]::WriteAllBytes($temp,$Bytes)
+            [IO.File]::Move($temp,$Path,$true)
+            throw 'injected post-rename failure'
+        }
+        if ($Operation -eq 'deploy') {
+            { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.OperationFailed*'
+            $expected=$upgrade.ReleaseTag
+        } else {
+            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'final-state' } | Should -Throw -ErrorId 'Clc.OperationFailed*'
+            $expected=$deploy.ReleaseTag
+        }
+        $state=Get-LifecycleState $fixture
+        $state.pending | Should -BeNullOrEmpty
+        $state.current.release.tag | Should -BeExactly $expected
+        $fixture.iis.siteState | Should -Be 'Started'
+        $fixture.iis.poolAutoStart | Should -BeTrue
+        $fixture.iis.siteAutoStart | Should -BeTrue
+    }
+
+    It 'admits first-install payloads through exactly the future backup boundary' -Tag Transaction {
+        $paths=Invoke-TestPrivate Get-ClcAttemptPaths @($fixture.layout,[guid]::NewGuid().ToString('D'))
+        $leaf='x'*(239-$paths.backup.Length)
+        (Join-Path $paths.backup $leaf).Length | Should -Be 240
+        (Join-Path $paths.stage ($leaf+'x')).Length | Should -Be 240
+        $original=(Get-FileHash $fixture.layout.state).Hash
+        $tooLong=New-LifecycleRelease $fixture 1 -ExtraPath ($leaf+'x')
+        { Invoke-ClcIisDeployment @tooLong } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+        (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $original
+        $fixture.operations.Count | Should -Be 0
+        $fits=New-LifecycleRelease $fixture 1 -ExtraPath $leaf
+        $null=Invoke-ClcIisDeployment @fits
+        $upgrade=New-LifecycleRelease $fixture 2
+        $result=Invoke-ClcIisDeployment @upgrade
+        (Get-Item -LiteralPath (Join-Path $result.retainedPath "backup\$leaf")).Length | Should -Be 4096
+    }
+
+    It 'rejects insufficient <Phase> space before an IIS change' -Tag Transaction -ForEach @(
+        @{Phase='staging'},@{Phase='replacement'}
+    ) {
+        $first=New-LifecycleRelease $fixture 1
+        $null=Invoke-ClcIisDeployment @first
+        $second=New-LifecycleRelease $fixture 2
+        $original=(Get-FileHash $fixture.layout.state).Hash
+        $fixture.operations.Clear()
+        $fixture.lowStage=$Phase -eq 'staging'
+        Mock Get-ClcVolumeCapacity -ModuleName Clc.Deployment {
+            $low=$global:ClcTestLifecycle.lowStage -or $Path -eq $global:ClcTestLifecycle.layout.application
+            @{id='disk';root='C:\';available=$(if ($low) { 16MB } else { 1GB })}
+        }
+        { Invoke-ClcIisDeployment @second } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
+        $fixture.operations.Count | Should -Be 0
+        $fixture.iis.siteState | Should -Be 'Started'
+        $fixture.iis.siteAutoStart | Should -BeTrue
+        if ($Phase -eq 'staging') {
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $original
+        } else {
+            $attempt=Get-UnresolvedAttempt $fixture
+            (Get-Content (Join-Path $attempt.root 'attempt.json') -Raw | ConvertFrom-Json).phase | Should -Be 'Preparing'
+            (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'capacity').status | Should -Be 'RestoredPrevious'
+        }
+    }
+
+    It 'charges backup, both work files and live installation and restore space to their destination volumes' -Tag Transaction {
+        $previous=@{bytes=200L;largest=50L}
+        $candidate=@{bytes=300L;largest=70L}
+        $fixture.workSpace=@{id='work';root='W:\';available=16MB+320L}
+        $fixture.liveSpace=@{id='live';root='L:\';available=16MB+500L}
+        Mock Get-ClcVolumeCapacity -ModuleName Clc.Deployment {
+            if ($Path -eq $global:ClcTestLifecycle.layout.deployment) { return $global:ClcTestLifecycle.workSpace.Clone() }
+            return $global:ClcTestLifecycle.liveSpace.Clone()
+        }
+        $check={ Invoke-TestPrivate Assert-ClcReplacementCapacity @($fixture.layout,$previous,$candidate) }
+        & $check
+        $fixture.workSpace.available--
+        { & $check } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
+        $fixture.workSpace.available=1GB
+        $fixture.liveSpace.available--
+        { & $check } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
+        $fixture.liveSpace.id='work'
+        $fixture.liveSpace.available=16MB+819L
+        { & $check } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
+        $fixture.liveSpace.available++
+        & $check
+    }
+
+    It 'recovers a mixed live tree above the single-release <Limit> limit' -Tag Transaction -ForEach @(
+        @{Limit='Entries'},@{Limit='Expanded'}
+    ) {
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath 'prior\old.bin'
+        $null=Invoke-ClcIisDeployment @first
+        $previous=Get-TestTreeHashes $fixture.layout.application
+        $second=New-LifecycleRelease $fixture 2 -ExtraPath 'next\new.bin'
+        $fixture.interrupt=$true
+        Mock Assert-ClcPayloadUnchanged -ModuleName Clc.Deployment -ParameterFilter {
+            $global:ClcTestLifecycle.interrupt -and $Path -like '*\prior\old.bin'
+        } { throw 'injected interruption before old-file removal' }
+        { Invoke-ClcIisDeployment @second } | Should -Throw -ErrorId 'Clc.OperationFailed*'
+        $fixture.interrupt=$false
+        $attempt=Get-UnresolvedAttempt $fixture
+        $module=Get-Module Clc.Deployment
+        $limits=& $module { $script:ClcLimits }
+        $original=$limits[$Limit]
+        try {
+            # Each verified tree has six entries and fewer than 5 KiB of payload.
+            $limits[$Limit]=if ($Limit -eq 'Entries') { 6L } else { 5120L }
+            $prior=(Get-ChildItem $fixture.layout.deployment -Directory | Where-Object FullName -ne $attempt.root)
+            $priorFiles=(Get-Content (Join-Path $prior.FullName 'manifest.json') -Raw | ConvertFrom-Json -AsHashtable).files
+            $candidate=(Get-Content (Join-Path $attempt.root 'manifest.json') -Raw | ConvertFrom-Json -AsHashtable).files
+            $mixed=@($candidate)+@($priorFiles | Where-Object path -eq 'application/prior/old.bin')
+            { Invoke-TestPrivate Get-ClcTreeInventory @($fixture.layout.application,$mixed) } | Should -Throw -ErrorId 'Clc.ContentDrift*'
+
+            $fixture.operations.Clear()
+            $liveFile=Join-Path $fixture.layout.application 'next\new.bin'
+            $bytes=[IO.File]::ReadAllBytes($liveFile)
+            [IO.File]::WriteAllBytes($liveFile,[byte[]]::new($bytes.Length))
+            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'mixed' } | Should -Throw -ErrorId 'Clc.ContentDrift*'
+            [IO.File]::WriteAllBytes($liveFile,$bytes)
+            $unknown=Join-Path $fixture.layout.application 'unknown'
+            [IO.File]::WriteAllText($unknown,'')
+            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'mixed' } | Should -Throw -ErrorId 'Clc.ContentDrift*'
+            [IO.File]::Delete($unknown)
+            $null=[IO.Directory]::CreateDirectory($unknown)
+            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'mixed' } | Should -Throw -ErrorId 'Clc.ContentDrift*'
+            [IO.Directory]::Delete($unknown)
+            $fixture.operations.Count | Should -Be 0
+            (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'mixed').status | Should -Be 'RestoredPrevious'
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
+        } finally { $limits[$Limit]=$original }
     }
 
     It 'commissions the first release then upgrades with a verified previous backup and untouched persistent files' {
