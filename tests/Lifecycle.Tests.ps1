@@ -328,7 +328,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
 
     It 'reports the affected key and blocks deployment before the validator or IIS runs' {
         Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment -ParameterFilter { $Kind -eq 'File' } {
-            Stop-ClcError Clc.KeyStoreAccess "Verify runtime read at '$Path'."
+            throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new("Verify runtime read at '$Path'."),'Clc.KeyStoreAccess','InvalidData',$null)
         }
         $finding=(Test-ClcDeploymentHost @identity).findings
         $finding.code | Should -Contain 'Clc.KeyStoreAccess'
@@ -468,7 +468,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $fixture.iis.siteState | Should -Be 'Stopped'
         $fixture.iis.poolState | Should -Be 'Stopped'
         Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment -ParameterFilter { $Kind -eq 'File' -and -not $global:ClcTestLifecycle.health } {
-            Stop-ClcError Clc.KeyStoreAccess "Verify runtime read at '$Path'."
+            throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new("Verify runtime read at '$Path'."),'Clc.KeyStoreAccess','InvalidData',$null)
         }
         $fixture.operations.Clear()
         { Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'incident-123' } | Should -Throw -ErrorId 'Clc.HostNotReady*'

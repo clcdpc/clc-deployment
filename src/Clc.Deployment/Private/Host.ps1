@@ -301,7 +301,8 @@ function Open-ClcHostContext {
             if ($null -ne $sid) {
                 try { Assert-ClcHostDirectoryAccess $layout $sid }
                 catch {
-                    if ($_.FullyQualifiedErrorId -like 'Clc.KeyStoreAccess,*') { $findings.Add((Get-ClcSafeFinding $_)) }
+                    $finding=Get-ClcSafeFinding $_
+                    if ($finding.code -ceq 'Clc.KeyStoreAccess') { $findings.Add($finding) }
                     else { $findings.Add(@{code='Clc.RuntimeAccess';message='Verify inherited runtime Read and Execute on Application and Config, Modify on Keys and Logs, and write isolation for the remaining directories.'}) }
                 }
             }
