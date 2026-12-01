@@ -60,8 +60,6 @@ if ($packageIdentity.id -cne 'Clc.Deployment.AspNetCore' -or $packageIdentity.ve
 $digest = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
 $expectedContentHash = [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes($package)))
 
-& $dotnet clean $testProject --configuration Release --nologo -p:ClcReleaseVersion=$version | Out-Host
-if ($LASTEXITCODE -ne 0) { throw 'Packed ASP.NET Core companion test clean failed.' }
 & $dotnet restore $testProject --source $feed --packages $packageCache --lock-file-path $candidateLockFile --no-http-cache --nologo -p:ClcReleaseVersion=$version | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Packed ASP.NET Core companion restore failed.' }
 $candidateLock = Get-Content -LiteralPath $candidateLockFile -Raw | ConvertFrom-Json -AsHashtable
@@ -71,6 +69,8 @@ if (-not [string]::Equals([string]$packageLock.resolved,$version,[StringComparis
 }
 & $dotnet restore $testProject --source $feed --packages $packageCache --lock-file-path $candidateLockFile --locked-mode --no-http-cache --nologo -p:ClcReleaseVersion=$version | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Locked restore of the exact ASP.NET Core companion candidate failed.' }
+& $dotnet clean $testProject --configuration Release --nologo -p:ClcReleaseVersion=$version | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'Packed ASP.NET Core companion test clean failed.' }
 & $dotnet build $testProject --configuration Release --no-restore --nologo -warnaserror -p:ClcReleaseVersion=$version | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Packed ASP.NET Core companion test build failed.' }
 $cachedPackage = Join-Path $packageCache ('clc.deployment.aspnetcore/' + $version.ToLowerInvariant() + '/lib/net10.0/Clc.Deployment.AspNetCore.dll')
@@ -79,8 +79,19 @@ if (-not [IO.File]::Exists($cachedPackage) -or
     (Get-FileHash -LiteralPath (Join-Path (Split-Path $testProject -Parent) 'bin/Release/net10.0/Clc.Deployment.AspNetCore.dll') -Algorithm SHA256).Hash) {
     throw 'Test output does not contain the exact DLL restored from the packed package.'
 }
-& $dotnet run --project $testProject --configuration Release --no-build --no-restore -p:ClcReleaseVersion=$version | Out-Host
+$identityFixtures = Join-Path $runRoot 'identity-fixtures'
+& $dotnet run --project $testProject --configuration Release --no-build --no-restore -p:ClcReleaseVersion=$version -- $identityFixtures | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Packed ASP.NET Core companion contract tests failed.' }
+
+. (Join-Path $PSScriptRoot 'release/Release.Common.ps1')
+foreach ($fixture in Get-ChildItem -LiteralPath $identityFixtures -Filter '*.dll') {
+    $valid = $true
+    try {
+        $metadata = Get-ClcEmbeddedMetadata $fixture.FullName
+        Assert-ClcCompiledApplicationIdentity $metadata 'probe' 'v1-2-3' ('a' * 40)
+    } catch { $valid = $false }
+    if ($valid -ne ($fixture.BaseName -ceq 'release')) { throw "Unexpected packaging identity for $($fixture.Name)." }
+}
 
 [pscustomobject]@{
     packageId = 'Clc.Deployment.AspNetCore'

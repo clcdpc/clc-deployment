@@ -33,24 +33,25 @@ $env:DOTNET_GENERATE_ASPNET_CERTIFICATE='false'; $env:DOTNET_CLI_TELEMETRY_OPTOU
 $sdk=& (Join-Path $PSScriptRoot '../Initialize-PinnedSdk.ps1') -DestinationRoot (Join-Path $OutputDirectory 'sdk')
 $dotnet=$sdk.dotnetPath
 $project=Join-Path $SourceRoot $c.project
-$properties=@(('-p:ClcApplicationId='+$c.applicationId),('-p:ClcReleaseId='+$source.identity.releaseId),('-p:ClcSourceCommit='+$SourceCommit))
+$properties=@('-p:RuntimeIdentifier=win-x64','-p:SelfContained=false','-p:Configuration=Release',
+    ('-p:ClcApplicationId='+$c.applicationId),('-p:ClcReleaseId='+$source.identity.releaseId),('-p:ClcSourceCommit='+$SourceCommit))
 Push-Location $SourceRoot
 try {
-    & $dotnet restore $project --locked-mode --runtime win-x64
+    & $dotnet restore $project --locked-mode --force @properties
     if ($LASTEXITCODE -ne 0) { throw 'Locked application restore failed.' }
-    & $dotnet build $project --configuration Release --no-restore @properties
+    & $dotnet build $project --no-restore @properties
     if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
     if ($c.Contains('testProject')) {
         $test=Join-Path $SourceRoot $c.testProject
-        & $dotnet restore $test --locked-mode
+        & $dotnet restore $test --locked-mode --force @properties
         if ($LASTEXITCODE -ne 0) { throw 'Locked test restore failed.' }
-        & $dotnet test $test --configuration Release --no-restore @properties
+        & $dotnet test $test --no-restore @properties
         if ($LASTEXITCODE -ne 0) { throw 'Application qualification failed.' }
     }
     $publish=Join-Path $OutputDirectory 'publish'
-    & $dotnet publish $project --configuration Release --no-restore --runtime win-x64 --self-contained false --output $publish @properties
+    & $dotnet publish $project --no-restore --output $publish @properties
     if ($LASTEXITCODE -ne 0) { throw 'Application publish failed.' }
-    $assembly=(& $dotnet msbuild $project -nologo -getProperty:AssemblyName).Trim()
+    $assembly=(& $dotnet msbuild $project -nologo -getProperty:AssemblyName @properties).Trim()
     if ($LASTEXITCODE -ne 0 -or $assembly -cnotmatch '^[A-Za-z0-9_-][A-Za-z0-9_.-]*$') { throw 'Application assembly identity is invalid.' }
 } finally { Pop-Location }
 $lockDirectory=if ($c.Contains('project')) {[IO.Path]::GetDirectoryName((Join-Path $SourceRoot $c.project))} else {$SourceRoot}

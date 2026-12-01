@@ -65,25 +65,7 @@ Describe 'Hosted application release execution' {
     It 'packages from a fresh process and verifies publication and routing with offline HTTP responses on selected NTFS' {
         $work = New-ClcHostedScratchDirectory -RunnerTemp $TestDrive
         $fixtureRepo = Join-Path $work 'repo'
-        $null = [IO.Directory]::CreateDirectory((Join-Path $fixtureRepo 'src'))
-        Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'src/Clc.Deployment') -Destination (Join-Path $fixtureRepo 'src') -Recurse
-        Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'tools') -Destination $fixtureRepo -Recurse
-        Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'VERSION') -Destination $fixtureRepo
-        # The isolated checkout replaces only the socket transport factory. The
-        # release entry points, HTTP policy and all package checks are real.
-        Add-Content -LiteralPath (Join-Path $fixtureRepo 'tools/SharedReleasePublisher.Common.ps1') -Value @'
-
-function New-SharedReleaseHttpClient {
-    [Net.Http.HttpClient]::new($global:ClcReleaseFixtureHttp, $false)
-}
-'@
-        $null = Get-DistGit $fixtureRepo @('init','--initial-branch=master')
-        $null = Get-DistGit $fixtureRepo @('config','user.name','CLC Release Fixture')
-        $null = Get-DistGit $fixtureRepo @('config','user.email','release@example.invalid')
-        $null = Get-DistGit $fixtureRepo @('config','core.autocrlf','false')
-        $null = Get-DistGit $fixtureRepo @('add','.')
-        $null = Get-DistGit $fixtureRepo @('-c','commit.gpgsign=false','commit','-m','Commit offline release fixture')
-        $sharedRevision = Get-DistGit $fixtureRepo @('rev-parse','HEAD')
+        $sharedRevision = & "$PSScriptRoot/Fixtures/New-ReleaseTestCheckout.ps1" $script:RepositoryRoot $fixtureRepo
 
         $publish = (New-TestPublish $work).PublishRoot
         [IO.File]::Delete((Join-Path $publish 'Probe.dll'))
