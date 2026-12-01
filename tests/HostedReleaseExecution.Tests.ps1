@@ -62,15 +62,28 @@ Describe 'Hosted NTFS scratch selection' {
 }
 
 Describe 'Hosted application release execution' {
-    It 'packages from a fresh process and verifies publication and routing with offline HTTP responses on selected NTFS' {
+    It 'packages and verifies publication and routing on NTFS for <Scenario>' -ForEach @(
+        @{Scenario='initial'}, @{Scenario='retry-publication'}, @{Scenario='retry-deployment'}, @{Scenario='full-rerun'}
+    ) {
         $work = New-ClcHostedScratchDirectory -RunnerTemp $TestDrive
         $fixtureRepo = Join-Path $work 'repo'
         $null = [IO.Directory]::CreateDirectory((Join-Path $fixtureRepo 'src'))
         Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'src/Clc.Deployment') -Destination (Join-Path $fixtureRepo 'src') -Recurse
         Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'tools') -Destination $fixtureRepo -Recurse
         Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'VERSION') -Destination $fixtureRepo
-        # The isolated checkout replaces only the socket transport factory. The
-        # release entry points, HTTP policy and all package checks are real.
+        # This isolated checkout replaces network I/O and the final host mutation.
+        # Both attempts execute the real workflow, including repeated package verification.
+        Set-Content (Join-Path $fixtureRepo 'src/Clc.Deployment/Public/Invoke-ClcIisDeployment.ps1') -Value @'
+function Invoke-ClcIisDeployment {
+    param($ApplicationId,$TargetId,$ArchivePath,$ExpectedSha256,$ReleaseTag,$ExpectedSourceCommit,
+        $ExpectedRepository,$RuntimeEnvironment,$ExpectedRuntimeAccount)
+    if ($TargetId -cne 'probe-dev' -or $ExpectedRuntimeAccount -cne 'fixture-runtime' -or
+        (Get-FileHash $ArchivePath).Hash -ine $ExpectedSha256) { throw 'Unexpected deployment inputs.' }
+    Add-Content $env:CLC_FIXTURE_HOST_CALLS $ExpectedSha256
+    if ($env:CLC_FIXTURE_HOST_FAILURE -eq '1') { throw 'Fixture host preflight failure.' }
+    return [pscustomobject]@{status='Deployed'}
+}
+'@
         Add-Content -LiteralPath (Join-Path $fixtureRepo 'tools/SharedReleasePublisher.Common.ps1') -Value @'
 
 function New-SharedReleaseHttpClient {
@@ -88,7 +101,7 @@ function New-SharedReleaseHttpClient {
         $publish = (New-TestPublish $work).PublishRoot
         [IO.File]::Delete((Join-Path $publish 'Probe.dll'))
         $pwsh = Join-Path $PSHOME 'pwsh.exe'
-        $output = & $pwsh -NoLogo -NoProfile -NonInteractive -File "$PSScriptRoot/Fixtures/Invoke-ReleaseExecution.ps1" $fixtureRepo $sharedRevision $work $publish 2>&1
+        $output = & $pwsh -NoLogo -NoProfile -NonInteractive -File "$PSScriptRoot/Fixtures/Invoke-ReleaseExecution.ps1" $fixtureRepo $sharedRevision $work $publish $Scenario 2>&1
         $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
         $output | Should -Contain 'Offline release execution verified.'
     }

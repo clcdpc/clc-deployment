@@ -16,7 +16,14 @@ on:
         required: true
       artifact-id:
         type: number
-        default: 0
+        required: true
+    outputs:
+      producer-run-id:
+        value: ${{ jobs.release.outputs.producer-run-id }}
+      producer-run-attempt:
+        value: ${{ jobs.release.outputs.producer-run-attempt }}
+      artifact-id:
+        value: ${{ jobs.release.outputs.artifact-id }}
 permissions:
   contents: write
   actions: read
@@ -25,6 +32,10 @@ jobs:
   release:
     runs-on: windows-2022
     timeout-minutes: 30
+    outputs:
+      producer-run-id: ${{ steps.publication.outputs.producer_run_id }}
+      producer-run-attempt: ${{ steps.publication.outputs.producer_run_attempt }}
+      artifact-id: ${{ steps.publication.outputs.artifact_id }}
     steps:
       - name: Authenticate immutable shared workflow revision
         id: bootstrap
@@ -48,6 +59,7 @@ jobs:
           ref: ${{ steps.bootstrap.outputs.sha }}
           persist-credentials: false
       - name: Verify producer and publish exact release assets
+        id: publication
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

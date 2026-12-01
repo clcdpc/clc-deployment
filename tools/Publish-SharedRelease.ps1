@@ -70,7 +70,7 @@ try {
                 if (-not $response.IsSuccessStatusCode) { throw 'GitHub release API request failed.' }
                 $responseBytes=Read-SharedReleaseBoundedResponseBytes -Content $response.Content -MaximumBytes 4194304
                 $text=[Text.UTF8Encoding]::new($false,$true).GetString($responseBytes)
-                return $text | ConvertFrom-Json -AsHashtable
+                return $text | ConvertFrom-Json -AsHashtable -NoEnumerate
             } finally { $response.Dispose() }
         } finally { $request.Dispose() }
     }

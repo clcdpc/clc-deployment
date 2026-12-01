@@ -18,5 +18,12 @@ The hosted routing job verifies the producer and GitHub Actions artifact digest,
 
 The consumer owns its initialization workflow. Use a manual dispatch from trusted workflow code, enforce the protected branch and runner access before scheduling a self-hosted job, and supply the application ID, target ID, IIS names and URI explicitly. The follow-up SSRS Web integration owns these inputs, runner routing, toolkit selection, application build/validator and environment configuration. Follow the [GitHub setup](github-setup.md).
 
+## Retrying a tagged workflow
 
-For a retry of a published release in the same workflow run, select the original successful producer attempt. Rebuilding under a new attempt changes the package provenance and immutable ZIP bytes. An operator can also recover the target, then use the exact published archive and trusted release metadata through the direct API.
+When upgrading the toolkit pin, update all three consumer jobs together. Both package routes export `producer-run-id`, `producer-run-attempt`, and the upload action's `artifact-id`. Pass these package outputs to publication, then pass the successful publication's matching outputs to deployment. Both reusable workflows require the artifact ID. The examples show the numeric input conversions.
+
+Use **Re-run failed jobs** after a publication or deployment failure when the original package job succeeded and its artifact is still available. Each stage verifies that exact run, attempt, job and artifact. An in-progress attempt must have no conclusion. A completed attempt may have concluded success or failure if the unique configured producer completed successfully. Other workflow conclusions block qualification. Publication can resume a compatible draft or preserve a matching immutable release.
+
+If the producer failed, rerun it to produce a new artifact. If a successful producer's artifact expired or was deleted before publication, a full rerun creates a new attempt and embeds that attempt in the package. Conflicting draft assets require inspection. After immutable publication, rebuilding changes the bytes and cannot replace the published release. Use the exact published archive and trusted release metadata through the direct API, or issue a new authorized tag.
+
+After a deployment failure, inspect the target before retrying. An unresolved local attempt requires explicit recovery. Same-tag retries still require identical bytes and must satisfy target ordering. [Deployment and recovery procedure](deployment.md)

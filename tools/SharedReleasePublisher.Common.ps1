@@ -135,6 +135,37 @@ function Read-SharedReleaseBoundedResponseBytes {
     }
 }
 
+function Copy-SharedReleaseArtifactResponse {
+    [CmdletBinding()]
+    param([Net.Http.HttpContent] $Content,[IO.FileStream] $Destination,
+        [ValidateRange(1,1073741824)][long] $ExpectedSize,
+        [TimeSpan] $Timeout = [TimeSpan]::FromMinutes(5))
+
+    $length=$Content.Headers.ContentLength
+    if ($null -ne $length -and $length -ne $ExpectedSize) { throw 'Actions artifact Content-Length differs from GitHub provenance.' }
+    $deadline=[Threading.CancellationTokenSource]::new($Timeout)
+    $hash=[Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    $inputStream=$null
+    try {
+        $inputStream=$Content.ReadAsStreamAsync($deadline.Token).GetAwaiter().GetResult()
+        $buffer=[byte[]]::new(65536)
+        $total=0L
+        while (($count=$inputStream.ReadAsync($buffer,0,$buffer.Length,$deadline.Token).GetAwaiter().GetResult()) -gt 0) {
+            if ($count -gt ($ExpectedSize-$total)) { throw 'Streamed Actions artifact exceeds its qualified size.' }
+            $Destination.Write($buffer,0,$count)
+            $hash.AppendData($buffer,0,$count)
+            $total+=$count
+        }
+        $deadline.Token.ThrowIfCancellationRequested()
+        if ($total -ne $ExpectedSize) { throw 'Streamed Actions artifact is truncated.' }
+        return [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant()
+    } finally {
+        if ($null -ne $inputStream) { $inputStream.Dispose() }
+        $hash.Dispose()
+        $deadline.Dispose()
+    }
+}
+
 function Get-SharedReleasePublishedNuGetPackage {
     [CmdletBinding()]
     param([Parameter(Mandatory)][Net.Http.HttpClient] $Client,[Parameter(Mandatory)][string] $PackageVersion)
@@ -289,7 +320,8 @@ function Get-SharedReleaseByTag {
     $release=& $GetJson ('/repos/'+$Repository+'/releases/tags/'+[Uri]::EscapeDataString($Tag))
     if ($null -ne $release) { return $release }
     for ($page=1; $page -le 10; $page++) {
-        $releases=@(& $GetJson ('/repos/'+$Repository+'/releases?per_page=100&page='+$page))
+        $releases=& $GetJson ('/repos/'+$Repository+'/releases?per_page=100&page='+$page)
+        if ($releases -isnot [array] -or $releases.Count -gt 100) { throw 'Expected a bounded GitHub releases array.' }
         $matches=@($releases | Where-Object { $_.tag_name -ceq $Tag })
         if ($matches.Count -gt 1) { throw 'Multiple GitHub releases match the tag.' }
         if ($matches.Count -eq 1) { return $matches[0] }

@@ -159,7 +159,7 @@ Context 'Draft GitHub release lookup and refresh' {
             param($Path)
             $script:paths.Add($Path)
             if ($Path.Contains('/tags/')) { return $null }
-            return @(@{id=42L;tag_name='v0.1.0-beta.1';draft=$true})
+            return ,@(@{id=42L;tag_name='v0.1.0-beta.1';draft=$true})
         }
         $release=Get-SharedReleaseByTag -Repository 'clcdpc/clc-deployment' -Tag 'v0.1.0-beta.1' -GetJson $getJson
         $release.id | Should -Be 42
@@ -186,15 +186,15 @@ Context 'Draft GitHub release lookup and refresh' {
         (Get-SharedReleaseByTag -Repository 'clcdpc/clc-deployment' -Tag 'v0.1.0-beta.1' -GetJson $getJson).draft | Should -BeFalse
     }
     It 'returns absent only after checking the draft collection' {
-        $getJson={ param($Path) if ($Path.Contains('/tags/')) { return $null }; return @(@{tag_name='v9.0.0';id=9L;draft=$true}) }
+        $getJson={ param($Path) if ($Path.Contains('/tags/')) { return $null }; return ,@(@{tag_name='v9.0.0';id=9L;draft=$true}) }
         Get-SharedReleaseByTag -Repository 'clcdpc/clc-deployment' -Tag 'v0.1.0-beta.1' -GetJson $getJson | Should -BeNullOrEmpty
     }
     It 'continues collection lookup past a full unrelated page' {
         $getJson={
             param($Path)
             if ($Path.Contains('/tags/')) { return $null }
-            if ($Path.EndsWith('page=1')) { return @(1..100 | ForEach-Object { @{id=$_;tag_name=('v9.0.'+$_);draft=$true} }) }
-            return @(@{id=142L;tag_name='v0.1.0-beta.1';draft=$true})
+            if ($Path.EndsWith('page=1')) { return ,@(1..100 | ForEach-Object { @{id=$_;tag_name=('v9.0.'+$_);draft=$true} }) }
+            return ,@(@{id=142L;tag_name='v0.1.0-beta.1';draft=$true})
         }
         (Get-SharedReleaseByTag -Repository 'clcdpc/clc-deployment' -Tag 'v0.1.0-beta.1' -GetJson $getJson).id | Should -Be 142
     }

@@ -45,7 +45,7 @@ Describe 'Application release GitHub REST responses' {
         @{Case='non-UTF-8'; Body=[byte[]]@(255,0,128)}, @{Case='empty'; Body=[byte[]]::new(0)}
     ) {
         $script:handler.Enqueue(200, $null, $Body)
-        $result = Invoke-ClcReleaseApi $script:repository GET '/repos/example/portal/actions/artifacts/456/zip' -Bytes
+        $result = Invoke-ClcReleaseApi $script:repository GET '/repos/example/portal/releases/assets/456' -Bytes
         $result.GetType() | Should -Be ([byte[]])
         [Convert]::ToHexString($result) | Should -BeExactly ([Convert]::ToHexString($Body))
     }
@@ -64,6 +64,46 @@ Describe 'Application release GitHub REST responses' {
         $content.Headers.ContentLength = 1
         $script:handler.EnqueueContent(200, $null, $content)
         { Invoke-ClcReleaseApi $script:repository GET $script:branchPath } | Should -Throw '*exceeds its byte bound*'
+    }
+
+    It 'preserves direct and wrapped page shapes, order and query parameters for <Count> items' -ForEach @(
+        @{Count=0}, @{Count=1}, @{Count=100}, @{Count=101}, @{Count=200}
+    ) {
+        foreach ($property in @('', 'jobs')) {
+            $expectedPages=[int][Math]::Floor($Count/100)+1
+            $path='/repos/example/portal/list?filter=all'
+            $offset=$script:handler.RequestUris.Count
+            for ($page=0; $page -lt $expectedPages; $page++) {
+                $items=@(for ($i=$page*100; $i -lt [Math]::Min($Count,($page+1)*100); $i++) { @{id=$i} })
+                $body=$items
+                if ($property) { $body=@{jobs=$items} }
+                $json=ConvertTo-Json -InputObject $body -Compress
+                $script:handler.Enqueue(200,$null,[Text.Encoding]::UTF8.GetBytes($json))
+            }
+            $api={param($method,$path,$body) Invoke-ClcReleaseApi $script:repository $method $path $body}
+            $result=Get-ClcGitHubCollection $api $path $property
+            $result.GetType() | Should -Be ([object[]])
+            $result.Count | Should -Be $Count
+            $expectedIds=@(for ($i=0;$i -lt $Count;$i++) { $i })
+            ($result | ForEach-Object id) -join ',' | Should -Be ($expectedIds -join ',')
+            for ($page=1; $page -le $expectedPages; $page++) {
+                $script:handler.RequestUris[$offset+$page-1] | Should -BeExactly ("https://api.github.com$path&per_page=100&page=$page")
+            }
+        }
+    }
+
+    It 'rejects malformed collection envelopes and items' -ForEach @(
+        @{Json='{}';Property='jobs'}, @{Json='{"jobs":null}';Property='jobs'},
+        @{Json='{"jobs":{}}';Property='jobs'}, @{Json='{"jobs":[null]}';Property='jobs'},
+        @{Json='{}';Property=''}, @{Json='null';Property=''}, @{Json='[42]';Property=''}
+    ) {
+        $script:handler.Enqueue(200,$null,[Text.Encoding]::UTF8.GetBytes($Json))
+        { Get-ClcGitHubCollection {param($m,$p,$b) Invoke-ClcReleaseApi $script:repository $m $p $b} $script:branchPath $Property } | Should -Throw '*GitHub collection*'
+    }
+
+    It 'stops after ten full pages' {
+        $api={param($m,$p,$b) if ($p -match 'page=11$') { throw 'Unexpected page 11.' }; return ,(@(@{id=1})*100)}
+        { Get-ClcGitHubCollection $api $script:branchPath } | Should -Throw '*page bound*'
     }
 
     It 'returns null for a missing resource' {
@@ -87,6 +127,77 @@ Describe 'Application release GitHub REST responses' {
     It 'rejects invalid UTF-8 in a JSON response' {
         $script:handler.Enqueue(200, $null, [byte[]]@(255))
         { Invoke-ClcReleaseApi $script:repository GET $script:branchPath } | Should -Throw '*GetString*'
+    }
+
+    Context 'Streamed Actions artifact intake' {
+        BeforeEach {
+            $script:root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName
+            $script:destination=Join-Path $script:root 'artifact'
+            $buffer=[IO.MemoryStream]::new()
+            $zip=[IO.Compression.ZipArchive]::new($buffer,'Create',$true)
+            $entry=$zip.CreateEntry('release.zip',[IO.Compression.CompressionLevel]::NoCompression)
+            $entry.ExternalAttributes=0
+            $writer=$entry.Open()
+            $script:payload=[byte[]]::new(150000)
+            [Random]::new(42).NextBytes($script:payload)
+            $writer.Write($script:payload)
+            $writer.Dispose()
+            $zip.Dispose()
+            $script:transport=$buffer.ToArray()
+            $buffer.Dispose()
+            $script:provenance=@{artifactId=456;transportSize=$script:transport.Length;transportSha256=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($script:transport))}
+            $script:download={param($m,$p,$b,$ArtifactStream,$ExpectedSize) Invoke-ClcReleaseApi $script:repository $m $p $b -ArtifactStream $ArtifactStream -ExpectedSize $ExpectedSize}
+        }
+
+        It 'extracts the verified bytes with Content-Length present=<Declared>' -ForEach @(@{Declared=$true},@{Declared=$false}) {
+            $content=[Net.Http.ByteArrayContent]::new($script:transport)
+            if (-not $Declared) { $content.Headers.ContentLength=$null }
+            $script:handler.Enqueue(302,'https://fixture.blob.core.windows.net/archive',[byte[]]::new(0))
+            $script:handler.EnqueueContent(200,$null,$content)
+            $path=Save-ClcVerifiedArtifact $script:repository $script:provenance $script:destination $script:download
+            (Get-FileHash $path).Hash | Should -Be ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($script:payload)))
+            @(Get-ChildItem $script:root -Force).Count | Should -Be 1
+            $script:handler.AuthorizationValues[0] | Should -BeExactly 'Bearer fixture-token'
+            $script:handler.AuthorizationValues[1] | Should -BeNullOrEmpty
+        }
+
+        It 'cleans up before extraction for <Case>' -ForEach @(
+            @{Case='short-header';Message='*Content-Length*'}, @{Case='excessive-header';Message='*Content-Length*'},
+            @{Case='overflow';Message='*exceeds its qualified size*'}, @{Case='truncated';Message='*truncated*'},
+            @{Case='digest';Message='*digest differs*'}, @{Case='invalid ZIP';Message='*central directory*'},
+            @{Case='interrupted';Message='*fixture interruption*'}, @{Case='timeout';Message='*cancel*'},
+            @{Case='missing';Message='*digest differs*'}
+        ) {
+            $content=[Net.Http.ByteArrayContent]::new($script:transport)
+            $content.Headers.ContentLength=$null
+            $status=200
+            switch ($Case) {
+                short-header { $content.Headers.ContentLength=2 }
+                excessive-header { $content.Headers.ContentLength=1073741825L }
+                overflow { $script:provenance.transportSize-- }
+                truncated { $script:provenance.transportSize++ }
+                digest { $script:provenance.transportSha256='0'*64 }
+                'invalid ZIP' {
+                    $script:transport[-22]=0
+                    $script:provenance.transportSha256=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($script:transport))
+                }
+                { $_ -in @('interrupted','timeout') } {
+                    $content.Dispose()
+                    $content=[Net.Http.StreamContent]::new([ClcReleaseTests.FailingReadStream]::new($script:transport,($Case -eq 'timeout')))
+                    if ($Case -eq 'timeout') { $PSDefaultParameterValues=@{'Copy-SharedReleaseArtifactResponse:Timeout'=[TimeSpan]::FromMilliseconds(50)} }
+                }
+                missing { $status=404 }
+            }
+            $script:handler.EnqueueContent($status,$null,$content)
+            { Save-ClcVerifiedArtifact $script:repository $script:provenance $script:destination $script:download } | Should -Throw $Message
+            @(Get-ChildItem $script:root -Force).Count | Should -Be 0
+        }
+
+        It 'refuses an existing destination before downloading' {
+            [void][IO.Directory]::CreateDirectory($script:destination)
+            { Save-ClcVerifiedArtifact $script:repository $script:provenance $script:destination $script:download } | Should -Throw '*must be new*'
+            $script:handler.RequestUris.Count | Should -Be 0
+        }
     }
 
     It 'refuses to send without a GitHub token' {

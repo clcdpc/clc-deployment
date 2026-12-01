@@ -61,8 +61,26 @@ Describe 'Tag-authoritative consumer release chain' {
             $job | Should -Not -Match '(?m)^    if:|continue-on-error:|always\('
             $job | Should -Match 'reference: \$\{\{ github.ref_name \}\}'
             $job | Should -Match 'source-commit: \$\{\{ github.sha \}\}'
-            $job | Should -Match 'producer-run-id: \$\{\{ fromJSON\(github.run_id\) \}\}'
-            $job | Should -Match 'producer-run-attempt: \$\{\{ fromJSON\(github.run_attempt\) \}\}'
+        }
+        foreach ($key in @('producer-run-id','producer-run-attempt','artifact-id')) {
+            $publication | Should -Match ([regex]::Escape($key+': ${{ fromJSON(needs.package.outputs.'+$key+') }}'))
+            $deployment | Should -Match ([regex]::Escape($key+': ${{ fromJSON(needs.publication.outputs.'+$key+') }}'))
+        }
+    }
+    It 'exports the producer and upload identities from both package routes and the verified publication' {
+        $build=Get-Content (Join-Path $script:RepositoryRoot '.github/workflows/application-build.yml') -Raw
+        $custom=Get-Content (Join-Path $script:RepositoryRoot 'docs/examples/shared-prequalified-build.yml') -Raw
+        $release=Get-Content (Join-Path $script:RepositoryRoot '.github/workflows/application-release.yml') -Raw
+        foreach ($key in @('producer-run-id','producer-run-attempt','artifact-id')) {
+            $stepKey=$key.Replace('-','_')
+            $origin=if ($key -ceq 'artifact-id') {'upload.outputs.artifact-id'} else {'package.outputs.'+$stepKey}
+            foreach ($text in @($build,$custom)) {
+                $text | Should -Match ([regex]::Escape($key+': ${{ steps.'+$origin+' }}'))
+                $text | Should -Match '(?m)^      - id: upload\r?\n        uses: actions/upload-artifact@'
+            }
+            $build | Should -Match ([regex]::Escape('value: ${{ jobs.build.outputs.'+$key+' }}'))
+            $release | Should -Match ([regex]::Escape('value: ${{ jobs.release.outputs.'+$key+' }}'))
+            $release | Should -Match ([regex]::Escape($key+': ${{ steps.publication.outputs.'+$stepKey+' }}'))
         }
     }
     It 'keeps deployment labels-only and authenticates current-run identity in every bootstrap' {

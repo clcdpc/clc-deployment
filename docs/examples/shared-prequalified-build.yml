@@ -18,6 +18,10 @@ jobs:
   package:
     runs-on: windows-2022
     timeout-minutes: 60
+    outputs:
+      producer-run-id: ${{ steps.package.outputs.producer_run_id }}
+      producer-run-attempt: ${{ steps.package.outputs.producer_run_attempt }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       # Check out the application source and set up its pinned toolchain here.
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -43,7 +47,8 @@ jobs:
           $sdkVersion = (& dotnet --version).Trim() # Same pinned SDK used by this producer's own CI.
           if ($LASTEXITCODE -ne 0) { throw 'Producer SDK identity is unavailable.' }
           & machinery/tools/release/New-ClcApplicationPackage.ps1 -ConfigurationPath (Join-Path $PWD '.clc/release.json') -SourceRoot $PWD.Path -Reference $env:CLC_REFERENCE -SourceCommit $env:CLC_SOURCE -SharedSourceCommit 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' -RunId ([long]$env:GITHUB_RUN_ID) -RunAttempt ([long]$env:GITHUB_RUN_ATTEMPT) -QualifiedPublishRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'qualified-publish') -SdkVersion $sdkVersion -ValidationEntryPoint Example.dll -OutputDirectory (Join-Path $env:CLC_HOSTED_SCRATCH 'shared-package')
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      - id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: ${{ steps.package.outputs.artifact_name }}
           path: ${{ steps.package.outputs.artifact_path }}/release.zip
@@ -60,13 +65,15 @@ jobs:
     with:
       reference: ${{ github.ref_name }}
       source-commit: ${{ github.sha }}
-      producer-run-id: ${{ fromJSON(github.run_id) }}
-      producer-run-attempt: ${{ fromJSON(github.run_attempt) }}
+      producer-run-id: ${{ fromJSON(needs.package.outputs.producer-run-id) }}
+      producer-run-attempt: ${{ fromJSON(needs.package.outputs.producer-run-attempt) }}
+      artifact-id: ${{ fromJSON(needs.package.outputs.artifact-id) }}
   deployment:
     needs: publication
     uses: clcdpc/clc-deployment/.github/workflows/application-deploy.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     with:
       reference: ${{ github.ref_name }}
       source-commit: ${{ github.sha }}
-      producer-run-id: ${{ fromJSON(github.run_id) }}
-      producer-run-attempt: ${{ fromJSON(github.run_attempt) }}
+      producer-run-id: ${{ fromJSON(needs.publication.outputs.producer-run-id) }}
+      producer-run-attempt: ${{ fromJSON(needs.publication.outputs.producer-run-attempt) }}
+      artifact-id: ${{ fromJSON(needs.publication.outputs.artifact-id) }}

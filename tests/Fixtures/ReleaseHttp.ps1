@@ -8,6 +8,19 @@ using System.Threading;
 using System.Threading.Tasks;
 
 namespace ClcReleaseTests {
+    public sealed class FailingReadStream : System.IO.MemoryStream {
+        private readonly bool waitForTimeout;
+        public FailingReadStream(byte[] bytes, bool wait) : base(bytes) { waitForTimeout = wait; }
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) {
+            if (Position == 0) return await base.ReadAsync(buffer, offset, Math.Min(count, 32), token);
+            if (waitForTimeout) {
+                if (!token.CanBeCanceled) throw new InvalidOperationException("Read deadline missing.");
+                await Task.Delay(Timeout.Infinite, token);
+            }
+            throw new System.IO.IOException("fixture interruption");
+        }
+    }
+
     public sealed class ResponseSpec {
         public int StatusCode;
         public string Location;
