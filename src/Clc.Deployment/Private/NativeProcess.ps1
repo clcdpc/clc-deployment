@@ -5,6 +5,7 @@ using System;
 using System.IO;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
@@ -73,6 +74,30 @@ namespace Clc.Host {
         private static extern bool AuthzAccessCheck(uint flags, IntPtr context, ref Request request, IntPtr audit, byte[] sd, IntPtr optional, uint count, ref Reply reply, IntPtr results);
         [DllImport("authz.dll")] private static extern bool AuthzFreeContext(IntPtr context);
         [DllImport("authz.dll")] private static extern bool AuthzFreeResourceManager(IntPtr rm);
+        [StructLayout(LayoutKind.Sequential)] private struct GenericMapping { public uint Read, Write, Execute, All; }
+        [DllImport("advapi32.dll", SetLastError=true)]
+        private static extern bool CreatePrivateObjectSecurityEx(byte[] parent, byte[] creator, out IntPtr child,
+            IntPtr type, bool container, uint flags, IntPtr token, ref GenericMapping mapping);
+        [DllImport("advapi32.dll")] private static extern bool DestroyPrivateObjectSecurity(ref IntPtr descriptor);
+        [DllImport("advapi32.dll")] private static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
+
+        public static byte[] InheritedFileDescriptor(byte[] parent, string runtimeSid) {
+            // The creator and its primary group both match the runtime identity for this access check.
+            // An empty explicit DACL requires the parent to supply the grants, even on an empty key ring.
+            var sid=new SecurityIdentifier(runtimeSid);
+            var creator=new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent, sid, sid, null, new RawAcl(2,0));
+            var bytes=new byte[creator.BinaryLength];
+            creator.GetBinaryForm(bytes,0);
+            var mapping=new GenericMapping { Read=0x120089, Write=0x120116, Execute=0x1200a0, All=0x1f01ff };
+            // SEF_DACL_AUTO_INHERIT | SEF_AVOID_PRIVILEGE_CHECK | SEF_AVOID_OWNER_CHECK (in-memory only).
+            if (!CreatePrivateObjectSecurityEx(parent,bytes,out var child,IntPtr.Zero,false,0x19,IntPtr.Zero,ref mapping)) throw Failure();
+            try {
+                var descriptor=new byte[GetSecurityDescriptorLength(child)];
+                Marshal.Copy(child,descriptor,0,descriptor.Length);
+                return descriptor;
+            } finally { DestroyPrivateObjectSecurity(ref child); }
+        }
+
         private static uint Access(byte[] sd, string sid, bool current) {
             IntPtr rm=IntPtr.Zero, context=IntPtr.Zero, granted=IntPtr.Zero, error=IntPtr.Zero;
             using (var identity=WindowsIdentity.GetCurrent()) {

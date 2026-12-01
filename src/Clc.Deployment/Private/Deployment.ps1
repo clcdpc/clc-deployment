@@ -40,10 +40,9 @@ function Assert-ClcEffectContext {
     foreach ($path in @($Context.layout.root,$Context.layout.deployment)) {
         Assert-ClcRuntimeAccess $path $Context.runtimeSid Protected
     }
-    Assert-ClcSafeDescendants $Context.layout.keys
+    Assert-ClcSafeDescendants $Context.layout.keys -KeyRuntimeSid $Context.runtimeSid
     $file=$Context.configurationFile
     Assert-ClcRuntimeAccess $Context.layout.config $Context.runtimeSid Read
-    Assert-ClcRuntimeAccess $Context.layout.keys $Context.runtimeSid Write
     Assert-ClcRuntimeAccess $Context.layout.logs $Context.runtimeSid Write
     $file.stream.Position=0
     try {

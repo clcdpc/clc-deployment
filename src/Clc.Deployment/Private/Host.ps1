@@ -167,8 +167,37 @@ function Assert-ClcApplicationAcl {
     if ($rules.Count -eq 0) { Stop-ClcError Clc.RuntimeAccess 'Grant the service account inherited Read and Execute on Application.' }
 }
 
+function Assert-ClcKeyAccess {
+    param([string] $Path,[string] $RuntimeSid,[ValidateSet('Root','Directory','File')][string] $Kind,$Cache)
+    try {
+        $security=Get-ClcSecurityObservation $Path
+        $cacheKey="$Kind/$($security.sha256)"
+        if ($Cache.Contains($cacheKey)) { return }
+        $required=switch ($Kind) {
+            Root      { 0x1301bf } # Modify, as provisioned.
+            Directory { 0x100023 } # Synchronize, traverse, list and add file.
+            File      { 0x120089 } # FILE_GENERIC_READ.
+        }
+        $owners=$script:ClcAdministrators+@($RuntimeSid)
+        $null=Assert-ClcAccess $Path $owners ($owners+@('S-1-3-0')) @($RuntimeSid) -ReadMask $required -Security $security
+        if ($Kind -ne 'File') {
+            # The key writer opens a new temporary file for writing, renames it, then later opens it for reading.
+            $child=[Clc.Host.Native]::InheritedFileDescriptor($security.bytes,$RuntimeSid)
+            $fileAccess=Get-ClcEffectiveAccess $child $RuntimeSid
+            if (($fileAccess -band 0x12019f) -ne 0x12019f -or
+                (($fileAccess -band 0x10000) -eq 0 -and ((Get-ClcEffectiveAccess $security.bytes $RuntimeSid) -band 0x40) -eq 0)) {
+                Stop-ClcError Clc.RuntimeAccess
+            }
+        }
+        $null=$Cache.Add($cacheKey)
+    } catch {
+        $location=if ($Kind -eq 'File') { 'file read access' } else { 'directory access and file inheritance for key creation and rename' }
+        Stop-ClcError Clc.KeyStoreAccess "Verify the owner, approved writers and runtime $location at '$Path'."
+    }
+}
+
 function Assert-ClcSafeDescendants {
-    param([string] $Root,[string] $ConfigRuntimeSid,[Diagnostics.Stopwatch] $Clock=$null)
+    param([string] $Root,[string] $ConfigRuntimeSid,[Diagnostics.Stopwatch] $Clock=$null,[string] $KeyRuntimeSid)
     if ($null -eq $Clock) { $Clock=[Diagnostics.Stopwatch]::StartNew() }
     $directoryHandles=[Collections.Generic.List[IDisposable]]::new()
     try {
@@ -176,6 +205,7 @@ function Assert-ClcSafeDescendants {
         $queue=[Collections.Generic.Queue[object]]::new(); $queue.Enqueue($rootFacts)
         $count=0
         $aclCache=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        if ($KeyRuntimeSid) { Assert-ClcKeyAccess $Root $KeyRuntimeSid Root $aclCache }
         while ($queue.Count -gt 0) {
             $parent=$queue.Dequeue()
             foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($parent.CanonicalPath)) {
@@ -186,6 +216,10 @@ function Assert-ClcSafeDescendants {
                     $facts=Get-ClcChildPathObservation $path $parent $handles -Directory:$directory
                     if ($ConfigRuntimeSid) {
                         $null=Assert-ClcAccess $path $script:ClcAdministrators $script:ClcAdministrators @() @($ConfigRuntimeSid) -Cache $aclCache
+                    }
+                    if ($KeyRuntimeSid) {
+                        $kind=if ($directory) { 'Directory' } else { 'File' }
+                        Assert-ClcKeyAccess $path $KeyRuntimeSid $kind $aclCache
                     }
                     if ($directory) { $queue.Enqueue($facts); foreach ($handle in $handles) { $directoryHandles.Add($handle) }; $handles.Clear() }
                 } finally { foreach ($handle in $handles) { $handle.Dispose() } }
@@ -204,9 +238,9 @@ function Assert-ClcHostDirectoryAccess {
     foreach ($path in @((Join-Path $Layout.root 'Config'),$Layout.config)) {
         Assert-ClcRuntimeAccess $path $RuntimeSid Read
     }
-    foreach ($path in @($Layout.keys,$Layout.logs)) { Assert-ClcRuntimeAccess $path $RuntimeSid Write }
+    Assert-ClcRuntimeAccess $Layout.logs $RuntimeSid Write
     Assert-ClcSafeDescendants (Join-Path $Layout.root 'Config') -ConfigRuntimeSid $RuntimeSid
-    Assert-ClcSafeDescendants $Layout.keys
+    Assert-ClcSafeDescendants $Layout.keys -KeyRuntimeSid $RuntimeSid
     $cursor=$Layout.programData
     while ($cursor) {
         $acl=Get-ClcSecurityObservation $cursor
@@ -266,7 +300,10 @@ function Open-ClcHostContext {
             }
             if ($null -ne $sid) {
                 try { Assert-ClcHostDirectoryAccess $layout $sid }
-                catch { $findings.Add(@{code='Clc.RuntimeAccess';message='Verify inherited runtime Read and Execute on Application and Config, Modify on Keys and Logs, and write isolation for the remaining directories.'}) }
+                catch {
+                    if ($_.FullyQualifiedErrorId -like 'Clc.KeyStoreAccess,*') { $findings.Add((Get-ClcSafeFinding $_)) }
+                    else { $findings.Add(@{code='Clc.RuntimeAccess';message='Verify inherited runtime Read and Execute on Application and Config, Modify on Keys and Logs, and write isolation for the remaining directories.'}) }
+                }
             }
         }
 
