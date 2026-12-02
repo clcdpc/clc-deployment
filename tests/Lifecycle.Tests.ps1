@@ -1007,6 +1007,25 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $fixture.operations.Count | Should -Be 0
         }
 
+        It 'blocks recovery validator launch when flushing its published intent fails' {
+            $fixture.intentAtFlush=$null
+            Mock Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment -ParameterFilter { $Path -ceq $global:ClcTestLifecycle.journal } {
+                $global:ClcTestLifecycle.intentAtFlush=(Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json).helper.status
+                throw [IO.IOException]::new('Injected recovery intent flush failure')
+            }
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryIntentUnconfirmed*'
+            $fixture.intentAtFlush | Should -BeExactly 'Intent'
+            $journal=Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json
+            $journal.helper.status | Should -BeExactly 'Intent'
+            $journal.errorCode | Should -BeExactly 'Clc.RecoveryIntentUnconfirmed'
+            (Test-Path -LiteralPath $commitment) | Should -BeFalse
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.HelperQuiescenceUnknown*'
+            Should -Invoke Start-ClcApplicationValidator -ModuleName Clc.Deployment -Times 0 -Exactly
+            $fixture.operations.Count | Should -Be 0
+        }
+
         It 'preserves the published marker and blocks IIS changes and retry when the volume flush fails' {
             $fixture.markerAtFlush=$false
             Mock Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment -ParameterFilter { $Path -like '*\before-recovery.json' } {
@@ -1022,7 +1041,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
             { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'
-            Should -Invoke Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment -Times 1 -Exactly
+            Should -Invoke Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter { $Path -like '*\before-recovery.json' }
             $fixture.launches | Should -Be 1
             $fixture.operations.Count | Should -Be 0
         }
