@@ -120,6 +120,23 @@ function Write-ClcLocalRecord {
     $null=Read-ClcJson $bytes $Record.recordKind
     Write-ClcLocalBytes $Path $bytes -Replace:$Replace
 }
+# Under the target lock, null means publication could not be resolved from disk.
+function Write-ClcAttemptState {
+    param($Context,$Reference,[ref] $Pending)
+    try {
+        Write-ClcLocalRecord $Context.layout.state $Context.state -Replace
+        $Pending.Value=$null -ne $Context.state.pending
+    } catch {
+        $Pending.Value=$null
+        try { $observed=Read-ClcLocalRecord $Context.layout.state state }
+        catch {
+            Stop-ClcError Clc.InvalidState "Could not confirm state publication for attempt $($Reference.attemptId). Preserve its records and inspect state.json and IIS before proceeding."
+        }
+        $Pending.Value=$null -ne $observed.pending -and (Test-ClcSameReference $observed.pending $Reference)
+        throw
+    }
+}
+
 function Get-ClcUtc {
     [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ',[Globalization.CultureInfo]::InvariantCulture)
 }

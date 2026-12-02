@@ -155,6 +155,13 @@ namespace Clc.Foundation {
                 if (!SetFileInformationByHandle(handle,4,data,1)) throw Failure();
             } finally { Marshal.FreeHGlobal(data); }
         }
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern bool GetDiskFreeSpaceW(string root, out uint sectorsPerCluster, out uint bytesPerSector, out uint freeClusters, out uint totalClusters);
+        public static long AllocationUnitSize(string root) {
+            if (!GetDiskFreeSpaceW(root, out uint sectors, out uint bytes, out _, out _)) throw Failure();
+            if (sectors == 0 || bytes == 0) throw new IOException("Volume allocation unit is unavailable.");
+            return checked((long)sectors * bytes);
+        }
         public static string DriveTarget(string drive) {
             var value = new StringBuilder(1024);
             if (QueryDosDeviceW(drive, value, 1024) == 0) throw Failure();

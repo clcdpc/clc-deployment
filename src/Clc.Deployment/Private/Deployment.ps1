@@ -123,10 +123,12 @@ function New-ClcDeploymentResult {
         workerCount=$Iis.workerCount;siteAutoStart=$Iis.siteAutoStart;poolAutoStart=$Iis.poolAutoStart}
 }
 function Stop-ClcFailedAttempt {
-    param($ErrorRecord,$Context,$Attempt,$Paths,[bool] $IisEffects)
+    param($ErrorRecord,$Context,$Attempt,$Paths,[bool] $IisEffects,[switch] $PreserveJournal)
     $finding=Get-ClcSafeFinding $ErrorRecord
-    $Attempt.errorCode=$finding.code
-    try { Write-ClcLocalRecord $Paths.journal $Attempt -Replace } catch { }
+    if (-not $PreserveJournal) {
+        $Attempt.errorCode=$finding.code
+        try { Write-ClcLocalRecord $Paths.journal $Attempt -Replace } catch { }
+    }
     if ($IisEffects) {
         # Each operation independently rechecks the dedicated IIS association.
         # Try both stops even if disabling startup or one stop failed.
