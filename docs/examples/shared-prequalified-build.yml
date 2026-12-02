@@ -41,10 +41,21 @@ jobs:
         id: restore
         shell: pwsh
         run: |
-          $lock = 'src/Example/release.lock.json'
-          $digest = & ./machinery/tools/release/Get-ClcDependencyLockSha256.ps1 -SourceRoot $PWD.Path -RelativePath $lock
-          dotnet restore src/Example/Example.csproj --locked-mode --lock-file-path (Join-Path $PWD $lock) --runtime win-x64 -p:Configuration=Release -p:SelfContained=false
+          # Set NuGetLockFilePath in Example.csproj, for example release.lock.json.
+          . ./machinery/tools/release/Restore.Common.ps1
+          $dotnet = (Get-Command dotnet -CommandType Application).Source
+          $sdkVersion = & $dotnet --version
+          if ($LASTEXITCODE -ne 0) { throw 'Producer SDK identity is unavailable.' }
+          $project = Join-Path $PWD 'src/Example/Example.csproj'
+          $restore = @('-p:RestoreLockedMode=true', '-p:RestoreForce=true', '-p:RuntimeIdentifier=win-x64', '-p:Configuration=Release', '-p:SelfContained=false')
+          $graph = Join-Path $env:CLC_HOSTED_SCRATCH 'application.dg.json'
+          $selectedLock = Get-ClcRestoreLockPath $dotnet $sdkVersion $project $graph $restore
+          $lock = [IO.Path]::GetRelativePath($PWD.Path, $selectedLock).Replace('\', '/')
+          $captureLock = './machinery/tools/release/Get-ClcDependencyLockSha256.ps1'
+          $digest = & $captureLock -SourceRoot $PWD.Path -RelativePath $lock
+          & $dotnet restore $project @restore
           if ($LASTEXITCODE -ne 0) { throw 'Locked application restore failed.' }
+          if ((& $captureLock -SourceRoot $PWD.Path -RelativePath $lock) -cne $digest) { throw 'Application lock changed during restore.' }
           "lock_sha256=$digest" >> $env:GITHUB_OUTPUT
       # Build, qualify and publish that restore with --no-restore to CLC_HOSTED_SCRATCH/qualified-publish.
       - name: Package already qualified application files

@@ -142,6 +142,46 @@ try {
     Assert-FixtureLock 'prequalified-retained' $namedHash
     Invoke-FixturePackage 'prequalified-no-lock' $qualified
     Assert-FixtureLock 'prequalified-no-lock' $null
+
+    $example = Join-Path $Work 'example'
+    $app = [IO.Directory]::CreateDirectory((Join-Path $example 'src/Example')).FullName
+    $library = [IO.Directory]::CreateDirectory((Join-Path $example 'src/Library')).FullName
+    $exampleTools = [IO.Directory]::CreateDirectory((Join-Path $example 'machinery/tools')).FullName
+    Copy-Item -LiteralPath "$toolkit/tools/release" -Destination $exampleTools -Recurse
+    Copy-Item -LiteralPath "$toolkit/tools/Distribution.Common.ps1" -Destination $exampleTools
+    Copy-Item -LiteralPath "$fixture/NuGet.Config" -Destination $example
+    $appProject = [IO.File]::ReadAllText((Join-Path $fixture 'App/Probe.csproj'))
+    $appProject = $appProject.Replace('</PropertyGroup>', '<NuGetLockFilePath>qualified.lock.json</NuGetLockFilePath></PropertyGroup>')
+    $appProject = $appProject.Replace('</Project>', '<ItemGroup><ProjectReference Include="../Library/Library.csproj" /></ItemGroup></Project>')
+    [IO.File]::WriteAllText((Join-Path $app 'Example.csproj'), $appProject)
+    [IO.File]::WriteAllText((Join-Path $library 'Library.csproj'), @'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+  <ItemGroup><PackageReference Include="xunit" Version="2.9.3" /></ItemGroup>
+</Project>
+'@)
+    $workflow = Get-Content -LiteralPath "$repository/docs/examples/shared-prequalified-build.yml" -Raw
+    $step = [regex]::Match($workflow, '(?m)^        id: restore\r?\n        shell: pwsh\r?\n        run: \|\r?\n((?: {10}[^\r\n]+\r?\n)+)')
+    if (-not $step.Success) { throw 'The example restore step is missing.' }
+    $env:CLC_HOSTED_SCRATCH = $Work
+    $env:GITHUB_OUTPUT = Join-Path $Work 'example-outputs.txt'
+    $env:Path = (Split-Path $DotnetPath) + ';' + $env:Path
+    Push-Location $example
+    try {
+        & $DotnetPath restore src/Example/Example.csproj --use-lock-file --runtime win-x64 -p:Configuration=Release -p:SelfContained=false
+        if ($LASTEXITCODE -ne 0) { throw 'Could not generate the example project locks.' }
+        $applicationLock = Join-Path $app 'qualified.lock.json'
+        $libraryLock = Join-Path $library 'packages.lock.json'
+        $applicationHash = (Get-FileHash -LiteralPath $applicationLock).Hash.ToLowerInvariant()
+        $libraryHash = (Get-FileHash -LiteralPath $libraryLock).Hash.ToLowerInvariant()
+        [IO.File]::WriteAllText((Join-Path $app 'release.lock.json'), [IO.File]::ReadAllText($applicationLock) + [Environment]::NewLine)
+        & ([scriptblock]::Create($step.Groups[1].Value))
+        if ((Get-Content -LiteralPath $env:GITHUB_OUTPUT) -cne "lock_sha256=$applicationHash" -or
+            $applicationHash -ceq $libraryHash -or (Get-FileHash -LiteralPath $libraryLock).Hash.ToLowerInvariant() -cne $libraryHash) {
+            throw 'The example must record the selected application lock and preserve the referenced project lock.'
+        }
+        Write-Host 'Prequalified example restored the application and its referenced project with distinct locks.'
+    } finally { Pop-Location }
 } finally {
     $global:ClcReleaseFixtureHttp.Dispose()
 }
