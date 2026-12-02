@@ -156,7 +156,9 @@ function Invoke-ClcReleaseApi {
             if ($actionsDownload) { return Copy-SharedReleaseArtifactResponse $response.Content $ArtifactStream $ExpectedSize }
             $responseBytes=Read-SharedReleaseBoundedResponseBytes $response.Content 4194304 $CancellationToken
             $json=[Text.UTF8Encoding]::new($false,$true).GetString($responseBytes) | ConvertFrom-Json -AsHashtable -DateKind String -NoEnumerate
-            if ($null -eq $json) { throw 'GitHub returned an empty JSON response.' }
+            if ($null -eq $json -and $Path.StartsWith('/repos/'+$Repository+'/releases/tags/',[StringComparison]::Ordinal)) {
+                throw 'GitHub returned an empty JSON response for the requested release tag.'
+            }
             return ,$json
         } finally { $response.Dispose() }
     } finally { $request.Dispose(); $client.Dispose() }
