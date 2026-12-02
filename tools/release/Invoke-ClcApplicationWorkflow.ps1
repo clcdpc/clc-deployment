@@ -18,8 +18,8 @@ $ErrorActionPreference='Stop'
 if ([IO.Directory]::Exists($OutputDirectory) -or [IO.File]::Exists($OutputDirectory)) { throw 'Workflow evidence directory must be new.' }
 $null=[IO.Directory]::CreateDirectory($OutputDirectory)
 $claims=$ClaimsJson | ConvertFrom-Json -AsHashtable -DateKind String
-$api={param($method,$path,$body,$ArtifactStream,[long]$ExpectedSize,[Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None)
-    Invoke-ClcReleaseApi -Repository $Repository -Method $method -Path $path -Body $body -ArtifactStream $ArtifactStream -ExpectedSize $ExpectedSize -CancellationToken $CancellationToken
+$api={param($method,$path,$body,$ArtifactStream,[long]$ExpectedSize,[Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None,[hashtable] $PageInfo)
+    Invoke-ClcReleaseApi -Repository $Repository -Method $method -Path $path -Body $body -ArtifactStream $ArtifactStream -ExpectedSize $ExpectedSize -CancellationToken $CancellationToken -PageInfo $PageInfo
 }
 function Write-WorkflowOutput([string] $Name,[string] $Value) {
     if ($Value.Contains("`n") -or $Value.Contains("`r")) { throw 'Workflow output contains a line break.' }
@@ -51,7 +51,7 @@ if ($Action -ceq 'Release') {
     if (($again.source.identity | ConvertTo-Json -Compress) -cne ($source.identity | ConvertTo-Json -Compress) -or
         $again.producer.transportSha256 -cne $producer.transportSha256) { throw 'Release source or artifact changed during verification.' }
     $asset=@{name='release.zip';path=$archive;length=[long](Get-Item -LiteralPath $archive).Length;sha256=$verified.archiveSha256}
-    $hash={param($asset) Get-SharedReleaseGitHubAssetHash $assetClient $Repository $env:GH_TOKEN $asset 1073741824}
+    $hash={param($asset) Get-SharedReleaseGitHubAssetHash $assetClient $Repository $env:GH_TOKEN $asset 1073741824 -AllowActionsResultsRedirect}
     $upload={param($release,$asset) Send-ClcApplicationReleaseAsset $Repository $release $asset}
     $assetClient=New-SharedReleaseHttpClient
     try {

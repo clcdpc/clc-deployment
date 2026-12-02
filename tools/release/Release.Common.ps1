@@ -138,7 +138,7 @@ function Get-ClcVerifiedProducer {
 
 function Invoke-ClcReleaseApi {
     param([string] $Repository,[string] $Method,[string] $Path,$Body=$null,[IO.FileStream] $ArtifactStream,[long] $ExpectedSize,
-        [Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None)
+        [Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None,[hashtable] $PageInfo)
     if (-not $Path.StartsWith('/repos/'+$Repository+'/',[StringComparison]::Ordinal)) { throw 'API path is outside the selected repository.' }
     $actionsDownload=$Path -cmatch ('\A/repos/'+[regex]::Escape($Repository)+'/actions/artifacts/[1-9][0-9]*/zip\z')
     if ($actionsDownload -ne ($null -ne $ArtifactStream)) { throw 'Actions artifact download requires a file stream and its exact API endpoint.' }
@@ -154,6 +154,7 @@ function Invoke-ClcReleaseApi {
             if ([int]$response.StatusCode -eq 404) { return $null }
             if (-not $response.IsSuccessStatusCode -or ($Method -ceq 'GET' -and -not $actionsDownload -and [int]$response.StatusCode -ne 200)) { throw ('GitHub request refused; status '+[int]$response.StatusCode+'.') }
             if ($actionsDownload) { return Copy-SharedReleaseArtifactResponse $response.Content $ArtifactStream $ExpectedSize }
+            if ($null -ne $PageInfo -and $response.Headers.Contains('Link')) { $PageInfo.link=$response.Headers.GetValues('Link') -join ', ' }
             $responseBytes=Read-SharedReleaseBoundedResponseBytes $response.Content 4194304 $CancellationToken
             $json=[Text.UTF8Encoding]::new($false,$true).GetString($responseBytes) | ConvertFrom-Json -AsHashtable -DateKind String -NoEnumerate
             if ($null -eq $json -and $Path.StartsWith('/repos/'+$Repository+'/releases/tags/',[StringComparison]::Ordinal)) {

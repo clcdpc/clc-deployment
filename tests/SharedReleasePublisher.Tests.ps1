@@ -285,7 +285,8 @@ Context 'Canonical toolkit release asset names' {
             'duplicate expected' {$extra=$expected[0].Clone(); $extra.name=$extra.name.ToLowerInvariant(); $expected+=@($extra)}
             'duplicate observed' {$extra=$release.assets[0].Clone(); $extra.name=$extra.name.ToLowerInvariant(); $release.assets+=@($extra)}
         }
-        { Assert-SharedReleaseGitHubAssets $release $identity $expected $hash -AllowMissing } | Should -Throw '*asset name*'
+        $unexpectedHash={ throw 'Unexpected download.' }
+        { Assert-SharedReleaseGitHubAssets $release $identity $expected $unexpectedHash -AllowMissing } | Should -Throw '*asset name*'
     }
 }
 

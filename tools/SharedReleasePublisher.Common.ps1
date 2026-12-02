@@ -181,7 +181,8 @@ function Copy-SharedReleaseArtifactResponse {
 
 function Get-SharedReleaseGitHubAssetHash {
     param([Net.Http.HttpClient] $Client,[string] $Repository,[string] $GitHubToken,$Asset,
-        [ValidateRange(1,1073741824)][long] $MaximumBytes,[TimeSpan] $Timeout = [TimeSpan]::FromMinutes(5))
+        [ValidateRange(1,1073741824)][long] $MaximumBytes,[TimeSpan] $Timeout = [TimeSpan]::FromMinutes(5),
+        [switch] $AllowActionsResultsRedirect)
 
     if (($Asset.id -isnot [int] -and $Asset.id -isnot [long]) -or $Asset.id -le 0) { throw 'GitHub release asset ID is invalid.' }
     if (($Asset.size -isnot [int] -and $Asset.size -isnot [long]) -or $Asset.size -lt 0 -or $Asset.size -gt $MaximumBytes) { throw 'GitHub release asset size exceeds its bound or is invalid.' }
@@ -190,10 +191,14 @@ function Get-SharedReleaseGitHubAssetHash {
     try {
         $request.Headers.Accept.ParseAdd('application/octet-stream')
         $request.Headers.Add('X-GitHub-Api-Version','2022-11-28')
+        $redirectHosts=@('api.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com')
+        if ($AllowActionsResultsRedirect) { $redirectHosts+='results-receiver.actions.githubusercontent.com' }
         $response=Send-SharedReleaseHttpRequest -Client $Client -Request $request -Repository $Repository -GitHubToken $GitHubToken -GitHubAuthorization `
-            -AllowedRedirectHosts @('api.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com') -CancellationToken $deadline.Token
+            -AllowedRedirectHosts $redirectHosts -CancellationToken $deadline.Token
         try {
-            if (-not $response.IsSuccessStatusCode) { throw 'Could not read existing GitHub Release asset bytes.' }
+            if ($response.StatusCode -ne [Net.HttpStatusCode]::OK -or $response.Content.Headers.Contains('Content-Range')) {
+                throw 'Expected a complete GitHub Release asset response.'
+            }
             return Get-SharedReleaseResponseHash $response.Content $Asset.size $deadline.Token
         } finally { $response.Dispose() }
     } finally { $request.Dispose(); $deadline.Dispose() }
@@ -359,12 +364,21 @@ function Get-SharedReleaseByTag {
             if (-not [string]::Equals($release.tag_name,$Tag,[StringComparison]::Ordinal)) { throw 'Existing release source or classification conflicts with the requested tag.' }
             return $release
         }
-        # Keep one ID per full page to catch cycles, and the previous page's IDs to detect overlap.
+        # Keep one ID per continued page to catch cycles, and the previous page's IDs to detect overlap.
         $pageStarts=[Collections.Generic.HashSet[long]]::new()
         $previousPage=[Collections.Generic.HashSet[long]]::new()
         for ($page=1; ; $page++) {
-            $releases=& $GetJson ($path+'?per_page=100&page='+$page) $deadline.Token
+            $pageInfo=@{link=$null}
+            $releases=& $GetJson ($path+'?per_page=100&page='+$page) $deadline.Token $pageInfo
             if ($releases -isnot [array] -or $releases.Count -gt 100) { throw 'Expected a bounded GitHub releases array.' }
+            # Read the advertised continuation without following a URL supplied in the header.
+            $nextLinks=[regex]::Matches([string]$pageInfo.link,'(?i)<([^<>]+)>\s*;\s*rel\s*=\s*"next"')
+            if ($nextLinks.Count -gt 0) {
+                if ($nextLinks.Count -ne 1 -or $nextLinks[0].Groups[1].Value -cnotmatch ('[?&]page='+($page+1)+'(?:&|$)')) {
+                    throw 'GitHub release pagination advertised an unexpected next page. Retry the lookup.'
+                }
+                if ($releases.Count -eq 0) { throw 'GitHub release pagination returned an empty page with a next link. Retry the lookup.' }
+            }
             $pageIds=[Collections.Generic.HashSet[long]]::new()
             $match=$null
             foreach ($item in $releases) {
@@ -378,7 +392,7 @@ function Get-SharedReleaseByTag {
             }
             $deadline.Token.ThrowIfCancellationRequested()
             if ($null -ne $match) { return $match }
-            if ($releases.Count -lt 100) { return $null }
+            if ($releases.Count -lt 100 -and $nextLinks.Count -eq 0) { return $null }
             $null=$pageStarts.Add($releases[0].id)
             $previousPage=$pageIds
         }
@@ -420,9 +434,11 @@ function Assert-SharedReleaseGitHubAssets {
         if ($asset.name -isnot [string] -or -not $seen.Add($asset.name) -or -not $expected.ContainsKey($asset.name)) {
             throw ('Existing release asset name conflicts with the verified set. Inspect the release. Expected exact names are '+($expected.Keys -join ', ')+'.')
         }
-        if ($asset.size -ne $expected[$asset.name].length -or (& $AssetHash $asset) -cne $expected[$asset.name].sha256) { throw 'Existing release assets conflict with verified bytes. Inspect the retained release.' }
     }
     if (-not $AllowMissing -and $seen.Count -ne $expected.Count) { throw 'Completed release is missing expected assets.' }
+    foreach ($asset in $Release.assets) {
+        if ($asset.size -ne $expected[$asset.name].length -or (& $AssetHash $asset) -cne $expected[$asset.name].sha256) { throw 'Existing release assets conflict with verified bytes. Inspect the retained release.' }
+    }
     return @($Assets | Where-Object {-not $seen.Contains($_.name)})
 }
 
@@ -437,7 +453,10 @@ function Invoke-SharedReleaseGitHubPublication {
         $file=Get-Item -LiteralPath $asset.path
         if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not [string]::Equals($file.Name,$asset.name,[StringComparison]::Ordinal) -or $file.Length -ne $asset.length -or $file.Length -gt 1073741824 -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $asset.sha256) { throw 'Publication input bytes changed.' }
     }
-    $get={param($path,[Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None) & $Api GET $path $null -CancellationToken $CancellationToken}
+    $get={
+        param($path,[Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None,[hashtable] $PageInfo)
+        & $Api GET $path $null -CancellationToken $CancellationToken -PageInfo $PageInfo
+    }
     $release=Get-SharedReleaseByTag $repo $Identity.tag $get
     if ($null -eq $release) {
         $body=@{tag_name=$Identity.tag;target_commitish=$Identity.sourceCommit;name=$Identity.tag;draft=$true;prerelease=($Identity.prerelease);body='Verified application release. Publication does not authorize deployment.'}

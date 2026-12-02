@@ -87,6 +87,8 @@ try {
         default { 'Release','Route' }
     }
     $env:CLC_FIXTURE_HOST_CALLS=Join-Path $Work 'host-calls.txt'
+    $assetStorage=if ($Scenario -ceq 'retry-publication') {'https://results-receiver.actions.githubusercontent.com/package'}
+        else {'https://release-assets.githubusercontent.com/package'}
     foreach ($stage in $stages) {
         $action=$stage.Split('-')[0]
         $fail=$stage.EndsWith('-fail')
@@ -115,9 +117,16 @@ try {
         $global:ClcReleaseFixtureHttp.Enqueue(200, $null, $transportBytes)
         Add-ProducerResponses
         if ($fail -and $action -ceq 'Release') { $global:ClcReleaseFixtureHttp.Enqueue(503,$null,[byte[]]::new(0)) }
+        elseif ($action -ceq 'Release' -and $Scenario -ceq 'retry-publication') {
+            $global:ClcReleaseFixtureHttp.Enqueue(404,$null,[byte[]]::new(0))
+            $next='<https://api.github.com/repositories/123/releases?per_page=100&page=2>; rel="next"'
+            $firstPage=[Text.Encoding]::UTF8.GetBytes('[{"id":986,"tag_name":"v1.2.2"}]')
+            $global:ClcReleaseFixtureHttp.Enqueue(200,$null,$firstPage,$next)
+            Add-JsonResponse @($published)
+        }
         else { Add-JsonResponse $published }
         if ($action -ceq 'Release' -and -not $fail) {
-            $global:ClcReleaseFixtureHttp.Enqueue(302, 'https://release-assets.githubusercontent.com/package', [byte[]]::new(0))
+            $global:ClcReleaseFixtureHttp.Enqueue(302, $assetStorage, [byte[]]::new(0))
             $global:ClcReleaseFixtureHttp.Enqueue(200, $null, $archiveBytes)
         }
 
@@ -165,7 +174,7 @@ try {
         throw 'Qualification did not use the retained producer attempt at both checks.'
     }
     if (@($http.RequestMethods | Where-Object { $_ -cne 'GET' }).Count -ne 0) { throw 'The fixture attempted to mutate the release.' }
-    foreach ($path in @('https://fixture.blob.core.windows.net/artifact', 'https://release-assets.githubusercontent.com/package')) {
+    foreach ($path in @('https://fixture.blob.core.windows.net/artifact', $assetStorage)) {
         $index = $http.RequestUris.IndexOf($path)
         if ($index -lt 0 -or $http.AuthorizationValues[$index] -or $http.AcceptValues[$index - 1] -cne 'application/octet-stream') {
             throw 'Binary redirect handling differed from the expected credential boundary.'

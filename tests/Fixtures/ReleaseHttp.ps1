@@ -41,6 +41,7 @@ namespace ClcReleaseTests {
     public sealed class ResponseSpec {
         public int StatusCode;
         public string Location;
+        public string Link;
         public HttpContent Content;
     }
 
@@ -52,8 +53,9 @@ namespace ClcReleaseTests {
         public readonly Queue<ResponseSpec> Responses = new Queue<ResponseSpec>();
         public bool HeadersCanceled { get; private set; }
 
-        public void Enqueue(int statusCode, string location, byte[] body) {
-            EnqueueContent(statusCode, location, new ByteArrayContent(body ?? Array.Empty<byte>()));
+        public void Enqueue(int statusCode, string location, byte[] body, string link = null) {
+            Responses.Enqueue(new ResponseSpec { StatusCode = statusCode, Location = location, Link = link,
+                Content = new ByteArrayContent(body ?? Array.Empty<byte>()) });
         }
 
         public void EnqueueContent(int statusCode, string location, HttpContent content) {
@@ -77,6 +79,7 @@ namespace ClcReleaseTests {
             HttpResponseMessage response = new HttpResponseMessage((HttpStatusCode)item.StatusCode);
             response.Content = item.Content;
             if (!String.IsNullOrEmpty(item.Location)) response.Headers.Location = new Uri(item.Location, UriKind.RelativeOrAbsolute);
+            if (item.Link != null) response.Headers.Add("Link", item.Link);
             return response;
         }
     }

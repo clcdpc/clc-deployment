@@ -38,7 +38,7 @@ try {
     $githubClient.DefaultRequestHeaders.UserAgent.ParseAdd('clc-deployment-release/1')
 
     function Get-GitHubJson([string] $Method,[string] $Path,$Body=$null,[switch] $NotFoundIsNull,
-        [Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None) {
+        [Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None,[hashtable] $PageInfo) {
         $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method),'https://api.github.com'+$Path)
         try {
             $request.Headers.Accept.ParseAdd('application/vnd.github+json')
@@ -48,6 +48,7 @@ try {
             try {
                 if ($NotFoundIsNull -and [int]$response.StatusCode -eq 404) { return $null }
                 if (-not $response.IsSuccessStatusCode -or ($Method -ceq 'GET' -and [int]$response.StatusCode -ne 200)) { throw 'GitHub release API request failed.' }
+                if ($null -ne $PageInfo -and $response.Headers.Contains('Link')) { $PageInfo.link=$response.Headers.GetValues('Link') -join ', ' }
                 $responseBytes=Read-SharedReleaseBoundedResponseBytes -Content $response.Content -MaximumBytes 4194304 -CancellationToken $CancellationToken
                 $text=[Text.UTF8Encoding]::new($false,$true).GetString($responseBytes)
                 $json=$text | ConvertFrom-Json -AsHashtable -DateKind String -NoEnumerate
@@ -90,8 +91,8 @@ try {
     }
 
     $release=Get-SharedReleaseByTag $Repository $Tag {
-        param($path,$token)
-        Get-GitHubJson GET $path -NotFoundIsNull -CancellationToken $token
+        param($path,$token,$pageInfo)
+        Get-GitHubJson GET $path -NotFoundIsNull -CancellationToken $token -PageInfo $pageInfo
     }
     $releaseAlreadyPublished=$false
     if ($null -ne $release) {
@@ -124,8 +125,8 @@ try {
     }
 
     $githubResult=Invoke-SharedReleaseGitHubPublication $githubIdentity $githubAssets `
-        {param($method,$path,$body,[Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None)
-            Get-GitHubJson $method $path $body -NotFoundIsNull:($method -ceq 'GET') -CancellationToken $CancellationToken} `
+        {param($method,$path,$body,[Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None,[hashtable] $PageInfo)
+            Get-GitHubJson $method $path $body -NotFoundIsNull:($method -ceq 'GET') -CancellationToken $CancellationToken -PageInfo $PageInfo} `
         $assetHash `
         {param($release,$asset) Upload-ReleaseAsset $release $asset.path}
     [pscustomobject]@{nuGet=$nuGetResult;githubRelease=$(if ($githubResult.status -ceq 'Preserved') {'already-published-identical'} else {'published'});tag=$Tag;version=$version}

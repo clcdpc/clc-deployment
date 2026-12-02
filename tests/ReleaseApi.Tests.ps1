@@ -129,6 +129,36 @@ Describe 'Application release GitHub REST responses' {
         $script:handler.RequestUris.Count | Should -Be 2
     }
 
+    It 'continues after a short release page with a next link' {
+        $next='<https://api.github.com/repositories/123/releases?per_page=100&page=2>; rel="next"'
+        $script:handler.Enqueue(404,$null,[byte[]]::new(0))
+        $script:handler.Enqueue(200,$null,[Text.Encoding]::UTF8.GetBytes('[{"id":1,"tag_name":"old"}]'),$next)
+        $script:handler.Enqueue(200,$null,[Text.Encoding]::UTF8.GetBytes('[{"id":2,"tag_name":"v1","draft":true}]'))
+        $get={
+            param($path,$token,$pageInfo)
+            Invoke-ClcReleaseApi $script:repository GET $path -CancellationToken $token -PageInfo $pageInfo
+        }
+        $draft=Get-SharedReleaseByTag $script:repository v1 $get
+        $draft.id | Should -Be 2
+        $draft.draft | Should -BeTrue
+        $script:handler.RequestUris[2] | Should -BeExactly 'https://api.github.com/repos/example/portal/releases?per_page=100&page=2'
+    }
+
+    It 'rejects malformed release pagination for <Case>' -ForEach @(
+        @{Case='empty page with a next link';Page=2;Body='[]';Message='*empty page with a next link*'},
+        @{Case='a self link';Page=1;Body='[{"id":1,"tag_name":"old"}]';Message='*unexpected next page*'}
+    ) {
+        $next='<https://api.github.com/repositories/123/releases?per_page=100&page='+$Page+'>; rel="next"'
+        $script:handler.Enqueue(404,$null,[byte[]]::new(0))
+        $script:handler.Enqueue(200,$null,[Text.Encoding]::UTF8.GetBytes($Body),$next)
+        $get={
+            param($path,$token,$pageInfo)
+            Invoke-ClcReleaseApi $script:repository GET $path -CancellationToken $token -PageInfo $pageInfo
+        }
+        { Get-SharedReleaseByTag $script:repository v1 $get } | Should -Throw $Message
+        $script:handler.RequestUris.Count | Should -Be 2
+    }
+
     Context 'Streamed GitHub Release asset hashes' {
         BeforeEach { $assetClient=New-SharedReleaseHttpClient }
         AfterEach { $assetClient.Dispose() }
@@ -188,8 +218,16 @@ Describe 'Application release GitHub REST responses' {
             { Get-SharedReleaseGitHubAssetHash $assetClient $script:repository $env:GH_TOKEN @{id=42;size=65} 64 } | Should -Throw '*size exceeds its bound*'
             $script:handler.RequestUris.Count | Should -Be 0
         }
-        It 'rejects a storage redirect outside the release host list' {
-            $script:handler.Enqueue(302,'https://fixture.blob.core.windows.net/asset',[byte[]]::new(0))
+        It 'rejects a range response even when it contains the exact expected bytes' -ForEach @(@{Status=200},@{Status=206}) {
+            $content=[Net.Http.ByteArrayContent]::new([byte[]]@(255,0,128))
+            $content.Headers.ContentRange=[Net.Http.Headers.ContentRangeHeaderValue]::new(0,2,6)
+            $script:handler.EnqueueContent($Status,$null,$content)
+            { Get-SharedReleaseGitHubAssetHash $assetClient $script:repository $env:GH_TOKEN @{id=42;size=3} 32 } | Should -Throw '*complete GitHub Release asset response*'
+        }
+        It 'rejects <Endpoint> outside the default release host list' -ForEach @(
+            @{Endpoint='fixture.blob.core.windows.net'},@{Endpoint='results-receiver.actions.githubusercontent.com'}
+        ) {
+            $script:handler.Enqueue(302,"https://$Endpoint/asset",[byte[]]::new(0))
             { Get-SharedReleaseGitHubAssetHash $assetClient $script:repository $env:GH_TOKEN @{id=42;size=4} 4 } | Should -Throw '*not allowlisted*'
             $script:handler.RequestUris.Count | Should -Be 1
         }
