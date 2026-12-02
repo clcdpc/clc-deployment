@@ -433,6 +433,54 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $fixture.iis.siteAutoStart | Should -BeTrue
     }
 
+    It 'stops IIS and preserves the journal when final <Operation> state is unreadable after a <Boundary> failure' -Tag Transaction -ForEach @(
+        @{Operation='deploy';Boundary='pre-rename'},@{Operation='restore';Boundary='pre-rename'},
+        @{Operation='deploy';Boundary='post-rename'},@{Operation='restore';Boundary='post-rename'}
+    ) {
+        $deploy=New-LifecycleRelease $fixture 1
+        $null=Invoke-ClcIisDeployment @deploy
+        $upgrade=New-LifecycleRelease $fixture 2
+        if ($Operation -eq 'restore') {
+            $fixture.health=$false
+            { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+            $attempt=Get-UnresolvedAttempt $fixture
+            $fixture.health=$true
+        }
+        $fixture.publish=$Boundary -eq 'post-rename'
+        $fixture.heldState=$null
+        Mock Write-ClcLocalBytes -ModuleName Clc.Deployment -ParameterFilter {
+            $Path -eq $global:ClcTestLifecycle.layout.state -and
+                $null -eq ([Text.Encoding]::UTF8.GetString($Bytes) | ConvertFrom-Json).pending
+        } {
+            $target=$global:ClcTestLifecycle
+            $pending=(Get-Content $Path -Raw | ConvertFrom-Json).pending
+            $target.journal=Join-Path $target.layout.deployment "attempt-$($pending.attemptId)\attempt.json"
+            $target.journalHash=(Get-FileHash $target.journal).Hash
+            if ($target.publish) {
+                [IO.File]::WriteAllBytes($Path+'.published',$Bytes)
+                [IO.File]::Move($Path+'.published',$Path,$true)
+            }
+            $target.heldState=[IO.File]::Open($Path,'Open','Read','None')
+            throw 'injected publication error with unreadable state'
+        }
+        try {
+            if ($Operation -eq 'restore') {
+                { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'final-state' } | Should -Throw -ErrorId 'Clc.InvalidState*'
+            } else {
+                { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.InvalidState*'
+            }
+        } finally { if ($fixture.heldState) { $fixture.heldState.Dispose() } }
+        (Get-FileHash $fixture.journal).Hash | Should -BeExactly $fixture.journalHash
+        $state=Get-LifecycleState $fixture
+        if ($fixture.publish) { $state.pending | Should -BeNullOrEmpty }
+        else { $state.pending.tag | Should -BeExactly $upgrade.ReleaseTag }
+        $fixture.iis.siteState | Should -Be 'Stopped'
+        $fixture.iis.poolState | Should -Be 'Stopped'
+        $fixture.iis.workerCount | Should -Be 0
+        $fixture.iis.siteAutoStart | Should -BeFalse
+        $fixture.iis.poolAutoStart | Should -BeFalse
+    }
+
     It 'admits first-install payloads through exactly the future backup boundary' -Tag Transaction {
         $paths=Invoke-TestPrivate Get-ClcAttemptPaths @($fixture.layout,[guid]::NewGuid().ToString('D'))
         $leaf='x'*(239-$paths.backup.Length)
@@ -450,18 +498,21 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Get-Item -LiteralPath (Join-Path $result.retainedPath "backup\$leaf")).Length | Should -Be 4096
     }
 
-    It 'rejects insufficient <Phase> space before an IIS change' -Tag Transaction -ForEach @(
-        @{Phase='staging'},@{Phase='replacement'}
+    It 'rejects insufficient <Phase> space with <Unit> byte allocation units before an IIS change' -Tag Transaction -ForEach @(
+        @{Phase='staging';Unit=4096L},@{Phase='replacement';Unit=4096L},
+        @{Phase='staging';Unit=65536L},@{Phase='replacement';Unit=65536L}
     ) {
         $first=New-LifecycleRelease $fixture 1
         $null=Invoke-ClcIisDeployment @first
         $second=New-LifecycleRelease $fixture 2
         $original=(Get-FileHash $fixture.layout.state).Hash
         $fixture.operations.Clear()
+        $fixture.unit=$Unit
+        $fixture.lowSpace=if ($Unit -eq 65536) { 16MB+128KB } else { 16MB }
         $fixture.lowStage=$Phase -eq 'staging'
         Mock Get-ClcVolumeCapacity -ModuleName Clc.Deployment {
             $low=$global:ClcTestLifecycle.lowStage -or $Path -eq $global:ClcTestLifecycle.layout.application
-            @{id='disk';root='C:\';available=$(if ($low) { 16MB } else { 1GB })}
+            @{id='disk';root='C:\';allocationUnit=$global:ClcTestLifecycle.unit;available=$(if ($low) { $global:ClcTestLifecycle.lowSpace } else { 1GB })}
         }
         { Invoke-ClcIisDeployment @second } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
         $fixture.operations.Count | Should -Be 0
@@ -476,11 +527,26 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         }
     }
 
+    It 'rounds each of 1024 small payloads separately on a 64 KiB volume' -Tag Transaction {
+        $previous=@(@{path='application/previous';length=8192L})
+        $candidate=@(foreach ($i in 1..1024) { @{path="application/file-$i";length=8192L} })
+        $fixture.unit=4KB
+        Mock Get-ClcVolumeCapacity -ModuleName Clc.Deployment {
+            @{id='disk';root='C:\';allocationUnit=$global:ClcTestLifecycle.unit;available=32MB}
+        }
+        $check={ Invoke-TestPrivate Assert-ClcReplacementCapacity @($fixture.layout,$previous,$candidate) }
+        & $check
+        # 8 MiB of logical data needs 64 MiB of clusters before metadata.
+        $fixture.unit=64KB
+        { & $check } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
+    }
+
     It 'charges backup, both work files and live installation and restore space to their destination volumes' -Tag Transaction {
-        $previous=@{bytes=200L;largest=50L}
-        $candidate=@{bytes=300L;largest=70L}
-        $fixture.workSpace=@{id='work';root='W:\';available=16MB+320L}
-        $fixture.liveSpace=@{id='live';root='L:\';available=16MB+500L}
+        $previous=@(@{path='application/old';length=65537L})
+        $candidate=@(@{path='application/new';length=8192L})
+        # Work: 76 KiB backup + 72 and 12 KiB temps. Live: 196 and 132 KiB trees.
+        $fixture.workSpace=@{id='work';root='W:\';allocationUnit=4KB;available=16MB+160KB}
+        $fixture.liveSpace=@{id='live';root='L:\';allocationUnit=64KB;available=16MB+328KB}
         Mock Get-ClcVolumeCapacity -ModuleName Clc.Deployment {
             if ($Path -eq $global:ClcTestLifecycle.layout.deployment) { return $global:ClcTestLifecycle.workSpace.Clone() }
             return $global:ClcTestLifecycle.liveSpace.Clone()
@@ -493,7 +559,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $fixture.liveSpace.available--
         { & $check } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
         $fixture.liveSpace.id='work'
-        $fixture.liveSpace.available=16MB+819L
+        $fixture.liveSpace.allocationUnit=4KB
+        $fixture.liveSpace.available=16MB+252KB-1
         { & $check } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
         $fixture.liveSpace.available++
         & $check

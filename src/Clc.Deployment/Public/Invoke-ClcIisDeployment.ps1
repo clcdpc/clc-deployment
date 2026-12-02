@@ -51,8 +51,8 @@ function Invoke-ClcIisDeployment {
         $reference=@{attemptId=[guid]::NewGuid().ToString('D');tag=$tag.tag;archiveSha256=$package.archiveSha256;manifestSha256=$package.manifestSha256}
         $paths=Get-ClcAttemptPaths $layout $reference.attemptId
         Assert-ClcDeploymentPaths $layout $paths $previousFiles $manifest.files
-        $candidateSize=Get-ClcPayloadFootprint $manifest.files
         $stageVolume=Get-ClcVolumeCapacity $layout.deployment
+        $candidateSize=Get-ClcPayloadFootprint $manifest.files $stageVolume.allocationUnit
         Assert-ClcFreeSpace $stageVolume $candidateSize.bytes
         $attempt=[ordered]@{schemaVersion=1;recordKind='attempt';applicationId=$ApplicationId;targetId=$TargetId;
             release=$reference;previous=$(if ($null -ne $context.state.current) {$context.state.current.release});
@@ -67,7 +67,7 @@ function Invoke-ClcIisDeployment {
         Expand-ClcApplication $archive $manifest $paths.stage
         $configuration=Invoke-ClcApplicationValidation $context $attempt $paths $manifest $paths.stage
 
-        Assert-ClcReplacementCapacity $layout (Get-ClcPayloadFootprint $previousFiles) $candidateSize
+        Assert-ClcReplacementCapacity $layout $previousFiles $manifest.files
         $attempt.phase='Stopping'
         Write-ClcLocalRecord $paths.journal $attempt -Replace
         $iisEffects=$true
@@ -96,7 +96,10 @@ function Invoke-ClcIisDeployment {
         Write-ClcAttemptState $context $reference ([ref]$pending)
         return New-ClcDeploymentResult 'Deployed' $context $reference $paths $iis $manifest.releaseId
     } catch {
-        if ($pending) { Stop-ClcFailedAttempt $_ $context $attempt $paths $iisEffects }
+        $unknownState=$null -eq $pending
+        if ($pending -or ($unknownState -and $iisEffects)) {
+            Stop-ClcFailedAttempt $_ $context $attempt $paths $iisEffects -PreserveJournal:$unknownState
+        }
         $finding=Get-ClcSafeFinding $_
         Stop-ClcError $finding.code $finding.message
     } finally {

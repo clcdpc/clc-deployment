@@ -94,7 +94,10 @@ function Restore-ClcIisDeployment {
         Write-ClcAttemptState $context $reference ([ref]$recovering)
         return New-ClcDeploymentResult $status $context $reference $paths $iis $releaseId
     } catch {
-        if ($recovering) { Stop-ClcFailedAttempt $_ $context $attempt $paths $iisEffects }
+        $unknownState=$null -eq $recovering
+        if ($recovering -or ($unknownState -and $iisEffects)) {
+            Stop-ClcFailedAttempt $_ $context $attempt $paths $iisEffects -PreserveJournal:$unknownState
+        }
         $finding=Get-ClcSafeFinding $_
         Stop-ClcError $finding.code $finding.message
     } finally {

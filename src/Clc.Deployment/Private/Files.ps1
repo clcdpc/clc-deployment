@@ -22,24 +22,26 @@ function Assert-ClcDeploymentPaths {
 }
 
 function Get-ClcPayloadFootprint {
-    param([object[]] $Files)
+    param([object[]] $Files,[long] $AllocationUnit)
     $directories=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $bytes=0L
     $largest=0L
     foreach ($file in $Files) {
-        $size=$file.length+4096L
+        $clusters=[long][Math]::Ceiling($file.length / $AllocationUnit)
+        $size=$clusters*$AllocationUnit+4096L
         $bytes+=$size
         $largest=[Math]::Max($largest,$size)
         foreach ($prefix in Get-ClcNamePrefixes $file.path) { $null=$directories.Add($prefix) }
     }
-    return @{bytes=$bytes+4096L*$directories.Count;largest=$largest}
+    return @{bytes=$bytes+[Math]::Max(4096L,$AllocationUnit)*$directories.Count;largest=$largest}
 }
 
 function Get-ClcVolumeCapacity {
     param([string] $Path)
     # Validated host paths are on native drive letters and exclude mount-point reparses.
     $drive=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($Path))
-    return @{id=[Clc.Foundation.NativePaths]::DriveTarget($Path.Substring(0,2));available=$drive.AvailableFreeSpace;root=$drive.Name}
+    return @{id=[Clc.Foundation.NativePaths]::DriveTarget($Path.Substring(0,2));available=$drive.AvailableFreeSpace;
+        root=$drive.Name;allocationUnit=[Clc.Foundation.NativePaths]::AllocationUnitSize($drive.Name)}
 }
 
 function Assert-ClcFreeSpace {
@@ -51,12 +53,18 @@ function Assert-ClcFreeSpace {
 }
 
 function Assert-ClcReplacementCapacity {
-    param($Layout,$Previous,$Candidate)
+    param($Layout,[object[]] $Previous,[object[]] $Candidate)
     $work=Get-ClcVolumeCapacity $Layout.deployment
     $live=Get-ClcVolumeCapacity $Layout.application
     # A failed replacement temp may survive alongside the later recovery temp.
-    $workBytes=$Previous.bytes+$Candidate.largest+$Previous.largest
-    $liveBytes=$Candidate.bytes+$Previous.bytes
+    $previousSize=Get-ClcPayloadFootprint $Previous $work.allocationUnit
+    $candidateSize=Get-ClcPayloadFootprint $Candidate $work.allocationUnit
+    $workBytes=$previousSize.bytes+$candidateSize.largest+$previousSize.largest
+    if ($work.allocationUnit -ne $live.allocationUnit) {
+        $previousSize=Get-ClcPayloadFootprint $Previous $live.allocationUnit
+        $candidateSize=Get-ClcPayloadFootprint $Candidate $live.allocationUnit
+    }
+    $liveBytes=$candidateSize.bytes+$previousSize.bytes
     if ($work.id -ceq $live.id) {
         $live.available=[Math]::Min($work.available,$live.available)
         Assert-ClcFreeSpace $live ($workBytes+$liveBytes)
