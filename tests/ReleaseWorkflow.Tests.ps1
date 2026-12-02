@@ -1,5 +1,6 @@
 BeforeAll {
     . "$PSScriptRoot/Support.ps1"
+    . "$script:RepositoryRoot/tools/Distribution.Common.ps1"
     function Normalize-WorkflowLineEndings([string] $Text) {
         $Text.Replace("`r`n","`n").Replace("`r","`n")
     }
@@ -43,6 +44,75 @@ Describe 'Shared release workflow permissions and artifact identity' {
         $publish | Should -Match 'Publish-SharedRelease\.ps1'
         $publish | Should -Not -Match 'New-SharedReleaseArtifacts\.ps1|New-ToolkitDistribution\.ps1|dotnet pack'
         $publish | Should -Not -Match '--skip-duplicate|(?m)^\s+NUGET_API_KEY\s*:'
+    }
+
+    It 'binds checkout, candidate naming and both package builders to the selected source' {
+        foreach ($job in @($foundation,$publish)) {
+            $job | Should -Match '(?m)^          persist-credentials: false\n          fetch-depth: 0\n          ref: \$\{\{ env.CLC_SOURCE_COMMIT \}\}$'
+            $job | Should -Not -Match '(?m)^ +CLC_SOURCE_COMMIT:'
+        }
+        $foundation | Should -Match 'env.CLC_SOURCE_COMMIT \}\}\n      - name: Verify checked-out source commit\n'
+        $foundation | Should -Match 'Test-Candidate\.ps1 -ExpectedSourceCommit \$env:CLC_SOURCE_COMMIT'
+        $foundation | Should -Match '(?m)^          name: clc-candidate-\$\{\{ env.CLC_SOURCE_COMMIT \}\}-\$\{\{ github.run_attempt \}\}$'
+        $foundation | Should -Match ([regex]::Escape('$artifactName = ''clc-release-'' + $env:CLC_SOURCE_COMMIT + ''-'' + $env:GITHUB_RUN_ATTEMPT'))
+        foreach ($job in @($foundation,$publish)) {
+            $job | Should -Match 'CLC_RELEASE_TAG: \$\{\{ github.ref_name \}\}'
+            $job | Should -Match 'SharedReleaseArtifacts\.ps1 .*-Tag \$env:CLC_RELEASE_TAG -SourceCommit \$env:CLC_SOURCE_COMMIT'
+        }
+    }
+
+    It 'replays a push, an earlier push after master advances, a PR head and an annotated tag' {
+        $repo=Join-Path $TestDrive 'repo'
+        $original=& "$PSScriptRoot/Fixtures/New-ReleaseTestCheckout.ps1" $script:RepositoryRoot $repo
+        $null=Get-DistGit $repo @('tag','-a','v1.2.3','-m','Original event')
+        [IO.File]::WriteAllText((Join-Path $repo 'later.txt'),'later master source')
+        $null=Get-DistGit $repo @('add','later.txt')
+        $null=Get-DistGit $repo @('commit','-m','Advance master')
+        $latest=Get-DistGit $repo @('rev-parse','HEAD')
+        $pr=Get-DistGit $repo @('commit-tree',($original+'^{tree}'),'-p',$original,'-m','PR head')
+        $merge=Get-DistGit $repo @('commit-tree',($latest+'^{tree}'),'-p',$latest,'-p',$pr,'-m','Synthetic PR merge')
+
+        $selector=[regex]::Match($workflowHeader,'(?m)^  CLC_SOURCE_COMMIT: \$\{\{ (.+?) \|\| (.+?) \}\}$')
+        $selector.Success | Should -BeTrue
+        $guard=[regex]::Match($foundation,'Verify checked-out source commit\n        shell: pwsh\n        run: \|\n((?:          [^\n]+\n)+)')
+        $guard.Success | Should -BeTrue
+        $verifyHead=[scriptblock]::Create($guard.Groups[1].Value)
+        $before=$env:CLC_SOURCE_COMMIT
+        Push-Location -LiteralPath $repo
+        try {
+            foreach ($event in @(
+                @{Ref='refs/heads/master'; Sha=$latest; Head=$null; Expected=$latest}
+                @{Ref='refs/heads/master'; Sha=$original; Head=$null; Expected=$original}
+                @{Ref='refs/pull/1/merge'; Sha=$merge; Head=$pr; Expected=$pr}
+                @{Ref='refs/tags/v1.2.3'; Sha=$original; Head=$null; Expected=$original}
+            )) {
+                $context=@{'github.event.pull_request.head.sha'=$event.Head; 'github.sha'=$event.Sha; 'github.ref'=$event.Ref}
+                $selected=$context[$selector.Groups[1].Value]
+                if (-not $selected) { $selected=$context[$selector.Groups[2].Value] }
+                $selected | Should -BeExactly $event.Expected
+                $null=Get-DistGit $repo @('checkout','--detach',$selected)
+                $env:CLC_SOURCE_COMMIT=$selected
+                & $verifyHead
+            }
+            (& ./tools/Test-SharedReleaseTag.ps1 -RepositoryRoot $repo -Tag v1.2.3 -SourceCommit $original).sourceCommit | Should -BeExactly $original
+            $output=Join-Path $TestDrive 'candidate'
+            $null=Get-DistGit $repo @('switch','master')
+            { & $verifyHead } | Should -Throw '*HEAD differs*'
+            { & ./tools/Test-Candidate.ps1 -OutputRoot $output -ExpectedSourceCommit $original } | Should -Throw '*HEAD differs*'
+            Test-Path -LiteralPath $output | Should -BeFalse
+
+            $null=Get-DistGit $repo @('checkout','--detach',$original)
+            $candidate=& ./tools/Test-Candidate.ps1 -OutputRoot $output -ExpectedSourceCommit $original
+            $candidate.sourceCommit | Should -BeExactly $original
+            $zip=[IO.Compression.ZipFile]::OpenRead((Join-Path $output 'toolkit.zip'))
+            try { $record=Read-DistJson (Read-DistEntry $zip.GetEntry('distribution.json')) }
+            finally { $zip.Dispose() }
+            $record.sourceCommit | Should -BeExactly $original
+            $record.sourceFiles.path | Should -Not -Contain 'later.txt'
+        } finally {
+            Pop-Location
+            $env:CLC_SOURCE_COMMIT=$before
+        }
     }
 }
 

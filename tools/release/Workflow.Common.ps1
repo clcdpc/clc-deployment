@@ -85,8 +85,5 @@ function Get-ClcQualifiedPublishInputs {
     # Evaluated/custom AssemblyName values require the CI's explicit fixed DLL
     # selector. No script, inline command, argument list, or relative path runs.
     Assert-ClcText $ValidationEntryPoint 240 '^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.dll$'
-    $directory=if ($Configuration.Contains('project')) {[IO.Path]::GetDirectoryName((Join-Path $SourceRoot $Configuration.project))} else {$SourceRoot}
-    $lock=Join-Path $directory 'packages.lock.json'
-    if (-not [IO.File]::Exists($lock)) { $lock=$null }
-    return @{publishRoot=$PublishRoot;entryPoint=$ValidationEntryPoint;sdkVersion=$SdkVersion;dependencyLockPath=$lock}
+    return @{publishRoot=$PublishRoot;entryPoint=$ValidationEntryPoint;sdkVersion=$SdkVersion}
 }

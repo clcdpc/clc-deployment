@@ -10,6 +10,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='Prequalified')][string] $QualifiedPublishRoot,
     [Parameter(Mandatory,ParameterSetName='Prequalified')][string] $SdkVersion,
     [Parameter(ParameterSetName='Prequalified')][string] $ValidationEntryPoint,
+    [Parameter(ParameterSetName='Prequalified')][string] $DependencyLockSha256,
     [Parameter(Mandatory)][string] $OutputDirectory
 )
 Set-StrictMode -Version Latest
@@ -27,27 +28,23 @@ if ($PSCmdlet.ParameterSetName -ceq 'Prequalified') {
     $qualified=Get-ClcQualifiedPublishInputs $c $SourceRoot $QualifiedPublishRoot $SdkVersion $ValidationEntryPoint
     $publish=$qualified.publishRoot; $sdk=@{sdkVersion=$qualified.sdkVersion}
     $assembly=[IO.Path]::GetFileNameWithoutExtension($qualified.entryPoint)
-    $lockHash=if ($null -ne $qualified.dependencyLockPath) {
-        (Get-FileHash -LiteralPath $qualified.dependencyLockPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    } else { $null }
+    $lockHash=if ($PSBoundParameters.ContainsKey('DependencyLockSha256')) {
+        Assert-ClcHash $DependencyLockSha256
+        $DependencyLockSha256
+    }
 } else {
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE='false'; $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'; $env:DOTNET_NOLOGO='1'
 $project=Join-Path $SourceRoot $c.project
 $sdk=& (Join-Path $PSScriptRoot '../Initialize-PinnedSdk.ps1') -DestinationRoot (Join-Path $OutputDirectory 'sdk')
 $dotnet=$sdk.dotnetPath
-$sdkDirectory=Join-Path (Split-Path $dotnet) 'sdk' $sdk.sdkVersion
-$null=[Reflection.Assembly]::LoadFrom((Join-Path $sdkDirectory 'NuGet.ProjectModel.dll'))
+. (Join-Path $PSScriptRoot 'Restore.Common.ps1')
 $properties=@('-p:RuntimeIdentifier=win-x64','-p:SelfContained=false','-p:Configuration=Release',
     ('-p:ClcApplicationId='+$c.applicationId),('-p:ClcReleaseId='+$source.identity.releaseId),('-p:ClcSourceCommit='+$SourceCommit))
 $restoreProperties=@('-p:RestoreLockedMode=true','-p:RestoreForce=true') + $properties
 # Evaluate the restore graph with the pinned SDK so NuGet resolves its own lock filename.
 function Get-RequiredProjectLock([string] $ProjectPath,[string] $Label) {
     $graphPath=Join-Path $OutputDirectory ($Label+'.dg.json')
-    & $dotnet msbuild $ProjectPath -nologo -t:GenerateRestoreGraphFile "-p:RestoreGraphOutputPath=$graphPath" @restoreProperties | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "Cannot evaluate the $Label restore graph." }
-    $graph=[NuGet.ProjectModel.DependencyGraphSpec]::Load($graphPath)
-    $spec=$graph.GetProjectSpec([IO.Path]::GetFullPath($ProjectPath))
-    $lockPath=[NuGet.ProjectModel.PackagesLockFileUtilities]::GetNuGetLockFilePath($spec)
+    $lockPath=Get-ClcRestoreLockPath $dotnet $sdk.sdkVersion $ProjectPath $graphPath $restoreProperties
     if (-not [IO.File]::Exists($lockPath)) { throw "$Label dependency lock is required." }
     return $lockPath
 }
