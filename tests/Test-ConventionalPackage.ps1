@@ -58,6 +58,30 @@ try {
         Copy-Item -LiteralPath (Join-Path $fixture "$project/packages.lock.json") -Destination $lock
     }
 
+    $props = Join-Path $source 'Directory.Build.props'
+    [IO.File]::WriteAllText($props, @'
+<Project>
+  <PropertyGroup Condition="'$(Configuration)|$(RuntimeIdentifier)|$(RestoreLockedMode)' == 'Release|win-x64|true'">
+    <NuGetLockFilePath>release.lock.json</NuGetLockFilePath>
+  </PropertyGroup>
+</Project>
+'@)
+    foreach ($project in @('App','Tests')) {
+        $selected = Join-Path $source "$project/release.lock.json"
+        $message = if ($project -ceq 'App') { 'Application dependency lock is required.' } else { 'Test project dependency lock is required.' }
+        Assert-FixtureFailure "missing-selected-lock-$project" $message
+        if ([IO.File]::Exists($selected) -or (Test-Path -LiteralPath (Join-Path $source 'App/obj/project.assets.json'))) {
+            throw 'A missing project-selected lock must stop qualification before restore.'
+        }
+        $default = Join-Path $fixture "$project/packages.lock.json"
+        [IO.File]::WriteAllText($selected, [IO.File]::ReadAllText($default) + [Environment]::NewLine)
+    }
+    $selectedHash = (Get-FileHash -LiteralPath (Join-Path $source 'App/release.lock.json')).Hash.ToLowerInvariant()
+    Invoke-FixturePackage 'selected-locks'
+    $metadata = Get-Content -LiteralPath (Join-Path $Work 'selected-locks/metadata.json') -Raw | ConvertFrom-Json
+    if ($metadata.build.dependencyLockSha256 -cne $selectedHash) { throw 'Expected the selected application lock digest.' }
+    [IO.File]::Delete($props)
+
     Invoke-FixturePackage 'passing'
     if (-not (Test-Path -LiteralPath (Join-Path $Work 'passing/qualified/release.zip'))) { throw 'Missing qualified release.' }
     foreach ($project in @('App','Tests')) {
@@ -83,8 +107,12 @@ try {
     Assert-FixtureFailure 'invalid-lock' 'Locked test restore failed.'
 
     $config.Remove('testProject')
+    $namedLock = Join-Path $source 'App/packages.Probe.lock.json'
+    Copy-Item -LiteralPath (Join-Path $source 'App/release.lock.json') -Destination $namedLock
     Invoke-FixturePackage 'app-only'
     if (-not (Test-Path -LiteralPath (Join-Path $Work 'app-only/qualified/release.zip'))) { throw 'Missing app-only release.' }
+    $metadata = Get-Content -LiteralPath (Join-Path $Work 'app-only/metadata.json') -Raw | ConvertFrom-Json
+    if ($metadata.build.dependencyLockSha256 -cne $selectedHash) { throw 'Expected the project-named application lock digest.' }
 } finally {
     $global:ClcReleaseFixtureHttp.Dispose()
 }
