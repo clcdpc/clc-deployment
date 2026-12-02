@@ -43,7 +43,7 @@ jobs:
         run: |
           # Set NuGetLockFilePath in Example.csproj, for example release.lock.json.
           . ./machinery/tools/release/Restore.Common.ps1
-          $dotnet = (Get-Command dotnet -CommandType Application).Source
+          $dotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
           $sdkVersion = & $dotnet --version
           if ($LASTEXITCODE -ne 0) { throw 'Producer SDK identity is unavailable.' }
           $project = Join-Path $PWD 'src/Example/Example.csproj'
