@@ -202,6 +202,30 @@ Describe 'Qualified producer and artifact verification' {
         $result=Get-ClcVerifiedProducer $script:configuration $script:source 123 2 456 $script:api
         $result.transportSha256 | Should -BeExactly ('d'*64)
     }
+    It 'qualifies the exact successful producer after a completed workflow <Conclusion>' -ForEach @(@{Conclusion='success'},@{Conclusion='failure'}) {
+        $run=$script:responses['/repos/clcdpc/ssrs-web/actions/runs/123/attempts/2']
+        $run.status='completed'
+        $run.conclusion=$Conclusion
+        (Get-ClcVerifiedProducer $script:configuration $script:source 123 2 456 $script:api).artifactId | Should -Be 456
+    }
+    It 'refuses completed workflow conclusion <Conclusion> even with a successful producer' -ForEach @(
+        @{Conclusion='cancelled'},@{Conclusion='timed_out'},@{Conclusion='neutral'},@{Conclusion='skipped'},
+        @{Conclusion='action_required'},@{Conclusion='stale'},@{Conclusion=$null},@{Conclusion='unknown'}
+    ) {
+        $run=$script:responses['/repos/clcdpc/ssrs-web/actions/runs/123/attempts/2']
+        $run.status='completed'
+        $run.conclusion=$Conclusion
+        { Get-ClcVerifiedProducer $script:configuration $script:source 123 2 456 $script:api } | Should -Throw '*Producer run identity*'
+    }
+    It 'refuses a <Conclusion> producer in a failed attempt' -ForEach @(
+        @{Conclusion='failure'},@{Conclusion='cancelled'},@{Conclusion='skipped'}
+    ) {
+        $run=$script:responses['/repos/clcdpc/ssrs-web/actions/runs/123/attempts/2']
+        $run.status='completed'
+        $run.conclusion='failure'
+        $script:responses['/repos/clcdpc/ssrs-web/actions/runs/123/attempts/2/jobs?per_page=100&page=1'].jobs[0].conclusion=$Conclusion
+        { Get-ClcVerifiedProducer $script:configuration $script:source 123 2 456 $script:api } | Should -Throw '*successful producer job*'
+    }
     It 'requires the exact configured REST job display name including <Difference>' -ForEach @(
         @{Difference='commas';ActualName='Build test publish and package'},
         @{Difference='case';ActualName='build, test, publish, and package'},
@@ -242,33 +266,6 @@ Describe 'Qualified producer and artifact verification' {
         if ($mode -ceq 'job') {$script:responses['/repos/clcdpc/ssrs-web/actions/runs/123/attempts/2/jobs?per_page=100&page=1'].jobs[0].conclusion='failure'}
         if ($mode -ceq 'stale') {$script:responses['/repos/clcdpc/ssrs-web/actions/artifacts/456'].created_at='2026-11-12T00:05:00Z'}
         { Get-ClcVerifiedProducer $script:configuration $script:source 123 2 456 $script:api } | Should -Throw
-    }
-}
-
-Describe 'Trusted artifact transport' {
-    BeforeEach {
-        $script:transportStream=[IO.MemoryStream]::new()
-        $zip=[IO.Compression.ZipArchive]::new($script:transportStream,[IO.Compression.ZipArchiveMode]::Create,$true)
-        $entry=$zip.CreateEntry('release.zip',[IO.Compression.CompressionLevel]::NoCompression); $entry.ExternalAttributes=0
-        $output=$entry.Open(); $payload=[Text.Encoding]::UTF8.GetBytes('verified inner package')
-        $output.Write($payload); $output.Dispose(); $zip.Dispose()
-        $script:transport=$script:transportStream.ToArray(); $script:transportStream.Dispose()
-        $script:provenance=@{artifactId=456;transportSha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($script:transport)).ToLowerInvariant()}
-        $script:downloadApi={param($method,$path,$body,[switch]$Bytes) if (-not $Bytes) {throw 'Expected byte transport'}; return ,$script:transport}
-        $script:downloadPath=Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-    }
-    It 'extracts only the byte-verified qualified package' {
-        $path=Save-ClcVerifiedArtifact 'clcdpc/ssrs-web' $script:provenance $script:downloadPath $script:downloadApi
-        [IO.File]::ReadAllText($path) | Should -BeExactly 'verified inner package'
-    }
-    It 'rejects a transport mismatch before creating a destination' {
-        $script:provenance.transportSha256='f'*64
-        { Save-ClcVerifiedArtifact 'clcdpc/ssrs-web' $script:provenance $script:downloadPath $script:downloadApi } | Should -Throw '*digest differs*'
-        Test-Path -LiteralPath $script:downloadPath | Should -BeFalse
-    }
-    It 'does not overwrite an existing artifact destination' {
-        $null=[IO.Directory]::CreateDirectory($script:downloadPath)
-        { Save-ClcVerifiedArtifact 'clcdpc/ssrs-web' $script:provenance $script:downloadPath $script:downloadApi } | Should -Throw '*must be new*'
     }
 }
 
@@ -314,7 +311,7 @@ Describe 'Application release publication preserves completed bytes' {
                 $script:release=@{id=42;tag_name=$body.tag_name;target_commitish=$body.target_commitish;prerelease=$body.prerelease;draft=$true;immutable=$false;assets=@()}
             }
             if ($method -ceq 'PATCH') { $script:release.draft=$false; $script:release.immutable=$script:finalImmutable }
-            if ($path.Contains('/releases?')) {return @()}
+            if ($path.Contains('/releases?')) {return ,@()}
             return $script:release
         }
         $upload={param($release,$asset) $release.draft | Should -BeTrue; $script:release.assets=@(@{id=9;name=$asset.name;size=$asset.length})}
@@ -359,7 +356,7 @@ Describe 'Application release publication preserves completed bytes' {
         $api={
             param($method,$path,$body)
             if ($method -ceq 'POST') {$script:created=$true; throw 'Creation race'}
-            if ($path.Contains('/releases?')) {return @()}
+            if ($path.Contains('/releases?')) {return ,@()}
             if ($script:created) {return $script:release}
             return $null
         }

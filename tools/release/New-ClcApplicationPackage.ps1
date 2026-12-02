@@ -98,6 +98,7 @@ $bundle=Join-Path $OutputDirectory 'qualified'; $null=[IO.Directory]::CreateDire
 $parameters.OutputPath=Join-Path $bundle 'release.zip'
 $result=New-ClcRelease @parameters
 if ($env:GITHUB_OUTPUT) {
+    [IO.File]::AppendAllText($env:GITHUB_OUTPUT,"producer_run_id=$RunId`nproducer_run_attempt=$RunAttempt`n")
     [IO.File]::AppendAllText($env:GITHUB_OUTPUT,'artifact_name=clc-package-'+$SourceCommit+'-'+$RunId+'-'+$RunAttempt+"`n"+'artifact_path='+$bundle+"`n",[Text.UTF8Encoding]::new($false))
 }
 return $result

@@ -24,13 +24,15 @@ jobs:
     with:
       reference: ${{ github.ref_name }}
       source-commit: ${{ github.sha }}
-      producer-run-id: ${{ fromJSON(github.run_id) }}
-      producer-run-attempt: ${{ fromJSON(github.run_attempt) }}
+      producer-run-id: ${{ fromJSON(needs.package.outputs.producer-run-id) }}
+      producer-run-attempt: ${{ fromJSON(needs.package.outputs.producer-run-attempt) }}
+      artifact-id: ${{ fromJSON(needs.package.outputs.artifact-id) }}
   deployment:
     needs: publication
     uses: clcdpc/clc-deployment/.github/workflows/application-deploy.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     with:
       reference: ${{ github.ref_name }}
       source-commit: ${{ github.sha }}
-      producer-run-id: ${{ fromJSON(github.run_id) }}
-      producer-run-attempt: ${{ fromJSON(github.run_attempt) }}
+      producer-run-id: ${{ fromJSON(needs.publication.outputs.producer-run-id) }}
+      producer-run-attempt: ${{ fromJSON(needs.publication.outputs.producer-run-attempt) }}
+      artifact-id: ${{ fromJSON(needs.publication.outputs.artifact-id) }}

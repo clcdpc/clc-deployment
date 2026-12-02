@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string] $SourceCommit,
     [Parameter(Mandatory)][ValidateRange(1,[long]::MaxValue)][long] $RunId,
     [Parameter(Mandatory)][ValidateRange(1,1000)][long] $RunAttempt,
-    [ValidateRange(0,[long]::MaxValue)][long] $ArtifactId=0,
+    [Parameter(Mandatory)][ValidateRange(1,[long]::MaxValue)][long] $ArtifactId,
     [string] $ExpectedRuntimeAccount,
     [string] $ExpectedConfigurationBlob,
     [Parameter(Mandatory)][string] $OutputDirectory
@@ -18,7 +18,9 @@ $ErrorActionPreference='Stop'
 if ([IO.Directory]::Exists($OutputDirectory) -or [IO.File]::Exists($OutputDirectory)) { throw 'Workflow evidence directory must be new.' }
 $null=[IO.Directory]::CreateDirectory($OutputDirectory)
 $claims=$ClaimsJson | ConvertFrom-Json -AsHashtable -DateKind String
-$api={param($method,$path,$body,[switch]$Bytes) Invoke-ClcReleaseApi -Repository $Repository -Method $method -Path $path -Body $body -Bytes:$Bytes}
+$api={param($method,$path,$body,$ArtifactStream,[long]$ExpectedSize)
+    Invoke-ClcReleaseApi -Repository $Repository -Method $method -Path $path -Body $body -ArtifactStream $ArtifactStream -ExpectedSize $ExpectedSize
+}
 function Write-WorkflowOutput([string] $Name,[string] $Value) {
     if ($Value.Contains("`n") -or $Value.Contains("`r")) { throw 'Workflow output contains a line break.' }
     if ($env:GITHUB_OUTPUT) { [IO.File]::AppendAllText($env:GITHUB_OUTPUT,$Name+'='+$Value+"`n",[Text.UTF8Encoding]::new($false)) }
@@ -46,11 +48,16 @@ if ($Action -ceq 'Release') {
     $verified=Get-ClcVerifiedPackage $c $source $producer $archive
     # Reobserve mutable eligibility after the download and before publication.
     $again=Get-ClcWorkflowRelease $c $Reference $SourceCommit $RunId $RunAttempt $producer.artifactId $api
-    if (($again.source.identity | ConvertTo-Json -Compress) -cne ($source.identity | ConvertTo-Json -Compress)) { throw 'Release source changed during verification.' }
+    if (($again.source.identity | ConvertTo-Json -Compress) -cne ($source.identity | ConvertTo-Json -Compress) -or
+        $again.producer.transportSha256 -cne $producer.transportSha256) { throw 'Release source or artifact changed during verification.' }
     $asset=@{name='release.zip';path=$archive;length=[long](Get-Item -LiteralPath $archive).Length;sha256=$verified.archiveSha256}
     $hash={param($asset) $bytes=Invoke-ClcReleaseApi $Repository GET ('/repos/'+$Repository+'/releases/assets/'+$asset.id) -Bytes; return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]]$bytes)).ToLowerInvariant()}
     $upload={param($release,$asset) Send-ClcApplicationReleaseAsset $Repository $release $asset}
-    return Invoke-ClcApplicationPublication $source.identity @($asset) $api $hash $upload
+    $publication=Invoke-ClcApplicationPublication $source.identity @($asset) $api $hash $upload
+    Write-WorkflowOutput producer_run_id $producer.runId
+    Write-WorkflowOutput producer_run_attempt $producer.runAttempt
+    Write-WorkflowOutput artifact_id $producer.artifactId
+    return $publication
 }
 
 

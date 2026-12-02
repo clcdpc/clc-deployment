@@ -62,7 +62,9 @@ Describe 'Hosted NTFS scratch selection' {
 }
 
 Describe 'Hosted application release execution' {
-    It 'packages from a fresh process and verifies publication and routing with offline HTTP responses on selected NTFS' {
+    It 'packages and verifies publication and routing on NTFS for <Scenario>' -ForEach @(
+        @{Scenario='initial'}, @{Scenario='retry-publication'}, @{Scenario='retry-deployment'}, @{Scenario='full-rerun'}
+    ) {
         $work = New-ClcHostedScratchDirectory -RunnerTemp $TestDrive
         $fixtureRepo = Join-Path $work 'repo'
         $sharedRevision = & "$PSScriptRoot/Fixtures/New-ReleaseTestCheckout.ps1" $script:RepositoryRoot $fixtureRepo
@@ -70,7 +72,7 @@ Describe 'Hosted application release execution' {
         $publish = (New-TestPublish $work).PublishRoot
         [IO.File]::Delete((Join-Path $publish 'Probe.dll'))
         $pwsh = Join-Path $PSHOME 'pwsh.exe'
-        $output = & $pwsh -NoLogo -NoProfile -NonInteractive -File "$PSScriptRoot/Fixtures/Invoke-ReleaseExecution.ps1" $fixtureRepo $sharedRevision $work $publish 2>&1
+        $output = & $pwsh -NoLogo -NoProfile -NonInteractive -File "$PSScriptRoot/Fixtures/Invoke-ReleaseExecution.ps1" $fixtureRepo $sharedRevision $work $publish $Scenario 2>&1
         $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
         $output | Should -Contain 'Offline release execution verified.'
     }

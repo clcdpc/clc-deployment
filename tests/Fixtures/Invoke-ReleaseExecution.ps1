@@ -1,4 +1,4 @@
-param([string] $ToolkitRoot, [string] $SharedRevision, [string] $Work, [string] $PublishRoot)
+param([string] $ToolkitRoot, [string] $SharedRevision, [string] $Work, [string] $PublishRoot, [string] $Scenario)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/ReleaseHttp.ps1"
@@ -8,6 +8,9 @@ if (Get-Command Assert-ClcPathComponent -ErrorAction SilentlyContinue) {
 }
 $env:GH_TOKEN = 'fixture-token'
 $env:GITHUB_OUTPUT = Join-Path $Work 'outputs.txt'
+$producerAttempt = if ($Scenario -ceq 'full-rerun') { 2 } else { 1 }
+$currentAttempt = $producerAttempt
+$artifactId = 455 + $producerAttempt
 $repo = 'example/portal'
 $sourceCommit = 'a' * 40
 $tag = 'v1.2.3-dev.1'
@@ -38,11 +41,12 @@ function Add-SourceResponses {
     Add-JsonResponse @{object=@{type='commit'; sha=$sourceCommit}}
     $global:ClcReleaseFixtureHttp.Enqueue(404, $null, [byte[]]::new(0))
 }
-function Add-ProducerResponses([switch] $ListArtifacts) {
+function Add-ProducerResponses {
     Add-SourceResponses
-    if ($ListArtifacts) { Add-JsonResponse @{artifacts=@($artifact)} }
+    $status = if ($currentAttempt -eq $producerAttempt) { 'in_progress' } else { 'completed' }
+    $conclusion = if ($status -ceq 'completed') { 'failure' }
     Add-JsonResponse @{
-        id=123; run_attempt=1; status='in_progress'; conclusion=$null; head_sha=$sourceCommit
+        id=123; run_attempt=$producerAttempt; status=$status; conclusion=$conclusion; head_sha=$sourceCommit
         repository=@{full_name=$repo}; head_repository=@{full_name=$repo}; path=$config.producer.workflowPath
         event='push'; head_branch=$tag; run_started_at='2026-11-13T00:00:00Z'
     }
@@ -57,15 +61,17 @@ $global:ClcReleaseFixtureHttp = [ClcReleaseTests.RecordingHandler]::new()
 try {
     Add-SourceResponses
     $package = & "$ToolkitRoot/tools/release/New-ClcApplicationPackage.ps1" -ConfigurationPath $configPath -SourceRoot $Work `
-        -Reference $tag -SourceCommit $sourceCommit -SharedSourceCommit $SharedRevision -RunId 123 -RunAttempt 1 `
+        -Reference $tag -SourceCommit $sourceCommit -SharedSourceCommit $SharedRevision -RunId 123 -RunAttempt $producerAttempt `
         -QualifiedPublishRoot $PublishRoot -SdkVersion '10.0.403' -ValidationEntryPoint 'Probe.dll' -OutputDirectory (Join-Path $Work 'package')
     if ($package.packageContractVersion -ne 3 -or $package.releaseId -cne 'v1-2-3-dev-1') { throw 'Unexpected packaged release identity.' }
 
+    $packageOutputs=ConvertFrom-StringData ((Get-Content $env:GITHUB_OUTPUT | Where-Object { $_ -like 'producer_run_*=*' }) -join "`n")
+    $packageOutputs.artifact_id=$artifactId # actions/upload-artifact output
     $transportPath = Join-Path $Work 'transport.zip'
     [IO.Compression.ZipFile]::CreateFromDirectory([IO.Path]::GetDirectoryName($package.archivePath), $transportPath, [IO.Compression.CompressionLevel]::NoCompression, $false)
     $transportBytes = [IO.File]::ReadAllBytes($transportPath)
     $artifact = @{
-        id=456; expired=$false; name="clc-package-$sourceCommit-123-1"; workflow_run=@{id=123; head_sha=$sourceCommit}
+        id=$artifactId; expired=$false; name="clc-package-$sourceCommit-123-$producerAttempt"; workflow_run=@{id=123; head_sha=$sourceCommit}
         digest=('sha256:' + (Get-FileHash -LiteralPath $transportPath).Hash.ToLowerInvariant())
         size_in_bytes=$transportBytes.Length; created_at='2026-11-13T00:05:00Z'
     }
@@ -75,42 +81,89 @@ try {
         assets=@(@{id=654; name='release.zip'; size=$archiveBytes.Length; state='uploaded'; digest=('sha256:' + $package.archiveSha256)})
     }
     $blob = 'f' * 40
-    foreach ($action in @('Release', 'Route')) {
+    $stages = switch ($Scenario) {
+        'retry-publication' { 'Release-fail','Release','Route' }
+        'retry-deployment' { 'Release','Route','Deploy-fail','Deploy' }
+        default { 'Release','Route' }
+    }
+    $env:CLC_FIXTURE_HOST_CALLS=Join-Path $Work 'host-calls.txt'
+    foreach ($stage in $stages) {
+        $action=$stage.Split('-')[0]
+        $fail=$stage.EndsWith('-fail')
+        $env:GITHUB_OUTPUT=Join-Path $Work "$stage-outputs.txt"
+        $producerOutputs=if ($action -ceq 'Release') { $packageOutputs } else { $publicationOutputs }
         $workflow = if ($action -ceq 'Release') { 'release' } else { 'deploy' }
         $claims = @{
             iss='https://token.actions.githubusercontent.com'; aud='clc-deployment'; repository=$repo; event_name='push'
             workflow_sha=$sourceCommit; workflow_ref="$repo/$($config.producer.workflowPath)@refs/tags/$tag"
             job_workflow_sha=$SharedRevision; job_workflow_ref="clcdpc/clc-deployment/.github/workflows/application-$workflow.yml@$SharedRevision"
-            run_id='123'; run_attempt='1'
+            run_id='123'; run_attempt=[string]$currentAttempt
+        }
+        $deployInputs=@{}
+        if ($action -ceq 'Deploy') {
+            $claims.environment=$routeOutputs.environment
+            $deployInputs=@{ExpectedRuntimeAccount='fixture-runtime';ExpectedConfigurationBlob=$routeOutputs.configuration_blob}
+            $producerOutputs=$publicationOutputs.Clone()
+            $producerOutputs.artifact_id=$routeOutputs.artifact_id
+            $env:CLC_FIXTURE_HOST_FAILURE=[string][int]$fail
         }
         Add-JsonResponse @{type='file'; encoding='base64'; size=$configBytes.Length; content=[Convert]::ToBase64String($configBytes); sha=$blob}
         Add-JsonResponse $integration
         Add-SourceResponses
-        Add-ProducerResponses -ListArtifacts
+        Add-ProducerResponses
         $global:ClcReleaseFixtureHttp.Enqueue(302, 'https://fixture.blob.core.windows.net/artifact', [byte[]]::new(0))
         $global:ClcReleaseFixtureHttp.Enqueue(200, $null, $transportBytes)
         Add-ProducerResponses
-        Add-JsonResponse $published
-        if ($action -ceq 'Release') {
+        if ($fail -and $action -ceq 'Release') { $global:ClcReleaseFixtureHttp.Enqueue(503,$null,[byte[]]::new(0)) }
+        else { Add-JsonResponse $published }
+        if ($action -ceq 'Release' -and -not $fail) {
             $global:ClcReleaseFixtureHttp.Enqueue(302, 'https://release-assets.githubusercontent.com/package', [byte[]]::new(0))
             $global:ClcReleaseFixtureHttp.Enqueue(200, $null, $archiveBytes)
         }
 
-        $directory = Join-Path $Work $action
+        $directory = Join-Path $Work $stage
         $claimsJson = $claims | ConvertTo-Json -Compress
-        $result = & "$ToolkitRoot/tools/release/Invoke-ClcApplicationWorkflow.ps1" -Action $action -ClaimsJson $claimsJson `
-            -Repository $repo -Reference $tag -SourceCommit $sourceCommit -RunId 123 -RunAttempt 1 -OutputDirectory $directory
+        try {
+            $result = & "$ToolkitRoot/tools/release/Invoke-ClcApplicationWorkflow.ps1" -Action $action -ClaimsJson $claimsJson `
+                -Repository $repo -Reference $tag -SourceCommit $sourceCommit -RunId $producerOutputs.producer_run_id `
+                -RunAttempt $producerOutputs.producer_run_attempt -ArtifactId $producerOutputs.artifact_id -OutputDirectory $directory @deployInputs
+        } catch {
+            if (-not $fail) { throw }
+            if ($action -ceq 'Release' -and $_.Exception.Message -cne 'GitHub request refused; status 503.') { throw }
+            if ($action -ceq 'Deploy' -and $_.Exception.Message -notlike 'Deployment failed. Inspect retained local host evidence*') { throw }
+            $currentAttempt++
+            continue
+        }
+        if ($fail) { throw 'The simulated downstream failure was ignored.' }
+        if ($action -ceq 'Release') {
+            $publicationOutputs=ConvertFrom-StringData ([IO.File]::ReadAllText($env:GITHUB_OUTPUT))
+        }
+        if ($action -ceq 'Route') {
+            $routeOutputs=ConvertFrom-StringData ([IO.File]::ReadAllText($env:GITHUB_OUTPUT))
+        }
+        if ($action -ceq 'Deploy' -and $result.status -cne 'Deployed') { throw 'Expected successful deployment retry.' }
         if ($action -ceq 'Release' -and ($result.status -cne 'Preserved' -or $result.releaseId -ne 987)) {
             throw 'The shared publisher did not preserve the exact immutable release.'
         }
         if ((Get-FileHash -LiteralPath (Join-Path $directory 'artifact/release.zip')).Hash -ine $package.archiveSha256 -or
             $global:ClcReleaseFixtureHttp.Responses.Count -ne 0) { throw 'The hosted job did not complete artifact verification.' }
     }
-    $outputs = [IO.File]::ReadAllLines($env:GITHUB_OUTPUT)
-    foreach ($expected in @('deploy=true', "configuration_blob=$blob", 'artifact_id=456', 'target_id=probe-dev', 'environment=probe-dev')) {
+    if ($Scenario -ceq 'retry-deployment') {
+        $calls=[IO.File]::ReadAllLines($env:CLC_FIXTURE_HOST_CALLS)
+        if ($calls.Count -ne 2 -or $calls[0] -cne $package.archiveSha256 -or $calls[1] -cne $package.archiveSha256) {
+            throw 'The deployment retry did not pass the identical verified archive to the host.'
+        }
+    }
+    $outputs = [IO.File]::ReadAllLines((Join-Path $Work 'Route-outputs.txt'))
+    foreach ($expected in @('deploy=true', "configuration_blob=$blob", "artifact_id=$artifactId", 'target_id=probe-dev', 'environment=probe-dev')) {
         if ($expected -cnotin $outputs) { throw "Missing routing output $expected." }
     }
     $http = $global:ClcReleaseFixtureHttp
+    $attemptUrl="https://api.github.com/repos/$repo/actions/runs/123/attempts/$producerAttempt"
+    $attemptRequests=@($http.RequestUris | Where-Object { $_.Contains('/attempts/') })
+    if ($attemptRequests.Count -ne 4*$stages.Count -or @($attemptRequests | Where-Object { $_ -cnotin @($attemptUrl,"$attemptUrl/jobs?per_page=100&page=1") }).Count) {
+        throw 'Qualification did not use the retained producer attempt at both checks.'
+    }
     if (@($http.RequestMethods | Where-Object { $_ -cne 'GET' }).Count -ne 0) { throw 'The fixture attempted to mutate the release.' }
     foreach ($path in @('https://fixture.blob.core.windows.net/artifact', 'https://release-assets.githubusercontent.com/package')) {
         $index = $http.RequestUris.IndexOf($path)

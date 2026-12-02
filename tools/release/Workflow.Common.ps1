@@ -53,15 +53,6 @@ function Assert-ClcWorkflowSource {
         [string]$Claims.run_id -cne [string]$RunId -or $RunAttempt -lt 1 -or $RunAttempt -gt $currentAttempt) { throw 'Executing tag, source or run differs from the selected producer, or its attempt has not run yet.' }
 }
 
-function Get-ClcQualifiedArtifactId {
-    param($Configuration,[string] $SourceCommit,[long] $RunId,[long] $RunAttempt,[scriptblock] $Api)
-    $name='clc-package-'+$SourceCommit+'-'+$RunId+'-'+$RunAttempt
-    $artifacts=Get-ClcGitHubCollection $Api ('/repos/'+$Configuration.repository+'/actions/runs/'+$RunId+'/artifacts') artifacts
-    $selected=@($artifacts | Where-Object {$_.name -ceq $name})
-    if ($selected.Count -ne 1) { throw 'One exact qualified artifact is required.' }
-    return [long]$selected[0].id
-}
-
 function Get-ClcDeploymentRoute {
     param($Configuration,$Source)
     if ($Source.identity.channel -ceq 'ArtifactOnly') { return @{targetId=$null} }
@@ -75,7 +66,6 @@ function Get-ClcDeploymentRoute {
 function Get-ClcWorkflowRelease {
     param($Configuration,[string] $Reference,[string] $SourceCommit,[long] $RunId,[long] $RunAttempt,[long] $ArtifactId,[scriptblock] $Api)
     $source=Get-ClcVerifiedSource $Configuration $Reference $SourceCommit $RunId $Api
-    if ($ArtifactId -eq 0) { $ArtifactId=Get-ClcQualifiedArtifactId $Configuration $SourceCommit $RunId $RunAttempt $Api }
     $producer=Get-ClcVerifiedProducer $Configuration $source $RunId $RunAttempt $ArtifactId $Api
     return @{source=$source;producer=$producer}
 }

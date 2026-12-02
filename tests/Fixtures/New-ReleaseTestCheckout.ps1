@@ -4,6 +4,18 @@ $null = [IO.Directory]::CreateDirectory((Join-Path $FixtureRepo 'src'))
 Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'src/Clc.Deployment') -Destination (Join-Path $FixtureRepo 'src') -Recurse
 Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'tools') -Destination $FixtureRepo -Recurse
 Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'VERSION') -Destination $FixtureRepo
+# Record the final host call inside the fixture checkout.
+Set-Content (Join-Path $fixtureRepo 'src/Clc.Deployment/Public/Invoke-ClcIisDeployment.ps1') -Value @'
+function Invoke-ClcIisDeployment {
+    param($ApplicationId,$TargetId,$ArchivePath,$ExpectedSha256,$ReleaseTag,$ExpectedSourceCommit,
+        $ExpectedRepository,$RuntimeEnvironment,$ExpectedRuntimeAccount)
+    if ($TargetId -cne 'probe-dev' -or $ExpectedRuntimeAccount -cne 'fixture-runtime' -or
+        (Get-FileHash $ArchivePath).Hash -ine $ExpectedSha256) { throw 'Unexpected deployment inputs.' }
+    Add-Content $env:CLC_FIXTURE_HOST_CALLS $ExpectedSha256
+    if ($env:CLC_FIXTURE_HOST_FAILURE -eq '1') { throw 'Fixture host preflight failure.' }
+    return [pscustomobject]@{status='Deployed'}
+}
+'@
 # Use queued HTTP responses with the real release entry points and package checks.
 Add-Content -LiteralPath (Join-Path $FixtureRepo 'tools/SharedReleasePublisher.Common.ps1') -Value @'
 

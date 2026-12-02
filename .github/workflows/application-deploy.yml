@@ -16,7 +16,7 @@ on:
         required: true
       artifact-id:
         type: number
-        default: 0
+        required: true
 permissions:
   contents: read
   actions: read

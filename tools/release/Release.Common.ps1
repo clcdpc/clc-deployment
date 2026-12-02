@@ -68,8 +68,16 @@ function Get-ClcGitHubCollection {
     for ($page=1;$page -le 10;$page++) {
         $separator=if ($Path.Contains('?')) {'&'} else {'?'}
         $response=& $Api GET ($Path+$separator+'per_page=100&page='+$page) $null
-        $values=if ($Property) {@($response[$Property])} else {@($response)}
-        foreach ($value in $values) { $items.Add($value) }
+        $values=$response
+        if ($Property) {
+            if ($response -isnot [Collections.IDictionary]) { throw 'Expected a GitHub collection object.' }
+            $values=$response[$Property]
+        }
+        if ($values -isnot [array] -or $values.Count -gt 100) { throw 'Expected a bounded GitHub collection array.' }
+        foreach ($value in $values) {
+            if ($value -isnot [Collections.IDictionary]) { throw 'Expected a GitHub collection item.' }
+            $items.Add($value)
+        }
         if ($values.Count -lt 100) { return ,$items.ToArray() }
     }
     throw 'GitHub collection exceeded its page bound.'
@@ -108,7 +116,7 @@ function Get-ClcVerifiedProducer {
     foreach ($number in @($RunId,$RunAttempt,$ArtifactId)) { Assert-ClcInteger $number 1 }
     $run=& $Api GET ($base+'/actions/runs/'+$RunId+'/attempts/'+$RunAttempt) $null
     if ($run.id -ne $RunId -or $run.run_attempt -ne $RunAttempt -or $run.status -cnotin @('in_progress','completed') -or
-        ($run.status -ceq 'completed' -and $run.conclusion -cne 'success') -or ($run.status -ceq 'in_progress' -and $null -ne $run.conclusion) -or
+        ($run.status -ceq 'completed' -and $run.conclusion -cnotin @('success','failure')) -or ($run.status -ceq 'in_progress' -and $null -ne $run.conclusion) -or
         $run.head_sha -cne $s.sourceCommit -or $run.repository.full_name -cne $c.repository -or $run.head_repository.full_name -cne $c.repository -or $run.path -cne $c.producer.workflowPath -or $run.event -cne 'push') { throw 'Producer run identity or qualification does not match.' }
     if ($run.head_branch -cne $s.tag) { throw 'Producer run reference does not match.' }
     $jobs=Get-ClcGitHubCollection $Api ($base+'/actions/runs/'+$RunId+'/attempts/'+$RunAttempt+'/jobs') jobs
@@ -125,45 +133,67 @@ function Get-ClcVerifiedProducer {
     $created=[DateTimeOffset]::Parse($artifact.created_at)
     $started=[DateTimeOffset]::Parse($producerJobs[0].started_at); $completed=[DateTimeOffset]::Parse($producerJobs[0].completed_at)
     if ($started -lt [DateTimeOffset]::Parse($run.run_started_at) -or $completed -lt $started -or $created -lt $started -or $created -gt $completed) { throw 'Artifact was not produced during the selected producer job attempt.' }
-    return @{workflowPath=$c.producer.workflowPath;runId=$RunId;runAttempt=$RunAttempt;buildJob=$c.producer.job;artifactId=$ArtifactId;transportSha256=$artifact.digest.Substring(7);artifactName=$expectedName}
+    return @{workflowPath=$c.producer.workflowPath;runId=$RunId;runAttempt=$RunAttempt;buildJob=$c.producer.job;artifactId=$ArtifactId;transportSha256=$artifact.digest.Substring(7);transportSize=$artifact.size_in_bytes;artifactName=$expectedName}
 }
 
 function Invoke-ClcReleaseApi {
-    param([string] $Repository,[string] $Method,[string] $Path,$Body=$null,[switch] $Bytes)
+    param([string] $Repository,[string] $Method,[string] $Path,$Body=$null,[switch] $Bytes,[IO.FileStream] $ArtifactStream,[long] $ExpectedSize)
     if (-not $Path.StartsWith('/repos/'+$Repository+'/',[StringComparison]::Ordinal)) { throw 'API path is outside the selected repository.' }
+    $actionsDownload=$Path -cmatch ('\A/repos/'+[regex]::Escape($Repository)+'/actions/artifacts/[1-9][0-9]*/zip\z')
+    if ($actionsDownload -ne ($null -ne $ArtifactStream)) { throw 'Actions artifact download requires a file stream and its exact API endpoint.' }
     $client=New-SharedReleaseHttpClient
     $client.Timeout=[TimeSpan]::FromSeconds(60); $client.DefaultRequestHeaders.UserAgent.ParseAdd('clc-application-release/1')
     $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method),'https://api.github.com'+$Path)
-    $request.Headers.Accept.ParseAdd($(if ($Bytes) {'application/octet-stream'} else {'application/vnd.github+json'}))
+    $request.Headers.Accept.ParseAdd($(if ($Bytes -or $actionsDownload) {'application/octet-stream'} else {'application/vnd.github+json'}))
     $request.Headers.Add('X-GitHub-Api-Version','2022-11-28')
     try {
         if ($null -ne $Body) { $request.Content=[Net.Http.StringContent]::new(($Body | ConvertTo-Json -Depth 20 -Compress),[Text.Encoding]::UTF8,'application/json') }
-        $actionsDownload=$Path -cmatch ('\A/repos/'+[regex]::Escape($Repository)+'/actions/artifacts/[1-9][0-9]*/zip\z')
         $response=Send-SharedReleaseHttpRequest -Client $client -Request $request -Repository $Repository -GitHubToken $env:GH_TOKEN -GitHubAuthorization -AllowActionsStorageRedirect:$actionsDownload -AllowedRedirectHosts @('api.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com','results-receiver.actions.githubusercontent.com')
         try {
             if ([int]$response.StatusCode -eq 404) { return $null }
             if (-not $response.IsSuccessStatusCode) { throw ('GitHub request refused; status '+[int]$response.StatusCode+'.') }
+            if ($actionsDownload) { return Copy-SharedReleaseArtifactResponse $response.Content $ArtifactStream $ExpectedSize }
             $limit=if ($Bytes) {1073741824L} else {4194304L}
             $responseBytes=Read-SharedReleaseBoundedResponseBytes $response.Content $limit
             if ($Bytes) { return ,$responseBytes }
-            return [Text.UTF8Encoding]::new($false,$true).GetString($responseBytes) | ConvertFrom-Json -AsHashtable -DateKind String
+            return [Text.UTF8Encoding]::new($false,$true).GetString($responseBytes) | ConvertFrom-Json -AsHashtable -DateKind String -NoEnumerate
         } finally { $response.Dispose() }
     } finally { $request.Dispose(); $client.Dispose() }
+}
+
+function New-ClcArtifactOutputStream {
+    param([string] $Path)
+    return [Clc.Foundation.NativePaths]::CreateOutput($Path)
 }
 
 function Save-ClcVerifiedArtifact {
     param([string] $Repository,$Provenance,[string] $DestinationDirectory,[scriptblock] $Api)
     if ([IO.Directory]::Exists($DestinationDirectory) -or [IO.File]::Exists($DestinationDirectory)) { throw 'Artifact destination must be new.' }
-    $bytes=& $Api GET ('/repos/'+$Repository+'/actions/artifacts/'+$Provenance.artifactId+'/zip') $null -Bytes
-    if ($null -eq $bytes -or $bytes.Length -gt 1073741824 -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]]$bytes)).ToLowerInvariant() -cne $Provenance.transportSha256) { throw 'Downloaded Actions artifact digest differs from GitHub provenance.' }
-    $stream=[IO.MemoryStream]::new([byte[]]$bytes,$false)
-    $zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Read,$false)
+    . (Join-Path $PSScriptRoot '../../src/Clc.Deployment/Private/Paths.ps1')
+    $handles=[Collections.Generic.List[IDisposable]]::new()
+    $failure=$null
     try {
+        Assert-ClcPathSpelling $DestinationDirectory
+        $parent=Get-ClcPathObservation ([IO.Path]::GetDirectoryName($DestinationDirectory)) $handles -Directory -PinnedDirectory
+        $tempPath=Join-Path $parent.CanonicalPath ([IO.Path]::GetRandomFileName())
+        $stream=[IO.FileStream]::new($tempPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None,65536,[IO.FileOptions]::DeleteOnClose)
+        $handles.Add($stream)
+        $digest=& $Api GET ('/repos/'+$Repository+'/actions/artifacts/'+$Provenance.artifactId+'/zip') $null -ArtifactStream $stream -ExpectedSize $Provenance.transportSize
+        if ($null -eq $digest -or $digest -cne $Provenance.transportSha256) { throw 'Downloaded Actions artifact digest differs from GitHub provenance.' }
+        $stream.Position=0
+        $zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Read,$true)
+        $handles.Add($zip)
         if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].FullName -cne 'release.zip' -or $zip.Entries[0].Length -le 0 -or $zip.Entries[0].Length -gt 1073741824 -or
             $zip.Entries[0].ExternalAttributes -band 0x410 -or $zip.Entries[0].Length -gt ([Math]::Max(1L,$zip.Entries[0].CompressedLength)*100L)) { throw 'Qualified artifact must contain only a bounded release.zip.' }
-        $null=[IO.Directory]::CreateDirectory($DestinationDirectory)
+        [Clc.Foundation.NativePaths]::CreateNewDirectory($DestinationDirectory)
+        $null=Get-ClcChildPathObservation $DestinationDirectory $parent $handles -Directory -PinnedDirectory
         $path=Join-Path $DestinationDirectory 'release.zip'
-        $input=$zip.Entries[0].Open(); $output=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        $input=$zip.Entries[0].Open()
+        $handles.Add($input)
+        $output=New-ClcArtifactOutputStream $path
+        $handles.Add($output)
+        # Reading SafeFileHandle after a failed write would flush the same buffer again.
+        $outputHandle=$output.SafeFileHandle
         try {
             $buffer=[byte[]]::new(65536); $total=0L; $watch=[Diagnostics.Stopwatch]::StartNew()
             while (($count=$input.Read($buffer,0,$buffer.Length)) -gt 0) {
@@ -173,9 +203,20 @@ function Save-ClcVerifiedArtifact {
             }
             if ($total -ne $zip.Entries[0].Length) { throw 'Artifact entry length is inconsistent.' }
             $output.Flush($true)
-        } finally { $input.Dispose(); $output.Dispose() }
-        return $path
-    } finally { $zip.Dispose(); $stream.Dispose() }
+        } catch {
+            [Clc.Foundation.NativePaths]::DeleteOutput($outputHandle)
+            throw
+        }
+    } catch {
+        $failure=$_
+    } finally {
+        for ($i=$handles.Count-1; $i -ge 0; $i--) {
+            try { $handles[$i].Dispose() }
+            catch { if ($null -eq $failure) { $failure=$_ } }
+        }
+    }
+    if ($null -ne $failure) { throw $failure }
+    return $path
 }
 
 function Get-ClcVerifiedPackage {

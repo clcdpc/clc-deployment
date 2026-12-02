@@ -9,6 +9,12 @@ on:
         type: string
         required: true
     outputs:
+      producer-run-id:
+        value: ${{ jobs.build.outputs.producer-run-id }}
+      producer-run-attempt:
+        value: ${{ jobs.build.outputs.producer-run-attempt }}
+      artifact-id:
+        value: ${{ jobs.build.outputs.artifact-id }}
       artifact-name:
         value: ${{ jobs.build.outputs.artifact-name }}
 permissions:
@@ -19,6 +25,9 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
     outputs:
+      producer-run-id: ${{ steps.package.outputs.producer_run_id }}
+      producer-run-attempt: ${{ steps.package.outputs.producer_run_attempt }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
       artifact-name: ${{ steps.package.outputs.artifact_name }}
     steps:
       - name: Authenticate immutable shared workflow revision
@@ -74,7 +83,8 @@ jobs:
           . machinery/tools/HostedScratch.ps1
           $scratch = New-ClcHostedScratchDirectory
           & machinery/tools/release/New-ClcApplicationPackage.ps1 -ConfigurationPath (Join-Path $PWD 'application/.clc/release.json') -SourceRoot (Join-Path $PWD application) -Reference $env:CLC_REFERENCE -SourceCommit $env:CLC_SOURCE -SharedSourceCommit $env:CLC_SHARED_SOURCE -RunId ([long]$env:GITHUB_RUN_ID) -RunAttempt ([long]$env:GITHUB_RUN_ATTEMPT) -OutputDirectory (Join-Path $scratch 'build')
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      - id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: ${{ steps.package.outputs.artifact_name }}
           path: ${{ steps.package.outputs.artifact_path }}/release.zip
