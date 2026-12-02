@@ -94,11 +94,11 @@ function Assert-ClcHostRecord {
 }
 
 function Read-ClcLocalRecord {
-    param([string] $Path,[string] $Kind)
+    param([string] $Path,[string] $Kind,[string] $RuntimeSid,[string[]] $WorkerGroups)
     $handles=[Collections.Generic.List[IDisposable]]::new()
     try {
         $file=Read-ClcHeldFile $Path $handles
-        $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators @()
+        $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups
         $record=Read-ClcJson $file.bytes $Kind
         if ($Kind -ceq 'host') { $record.Remove('readinessUri') }
         return ,$record
@@ -142,7 +142,7 @@ function Write-ClcAttemptState {
         $Pending.Value=$null -ne $Context.state.pending
     } catch {
         $Pending.Value=$null
-        try { $observed=Read-ClcLocalRecord $Context.layout.state state }
+        try { $observed=Read-ClcLocalRecord $Context.layout.state state $Context.runtimeSid $Context.workerGroups }
         catch {
             Stop-ClcError Clc.InvalidState "Could not confirm state publication for attempt $($Reference.attemptId). Preserve its records and inspect state.json and IIS before proceeding."
         }
@@ -158,7 +158,7 @@ function Get-ClcUtc {
 function Enter-ClcDeploymentLock {
     param($Layout)
     Assert-ClcStoragePath $Layout.deployment -Directory
-    $null=Assert-ClcAccess $Layout.deployment $script:ClcAdministrators $script:ClcAdministrators @()
+    $null=Assert-ClcAccess $Layout.deployment $script:ClcAdministrators $script:ClcAdministrators
     try {
         # FileShare.None is held by the mutator through the final state write.
         # Open the leaf itself, including a reparse point, to avoid following it.
@@ -188,8 +188,8 @@ function Read-ClcRetainedManifest {
     $handles=[Collections.Generic.List[IDisposable]]::new()
     try {
         $file=Read-ClcHeldFile $paths.manifest $handles
-        $null=Assert-ClcAccess $paths.root $script:ClcAdministrators $script:ClcAdministrators @()
-        $null=Assert-ClcAccess $paths.manifest $script:ClcAdministrators $script:ClcAdministrators @()
+        $null=Assert-ClcAccess $paths.root $script:ClcAdministrators $script:ClcAdministrators $HostContext.runtimeSid $HostContext.workerGroups
+        $null=Assert-ClcAccess $paths.manifest $script:ClcAdministrators $script:ClcAdministrators $HostContext.runtimeSid $HostContext.workerGroups
         if ($file.sha256 -cne $Reference.manifestSha256) { Stop-ClcError Clc.ContentDrift 'The retained release manifest no longer matches the recorded digest.' }
         $manifest=Read-ClcJson $file.bytes 'release-manifest'
         $tag=Get-ClcDeploymentTag $Reference.tag
@@ -233,5 +233,5 @@ function Assert-ClcHostState {
         Stop-ClcError Clc.IisSettings 'Verify both automatic-start flags on the commissioned site and pool.'
     }
     $files=@(if ($null -ne $Context.previous) { $Context.previous.files })
-    $null=Get-ClcTreeInventory $Context.layout.application $files -RuntimeSid $Context.runtimeSid
+    $Context.liveDirectories=(Get-ClcTreeInventory $Context.layout.application $files -HostContext $Context).directories
 }

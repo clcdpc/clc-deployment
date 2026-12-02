@@ -82,7 +82,7 @@ function Assert-ClcReplacementCapacity {
 
 function Get-ClcTreeInventory {
     param([string] $Root,[object[]] $ExpectedFiles,[switch] $Partial,[object[]] $OtherFiles=@(),
-        [Diagnostics.Stopwatch] $DeadlineClock=$null,[int] $DeadlineSeconds=300, [string] $RuntimeSid, [switch] $Protected)
+        [Diagnostics.Stopwatch] $DeadlineClock=$null,[int] $DeadlineSeconds=300, $HostContext=$null, [switch] $Protected)
     if ($null -eq $ExpectedFiles) { $ExpectedFiles=@() }
     if ($null -eq $DeadlineClock) { $DeadlineClock=[Diagnostics.Stopwatch]::StartNew() }
     $handles=[Collections.Generic.List[IDisposable]]::new()
@@ -90,9 +90,12 @@ function Get-ClcTreeInventory {
         $rootFacts=Get-ClcPathObservation $Root $handles -Directory
 
         $aclCache=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        $readers=@()
-        if ($RuntimeSid -and -not $Protected) { $readers=@($RuntimeSid) }
-        if ($RuntimeSid) { $null=Assert-ClcAccess $Root $script:ClcAdministrators $script:ClcAdministrators $readers @($RuntimeSid) -ReadMask 0x1200A9 -Cache $aclCache }
+        $required=if ($Protected) { 0 } else { 0x1200A9 }
+        if ($null -ne $HostContext) {
+            $access=@{Owners=$script:ClcAdministrators;Writers=$script:ClcAdministrators;RuntimeSid=$HostContext.runtimeSid
+                WorkerGroups=$HostContext.workerGroups;RequiredMask=$required;Cache=$aclCache}
+            $null=Assert-ClcAccess $Root @access
+        }
         $allowed=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         $directories=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($file in @($ExpectedFiles)+@($OtherFiles)) {
@@ -128,7 +131,7 @@ function Get-ClcTreeInventory {
                 if (-not $seen.Add($relative)) { Stop-ClcError Clc.ContentDrift }
                 $directory=([IO.File]::GetAttributes($entry) -band [IO.FileAttributes]::Directory) -ne 0
                 $facts=Get-ClcChildPathObservation $entry $parent.facts $handles -Directory:$directory
-                if ($RuntimeSid) { $null=Assert-ClcAccess $entry $script:ClcAdministrators $script:ClcAdministrators $readers @($RuntimeSid) -ReadMask 0x1200A9 -Cache $aclCache }
+                if ($null -ne $HostContext) { $null=Assert-ClcAccess $entry @access }
                 if ($directory) {
                     if (-not $directories.Contains($relative)) { Stop-ClcError Clc.ContentDrift }
                     $actualDirectories.Add($relative)
@@ -147,6 +150,38 @@ function Get-ClcTreeInventory {
         Assert-ClcDeadline $DeadlineClock $DeadlineSeconds
         return @{files=$files.ToArray();inventorySha256=$digest;directories=$actualDirectories.ToArray()}
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+}
+
+function Assert-ClcNewApplicationDirectories {
+    param($Context,[string[]] $ExistingDirectories,[object[]] $Files)
+    if ($ExistingDirectories.Count -eq 0) { return } # The Application root was checked at preflight.
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $existing=[Collections.Generic.HashSet[string]]::new($ExistingDirectories,[StringComparer]::Ordinal)
+    $parents=@{}
+    foreach ($file in $Files) {
+        Assert-ClcDeadline $clock
+        $prefixes=@(Get-ClcNamePrefixes $file.path)
+        for ($i=$prefixes.Count-1; $i -ge 1; $i--) {
+            $parent=$prefixes[$i]
+            if ($existing.Contains($parent)) {
+                $depth=[Math]::Min(2,$prefixes.Count-1-$i)
+                if ($depth -gt [int]$parents[$parent]) { $parents[$parent]=$depth }
+                break
+            }
+        }
+    }
+    $checked=[Collections.Generic.HashSet[string]]::new()
+    foreach ($parent in $parents.Keys) {
+        Assert-ClcDeadline $clock
+        $path=Get-ClcManagedPath $Context.layout.application $parent
+        Assert-ClcStoragePath $path -Directory
+        $security=Get-ClcSecurityObservation $path
+        $depth=$parents[$parent]
+        if ($checked.Add("$depth/$($security.sha256)")) {
+            Assert-ClcInheritedAccess $path $security.bytes $Context.runtimeSid $Context.workerGroups NewDirectory $depth
+        }
+    }
+    Assert-ClcDeadline $clock
 }
 
 function New-ClcPayloadParent {
@@ -212,7 +247,7 @@ function New-ClcBackup {
     Assert-ClcReplacementSafe $Context
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $root=$Context.layout.application
-    $null=Get-ClcTreeInventory $root $Files -DeadlineClock $clock -RuntimeSid $Context.runtimeSid
+    $null=Get-ClcTreeInventory $root $Files -DeadlineClock $clock -HostContext $Context
     New-ClcHostDirectory $Backup
     foreach ($file in $Files) {
         Assert-ClcDeadline $clock
@@ -220,7 +255,7 @@ function New-ClcBackup {
         New-ClcPayloadParent $Backup $destination
         Copy-ClcVerifiedPayload (Get-ClcManagedPath $root $file.path) $destination $file $clock
     }
-    $null=Get-ClcTreeInventory $Backup $Files -DeadlineClock $clock -RuntimeSid $Context.runtimeSid -Protected
+    $null=Get-ClcTreeInventory $Backup $Files -DeadlineClock $clock -HostContext $Context -Protected
 }
 
 function Assert-ClcCompatibleLayout {
@@ -263,8 +298,9 @@ function Set-ClcApplicationFiles {
     $root=$Context.layout.application
     $clock=[Diagnostics.Stopwatch]::StartNew()
     Assert-ClcReplacementSafe $Context
-    $null=Get-ClcTreeInventory $Source $Selected -DeadlineClock $clock -RuntimeSid $Context.runtimeSid -Protected
-    $live=Get-ClcTreeInventory $root $Previous -OtherFiles $Candidate -Partial:$Partial -DeadlineClock $clock -RuntimeSid $Context.runtimeSid
+    $null=Get-ClcTreeInventory $Source $Selected -DeadlineClock $clock -HostContext $Context -Protected
+    $live=Get-ClcTreeInventory $root $Previous -OtherFiles $Candidate -Partial:$Partial -DeadlineClock $clock -HostContext $Context
+    Assert-ClcNewApplicationDirectories $Context $live.directories $Selected
     $old=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($file in $live.files) { $old.Add($file.path,$file) }
     $needed=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -299,7 +335,7 @@ function Set-ClcApplicationFiles {
         Assert-ClcStoragePath $destination -Directory
         [IO.Directory]::Delete($destination,$false)
     }
-    $null=Get-ClcTreeInventory $root $Selected -DeadlineClock $clock
+    $null=Get-ClcTreeInventory $root $Selected -DeadlineClock $clock -HostContext $Context
     Assert-ClcReplacementSafe $Context
 }
 function Assert-ClcPayloadUnchanged {

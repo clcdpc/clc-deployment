@@ -56,17 +56,19 @@ BeforeAll {
         }
         Mock Assert-ClcRuntimeIdentity -ModuleName Clc.Deployment {}
         Mock Test-ClcBindingCertificate -ModuleName Clc.Deployment { $true }
+        Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment { [ipaddress]::Loopback }
         Mock Test-ClcIisEnvironment -ModuleName Clc.Deployment {
             $fixture=$global:ClcTestLifecycle
             $webConfig=Join-Path $fixture.layout.application 'web.config'
             if ($fixture.unusableWebConfig -and -not $SkipApplicationConfiguration -and [IO.File]::Exists($webConfig)) { return $false }
             return $fixture.environment
         }
-        Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment { @{bytes=[byte[]]@();ownerSid='S-1-5-18'} }
+        Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment { @{bytes=[byte[]]@();ownerSid='S-1-5-18';sha256='fixture'} }
         Mock Get-ClcEffectiveAccess -ModuleName Clc.Deployment { 0 }
         Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment {}
         Mock Assert-ClcAccess -ModuleName Clc.Deployment {}
         Mock Assert-ClcApplicationAcl -ModuleName Clc.Deployment {}
+        Mock Assert-ClcInheritedAccess -ModuleName Clc.Deployment {}
         Mock Assert-ClcRuntimeAccess -ModuleName Clc.Deployment {
             if (-not $global:ClcTestLifecycle.acl) { throw 'private fixture sentinel' }
         }
@@ -102,7 +104,8 @@ BeforeAll {
             $journal=Get-Content (Join-Path $fixture.layout.deployment ('attempt-'+$state.pending.attemptId+'/attempt.json')) -Raw | ConvertFrom-Json
             $reference=if ($journal.phase -ceq 'Recovering') { $state.current.release } else { $state.pending }
             $body=$fixture.responses[$reference.tag.Replace('.','-')]
-            foreach ($uri in $Endpoints) {
+            foreach ($uri in $Endpoints.Keys) {
+                if ($Endpoints[$uri].Count -ne 1 -or -not $Endpoints[$uri][0].Equals([ipaddress]::Loopback)) { throw 'Expected a local binding address.' }
                 if ($uri -notlike 'https://probe.invalid/*' -and -not $fixture.aliasHealthy) { @{Accepted=$false;Status='Timeout'} }
                 else { @{Accepted=$true;Status='';Bytes=[Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json))} }
             }
@@ -112,7 +115,7 @@ BeforeAll {
 
     function Set-TestBindings($Fixture) {
         $Fixture.site.Bindings=@(foreach ($hostname in @('probe.invalid','alias.invalid')) {
-            @{Protocol='https';Host=$hostname;EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,443);
+            @{Protocol='https';Host=$hostname;BindingInformation="*:443:$hostname";EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,443);
                 SslFlags=1;CertificateHash=[byte[]](1,2,3);CertificateStoreName='My'}
         })
     }
@@ -287,11 +290,11 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         Initialize-TestTarget $fixture
         [IO.File]::WriteAllText((Join-Path $fixture.layout.root 'Config\extra.json'),'{}')
         Mock Assert-ClcAccess -ModuleName Clc.Deployment -ParameterFilter {
-            $Path -like '*\Config\extra.json' -and $DeniedWriters -contains 'S-1-5-21-1-2-3-42'
+            $Path -like '*\Config\extra.json' -and $RuntimeSid -eq 'S-1-5-21-1-2-3-42' -and $WorkerGroups -contains 'S-1-5-32-568' -and -not $AllowRuntimeWrite
         } { throw 'synthetic writable configuration' }
         (Test-ClcDeploymentHost @identity).findings.code | Should -Contain 'Clc.RuntimeAccess'
         Should -Invoke Assert-ClcApplicationAcl -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
-            $Path -eq $global:ClcTestLifecycle.layout.application -and $RuntimeSid -eq 'S-1-5-21-1-2-3-42'
+            $Path -eq $global:ClcTestLifecycle.layout.application -and $RuntimeSid -eq 'S-1-5-21-1-2-3-42' -and $WorkerGroups -contains 'S-1-5-32-568'
         }
     }
 
@@ -309,6 +312,14 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         Should -Invoke Assert-ClcKeyAccess -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
             $Kind -eq 'File' -and ($WorkerGroups -join ',') -eq 'S-1-5-82-1-2-3-4-5,S-1-5-6'
         }
+    }
+    It 'keeps built-in pool identities out of deployment admission' {
+        Initialize-TestTarget $fixture
+        foreach ($type in @('ApplicationPoolIdentity','NetworkService','LocalService','LocalSystem')) {
+            $fixture.pool.ProcessModel.IdentityType=$type
+            (Test-ClcDeploymentHost @identity).findings.code | Should -Contain 'Clc.RuntimeIdentity'
+        }
+        Should -Invoke Assert-ClcApplicationAcl -ModuleName Clc.Deployment -Times 0 -Exactly
     }
 }
 
@@ -721,6 +732,41 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.HostNotReady*'
         (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
         $fixture.operations.Count | Should -Be 0
+    }
+    It 'rejects an unusable new subdirectory before recording intent or stopping the current release' {
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/one.txt'
+        $null=Invoke-ClcIisDeployment @first
+        $next=New-LifecycleRelease $fixture 2 -ExtraPath 'static/new/two.txt'
+        $fixture.operations.Clear()
+        Mock Assert-ClcInheritedAccess -ModuleName Clc.Deployment -ParameterFilter { $Role -eq 'NewDirectory' -and $Path -like '*\Application\static' } {
+            throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new('Synthetic inherited access denial.'),'Clc.RuntimeAccess','InvalidData',$null)
+        }
+        { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'
+        (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+        $fixture.operations.Count | Should -Be 0
+    }
+
+    It 'uses refreshed wildcard addresses at startup and commissioning' {
+        $fixture.probedStartup=$false
+        Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment {
+            $fixture=$global:ClcTestLifecycle
+            if ($fixture.probedStartup) { [ipaddress]'127.0.0.3' }
+            elseif ($fixture.operations -contains 'StopPool') { [ipaddress]'127.0.0.2' }
+            else { [ipaddress]::Loopback }
+        }
+        Mock Invoke-ClcReadinessRequests -ModuleName Clc.Deployment {
+            $fixture=$global:ClcTestLifecycle
+            $expected=if ($fixture.probedStartup) { [ipaddress]'127.0.0.3' } else { [ipaddress]'127.0.0.2' }
+            $body=$fixture.responses['v1-0-0-dev-1']
+            foreach ($addresses in $Endpoints.Values) {
+                if ($addresses.Count -ne 1 -or -not $addresses[0].Equals($expected)) { throw 'Expected the refreshed wildcard address.' }
+                @{Accepted=$true;Status='';Bytes=[Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json))}
+            }
+            $fixture.probedStartup=$true
+        }
+        $deploy=New-LifecycleRelease $fixture 1
+        (Invoke-ClcIisDeployment @deploy).readiness.verified | Should -Be 2
+        Should -Invoke Invoke-ClcReadinessRequests -ModuleName Clc.Deployment -Times 2 -Exactly
     }
 
     It 'retains a pending attempt when an otherwise valid binding drifts during activation' {

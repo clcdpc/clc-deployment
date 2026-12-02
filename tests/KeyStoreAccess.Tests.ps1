@@ -83,6 +83,21 @@ Describe 'Key-store preflight with NTFS ACLs and Windows Authz for the current t
         { Assert-FixtureKeyStore $root $sid @($poolSid,'S-1-5-32-568','S-1-5-3') } |
             Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage "*'$key'*"
     }
+    It 'applies the configured worker groups to actual NTFS log directory access' {
+        $pool='S-1-5-82-1-2-3-4-5'
+        Set-FixtureDacl $root "(D;;0x2;;;$pool)(A;OICI;0x1301bf;;;$sid)"
+        Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Write',@('S-1-5-6'))
+        { Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Write',@($pool,'S-1-5-3')) } | Should -Throw -ErrorId 'Clc.HostPreflightFailed*'
+        Set-FixtureDacl $root "(D;OIIO;0x4;;;$pool)(A;OICI;0x1301bf;;;$sid)"
+        { Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Write',@($pool,'S-1-5-3')) } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'
+    }
+    It 'does not reuse cached key read access after IIS group membership changes' {
+        $pool='S-1-5-82-1-2-3-4-5'
+        Set-FixtureDacl $key "(D;;0x1;;;$pool)(A;;FR;;;$sid)"
+        $cache=[Collections.Generic.HashSet[string]]::new()
+        Invoke-TestPrivate Assert-ClcKeyAccess @($key,$sid,'File',$cache,@('S-1-5-6'))
+        { Invoke-TestPrivate Assert-ClcKeyAccess @($key,$sid,'File',$cache,@($pool,'S-1-5-3')) } | Should -Throw -ErrorId 'Clc.KeyStoreAccess*'
+    }
     It 'honors an IIS_IUSRS deny inherited by a future key' {
         Set-FixtureDacl $key "(A;;FR;;;$sid)"
         Set-FixtureDacl $nested "(D;OIIO;0x1;;;S-1-5-32-568)(A;OICI;0x1301bf;;;$sid)"

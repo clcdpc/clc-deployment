@@ -27,7 +27,8 @@ function Restore-ClcIisDeployment {
             Stop-ClcError Clc.RecoveryUnavailable 'Select the unresolved attempt. Completed and already recovered attempts cannot be replayed.'
         }
         $paths=Get-ClcAttemptPaths $layout $AttemptId
-        $journal=Read-ClcLocalRecord $paths.journal attempt
+        $null=Assert-ClcAccess $paths.root $script:ClcAdministrators $script:ClcAdministrators $context.runtimeSid $context.workerGroups
+        $journal=Read-ClcLocalRecord $paths.journal attempt $context.runtimeSid $context.workerGroups
         $attempt=if ($journal.phase -ceq 'PreparingRecovery') { $journal.deployment } else { $journal }
         $priorReference=if ($null -ne $context.state.current) {$context.state.current.release}
         if ($attempt.applicationId -cne $ApplicationId -or $attempt.targetId -cne $TargetId -or
@@ -63,9 +64,10 @@ function Restore-ClcIisDeployment {
             $candidateFiles=$candidate.files
             Assert-ClcCompatibleLayout $priorFiles $candidateFiles
         }
-        $null=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -RuntimeSid $context.runtimeSid
+        $live=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -HostContext $context
+        if ($mayHaveReplaced) { Assert-ClcNewApplicationDirectories $context $live.directories $priorFiles }
         if ($attempt.backupVerified) {
-            $null=Get-ClcTreeInventory $paths.backup $priorFiles -RuntimeSid $context.runtimeSid -Protected
+            $null=Get-ClcTreeInventory $paths.backup $priorFiles -HostContext $context -Protected
         } elseif ($mayHaveReplaced) {
             Stop-ClcError Clc.BackupInvalid 'Replacement may have begun and no verified backup is recorded. Preserve the attempt for manual reconciliation.'
         }
@@ -103,7 +105,7 @@ function Restore-ClcIisDeployment {
             $releaseId=$context.previous.releaseId
         } else {
             Assert-ClcQuiescent $context
-            $null=Get-ClcTreeInventory $layout.application @()
+            $null=Get-ClcTreeInventory $layout.application @() -HostContext $context
             $iis=Get-ClcLiveIisState $context
             $status='RestoredEmpty'
             $releaseId=$null
@@ -123,7 +125,7 @@ function Restore-ClcIisDeployment {
         if ($preparing) {
             try {
                 # A helper write can report an error on either side of its atomic rename.
-                $durable=Read-ClcLocalRecord $paths.journal attempt
+                $durable=Read-ClcLocalRecord $paths.journal attempt $context.runtimeSid $context.workerGroups
                 $durable.errorCode=$finding.code
                 Write-ClcLocalRecord $paths.journal $durable -Replace
             } catch { $finding.message+=' Could not record the preparation error. Preserve the journal and inspect the retained evidence.' }
