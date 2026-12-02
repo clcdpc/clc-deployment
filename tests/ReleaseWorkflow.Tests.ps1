@@ -102,7 +102,12 @@ Describe 'Shared release workflow permissions and artifact identity' {
             Test-Path -LiteralPath $output | Should -BeFalse
 
             $null=Get-DistGit $repo @('checkout','--detach',$original)
-            $candidate=& ./tools/Test-Candidate.ps1 -OutputRoot $output -ExpectedSourceCommit $original
+            $pwsh=Join-Path $PSHOME 'pwsh.exe'
+            $candidateJson=& $pwsh -NoProfile -NonInteractive -CommandWithArgs '
+                & $args[0] -OutputRoot $args[1] -ExpectedSourceCommit $args[2] | ConvertTo-Json -Depth 8 -Compress
+            ' './tools/Test-Candidate.ps1' $output $original
+            $LASTEXITCODE | Should -Be 0
+            $candidate=$candidateJson | ConvertFrom-Json
             $candidate.sourceCommit | Should -BeExactly $original
             $zip=[IO.Compression.ZipFile]::OpenRead((Join-Path $output 'toolkit.zip'))
             try { $record=Read-DistJson (Read-DistEntry $zip.GetEntry('distribution.json')) }
