@@ -27,16 +27,16 @@ function Get-ClcSecurityObservation {
 }
 
 function Get-ClcEffectiveAccess {
-    param([byte[]] $Descriptor, [string] $Sid)
-    try { return [long][Clc.Host.Native]::AccessBounded($Descriptor,$Sid,($Sid -ceq (Get-ClcCallerSid))) }
+    param([byte[]] $Descriptor, [string] $Sid, [string[]] $WorkerGroups=@())
+    try { return [long][Clc.Host.Native]::AccessBounded($Descriptor,$Sid,($Sid -ceq (Get-ClcCallerSid)),$WorkerGroups) }
     catch { Stop-ClcError Clc.HostPreflightFailed }
 }
 
 function Assert-ClcAccess {
     param([string] $Path, [string[]] $Owners, [string[]] $Writers, [string[]] $Readers,
-        [string[]] $DeniedWriters = @(), [long] $ReadMask = 0x120089, [long] $WriteMask = 0, $Cache = $null)
+        [string[]] $DeniedWriters = @(), [long] $ReadMask = 0x120089, [long] $WriteMask = 0, $Cache = $null, $Security = $null)
     try {
-    $security = Get-ClcSecurityObservation $Path
+    if ($null -eq $Security) { $Security = Get-ClcSecurityObservation $Path }
     if ($null -ne $Cache -and $Cache.Contains($security.sha256)) { return $security.sha256 }
     if ($Owners -cnotcontains $security.ownerSid) { Stop-ClcError Clc.HostPreflightFailed }
     # Conservatively refuse unknown writable trustees, even when a deny happens to mask them.

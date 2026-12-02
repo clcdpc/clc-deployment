@@ -15,7 +15,7 @@ BeforeAll {
         $identity=@{ApplicationId='probe';TargetId=$TargetId;ExpectedRuntimeAccount='example\probe-service';RuntimeEnvironment='Staging'}
         $pool=@{Name=$init.ApplicationPoolName;AutoStart=$false;State='Stopped';ManagedRuntimeVersion='';
             ManagedPipelineMode='Integrated';Enable32BitAppOnWin64=$false;
-            ProcessModel=@{IdentityType='ApplicationPoolIdentity';UserName='';MaxProcesses=1;LoadUserProfile=$true};
+            ProcessModel=@{IdentityType='ApplicationPoolIdentity';UserName='';MaxProcesses=1;LoadUserProfile=$true;manualGroupMembership=$false;LogonType='LogonBatch'};
             Recycling=@{DisallowOverlappingRotation=$true}}
         $directory=@{Path='/';PhysicalPath=$layout.application}
         $app=@{Path='/';ApplicationPoolName=$pool.Name;VirtualDirectories=@{'/'=$directory}}
@@ -47,6 +47,7 @@ BeforeAll {
         Mock Get-ClcIisState -ModuleName Clc.Deployment { $global:ClcTestLifecycle.iis.Clone() }
         Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment {
             if ($Account -ieq 'example\probe-service') { return 'S-1-5-21-1-2-3-42' }
+            if ($Account -ieq 'IIS APPPOOL\Probe.Dev') { return 'S-1-5-82-1-2-3-4-5' }
             return 'S-1-5-21-1-2-3-43'
         }
         Mock Assert-ClcRuntimeIdentity -ModuleName Clc.Deployment {}
@@ -57,12 +58,14 @@ BeforeAll {
             if ($fixture.unusableWebConfig -and -not $SkipApplicationConfiguration -and [IO.File]::Exists($webConfig)) { return $false }
             return $fixture.environment
         }
-        Mock Assert-ClcHostDirectoryAccess -ModuleName Clc.Deployment {
-            if (-not $global:ClcTestLifecycle.acl) { throw 'private fixture sentinel' }
-        }
+        Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment { @{bytes=[byte[]]@();ownerSid='S-1-5-18'} }
+        Mock Get-ClcEffectiveAccess -ModuleName Clc.Deployment { 0 }
+        Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment {}
         Mock Assert-ClcAccess -ModuleName Clc.Deployment {}
         Mock Assert-ClcApplicationAcl -ModuleName Clc.Deployment {}
-        Mock Assert-ClcRuntimeAccess -ModuleName Clc.Deployment {}
+        Mock Assert-ClcRuntimeAccess -ModuleName Clc.Deployment {
+            if (-not $global:ClcTestLifecycle.acl) { throw 'private fixture sentinel' }
+        }
         Mock New-ClcHostDirectory -ModuleName Clc.Deployment {
             if ([IO.Directory]::Exists($Path)) { throw 'Fixture already exists' }
             $null=[IO.Directory]::CreateDirectory($Path)
@@ -244,12 +247,13 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
     }
 
     It 'rejects mismatched identity, TLS, runtime access, environment, or application path' -ForEach @(
-        @{Case='Account';Code='Clc.RuntimeIdentity'},@{Case='TLS';Code='Clc.HttpsBinding'},
+        @{Case='Account';Code='Clc.RuntimeIdentity'},@{Case='PoolGroups';Code='Clc.RuntimeIdentity'},@{Case='TLS';Code='Clc.HttpsBinding'},
         @{Case='ACL';Code='Clc.RuntimeAccess'},@{Case='Environment';Code='Clc.IisEnvironment'},@{Case='Path';Code='Clc.TargetMismatch'}
     ) {
         Initialize-TestTarget $fixture
         switch ($Case) {
             Account { $fixture.pool.ProcessModel.UserName='wrong\synthetic-account' }
+            PoolGroups { $fixture.pool.ProcessModel.manualGroupMembership=$null }
             TLS { $fixture.site.Bindings[1].SslFlags=2 }
             ACL { $fixture.acl=$false }
             Environment { $fixture.environment=$false }
@@ -266,6 +270,34 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         (Initialize-ClcDeploymentHost -Operation Preview @initialize).findings.code | Should -Contain 'Clc.HostingUnavailable'
         { Initialize-ClcDeploymentHost -Operation Initialize @initialize } | Should -Throw -ErrorId 'Clc.HostingUnavailable*'
         Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
+
+    It 'still enforces the Application inheritance guard and Config descendant write isolation' {
+        Initialize-TestTarget $fixture
+        [IO.File]::WriteAllText((Join-Path $fixture.layout.root 'Config\extra.json'),'{}')
+        Mock Assert-ClcAccess -ModuleName Clc.Deployment -ParameterFilter {
+            $Path -like '*\Config\extra.json' -and $DeniedWriters -contains 'S-1-5-21-1-2-3-42'
+        } { throw 'synthetic writable configuration' }
+        (Test-ClcDeploymentHost @identity).findings.code | Should -Contain 'Clc.RuntimeAccess'
+        Should -Invoke Assert-ClcApplicationAcl -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
+            $Path -eq $global:ClcTestLifecycle.layout.application -and $RuntimeSid -eq 'S-1-5-21-1-2-3-42'
+        }
+    }
+
+    It 'checks key ACLs with the pool SID and the configured IIS_IUSRS membership' {
+        Initialize-TestTarget $fixture
+        (Test-ClcDeploymentHost @identity).ready | Should -BeTrue
+        Should -Invoke Assert-ClcKeyAccess -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
+            $Kind -eq 'File' -and ($WorkerGroups -join ',') -eq 'S-1-5-82-1-2-3-4-5,S-1-5-32-568,S-1-5-3'
+        }
+        $context=& (Get-Module Clc.Deployment) { param($inputs) Open-ClcHostContext @inputs } $identity
+        $fixture.pool.ProcessModel.manualGroupMembership=$true
+        { Invoke-TestPrivate Assert-ClcEffectContext @($context) } | Should -Throw -ErrorId 'Clc.IisSettings*'
+        $fixture.pool.ProcessModel.LogonType=1 # IIS schema value for LogonService
+        (Test-ClcDeploymentHost @identity).ready | Should -BeTrue
+        Should -Invoke Assert-ClcKeyAccess -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
+            $Kind -eq 'File' -and ($WorkerGroups -join ',') -eq 'S-1-5-82-1-2-3-4-5,S-1-5-6'
+        }
     }
 }
 
@@ -311,6 +343,19 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $identity=$fixture.identity
     }
     AfterEach { Remove-TestWorkspace $fixture.parent }
+
+    It 'reports the affected key and blocks deployment before the validator or IIS runs' {
+        Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment -ParameterFilter { $Kind -eq 'File' } {
+            throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new("Verify runtime read at '$Path'."),'Clc.KeyStoreAccess','InvalidData',$null)
+        }
+        $finding=(Test-ClcDeploymentHost @identity).findings
+        $finding.code | Should -Contain 'Clc.KeyStoreAccess'
+        $finding.message | Should -BeLike '*key.xml*'
+        $deploy=New-LifecycleRelease $fixture 1
+        { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.HostNotReady*'
+        Should -Invoke Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -Times 0 -Exactly
+        $fixture.operations.Count | Should -Be 0
+    }
 
     It 'rejects <Case> before locking, staging or touching IIS' -ForEach @(
         @{Case='hash';ErrorId='Clc.HashMismatch*'},@{Case='target';ErrorId='Clc.ReleaseMismatch*'},
@@ -440,6 +485,14 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $fixture.unusableWebConfig=$true
         $fixture.iis.siteState | Should -Be 'Stopped'
         $fixture.iis.poolState | Should -Be 'Stopped'
+        Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment -ParameterFilter { $Kind -eq 'File' -and -not $global:ClcTestLifecycle.health } {
+            throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new("Verify runtime read at '$Path'."),'Clc.KeyStoreAccess','InvalidData',$null)
+        }
+        $fixture.operations.Clear()
+        { Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'incident-123' } | Should -Throw -ErrorId 'Clc.HostNotReady*'
+        $fixture.operations.Count | Should -Be 0
+        Test-Path -LiteralPath (Join-Path $failed.root 'before-recovery.json') | Should -BeFalse
+        $fixture.health=$true
         (Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'incident-123').status | Should -Be 'RestoredEmpty'
         @(Get-ChildItem -LiteralPath $fixture.layout.application -Force).Count | Should -Be 0
         { Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'incident-123' } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'
