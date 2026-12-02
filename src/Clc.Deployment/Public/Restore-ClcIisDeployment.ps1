@@ -27,7 +27,8 @@ function Restore-ClcIisDeployment {
             Stop-ClcError Clc.RecoveryUnavailable 'Select the unresolved attempt. Completed and already recovered attempts cannot be replayed.'
         }
         $paths=Get-ClcAttemptPaths $layout $AttemptId
-        $attempt=Read-ClcLocalRecord $paths.journal attempt
+        $null=Assert-ClcAccess $paths.root $script:ClcAdministrators $script:ClcAdministrators $context.runtimeSid $context.workerGroups
+        $attempt=Read-ClcLocalRecord $paths.journal attempt $context.runtimeSid $context.workerGroups
         $priorReference=if ($null -ne $context.state.current) {$context.state.current.release}
         if ($attempt.applicationId -cne $ApplicationId -or $attempt.targetId -cne $TargetId -or
             -not (Test-ClcSameReference $attempt.release $reference) -or
@@ -51,9 +52,9 @@ function Restore-ClcIisDeployment {
             $candidateFiles=$candidate.files
             Assert-ClcCompatibleLayout $priorFiles $candidateFiles
         }
-        $null=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -RuntimeSid $context.runtimeSid
+        $null=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -HostContext $context
         if ($attempt.backupVerified) {
-            $null=Get-ClcTreeInventory $paths.backup $priorFiles -RuntimeSid $context.runtimeSid -Protected
+            $null=Get-ClcTreeInventory $paths.backup $priorFiles -HostContext $context -Protected
         } elseif ($mayHaveReplaced) {
             Stop-ClcError Clc.BackupInvalid 'Replacement may have begun and no verified backup is recorded. Preserve the attempt for manual reconciliation.'
         }
@@ -82,7 +83,7 @@ function Restore-ClcIisDeployment {
             $releaseId=$context.previous.releaseId
         } else {
             Assert-ClcQuiescent $context
-            $null=Get-ClcTreeInventory $layout.application @()
+            $null=Get-ClcTreeInventory $layout.application @() -HostContext $context
             $iis=Get-ClcLiveIisState $context
             $status='RestoredEmpty'
             $releaseId=$null

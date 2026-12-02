@@ -32,30 +32,32 @@ function Get-ClcEffectiveAccess {
     catch { Stop-ClcError Clc.HostPreflightFailed }
 }
 
+$script:ClcMutationMask = 0x000D0156L # data/append/EA/attributes/delete-child/delete/DACL/owner
+
 function Assert-ClcAccess {
-    param([string] $Path, [string[]] $Owners, [string[]] $Writers, [string[]] $Readers,
-        [string[]] $DeniedWriters = @(), [long] $ReadMask = 0x120089, [long] $WriteMask = 0, $Cache = $null, $Security = $null)
+    param([string] $Path, [string[]] $Owners, [string[]] $Writers, [string] $RuntimeSid,
+        [string[]] $WorkerGroups=@(), [long] $RequiredMask=0, [switch] $AllowRuntimeWrite, $Cache=$null, $Security=$null)
     try {
     if ($null -eq $Security) { $Security = Get-ClcSecurityObservation $Path }
-    if ($null -ne $Cache -and $Cache.Contains($security.sha256)) { return $security.sha256 }
+    if ($null -ne $Cache) {
+        $cacheKey="$($security.sha256)/$RuntimeSid/$($WorkerGroups -join ',')/$RequiredMask/$AllowRuntimeWrite/$($Owners -join ',')/$($Writers -join ',')"
+        if ($Cache.Contains($cacheKey)) { return $security.sha256 }
+    }
     if ($Owners -cnotcontains $security.ownerSid) { Stop-ClcError Clc.HostPreflightFailed }
     # Conservatively refuse unknown writable trustees, even when a deny happens to mask them.
-    # This also avoids treating omitted logon groups as proof of runtime non-write access.
-    $mutationMask = 0x000D0156L # data/append/EA/attributes/delete-child/delete/DACL/owner
     foreach ($ace in $security.dacl) {
         if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
-            (([long]$ace.AccessMask -band $mutationMask) -ne 0 -or ([long]$ace.AccessMask -band 0xF0000000L) -ne 0) -and
+            (([long]$ace.AccessMask -band $script:ClcMutationMask) -ne 0 -or ([long]$ace.AccessMask -band 0xF0000000L) -ne 0) -and
             $Writers -cnotcontains $ace.SecurityIdentifier.Value) { Stop-ClcError Clc.HostPreflightFailed }
     }
-    foreach ($sid in $Readers) {
-        $mask = Get-ClcEffectiveAccess $security.bytes $sid
-        if (($mask -band $ReadMask) -ne $ReadMask) { Stop-ClcError Clc.HostPreflightFailed }
+    if ($RuntimeSid) {
+        $mask=Get-ClcEffectiveAccess $security.bytes $RuntimeSid $WorkerGroups
+        if (($mask -band $RequiredMask) -ne $RequiredMask -or
+            (-not $AllowRuntimeWrite -and (($mask -band $script:ClcMutationMask) -ne 0 -or $security.ownerSid -ceq $RuntimeSid))) {
+            Stop-ClcError Clc.HostPreflightFailed
+        }
     }
-    foreach ($sid in $DeniedWriters) {
-        if (((Get-ClcEffectiveAccess $security.bytes $sid) -band $mutationMask) -ne 0 -or $security.ownerSid -ceq $sid) { Stop-ClcError Clc.HostPreflightFailed }
-    }
-    if ($WriteMask -ne 0 -and ((Get-ClcEffectiveAccess $security.bytes (Get-ClcCallerSid)) -band $WriteMask) -ne $WriteMask) { Stop-ClcError Clc.HostPreflightFailed }
-    if ($null -ne $Cache) { $null=$Cache.Add($security.sha256) }
+    if ($null -ne $Cache) { $null=$Cache.Add($cacheKey) }
     return $security.sha256
     } catch { Stop-ClcError Clc.HostPreflightFailed }
 }

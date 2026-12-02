@@ -1,0 +1,87 @@
+BeforeAll {
+    . "$PSScriptRoot/Support.ps1"
+
+    function New-WorkerDescriptor([string]$Aces) {
+        # Model an administrator-provisioned object without changing the workstation's owners.
+        $raw=[Security.AccessControl.RawSecurityDescriptor]::new("O:SYG:SYD:P$Aces")
+        $bytes=[byte[]]::new($raw.BinaryLength)
+        $raw.GetBinaryForm($bytes,0)
+        return @{ownerSid=$raw.Owner.Value;dacl=$raw.DiscretionaryAcl;bytes=$bytes;sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))}
+    }
+}
+
+Describe 'Runtime filesystem policy with Windows Authz and modeled IIS worker groups' {
+    BeforeEach {
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        $pool='S-1-5-82-1-2-3-4-5'
+        $batch=@($pool,'S-1-5-32-568','S-1-5-3')
+        $service=@($pool,'S-1-5-6')
+        $admins=@('S-1-5-18','S-1-5-32-544')
+        Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment { $global:ClcWorkerSecurity }
+    }
+    AfterEach { Remove-Variable ClcWorkerSecurity -Scope Global -ErrorAction SilentlyContinue }
+
+    It 'honors group allows and denies on Config and application.json for each logon policy' {
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(D;;0x1;;;S-1-5-32-568)(A;;0x1200a9;;;$sid)"
+        { Invoke-TestPrivate Assert-ClcRuntimeAccess @('application.json',$sid,'Read',$batch) } | Should -Throw -ErrorId 'Clc.HostPreflightFailed*'
+        Invoke-TestPrivate Assert-ClcRuntimeAccess @('application.json',$sid,'Read',$service)
+        $global:ClcWorkerSecurity=New-WorkerDescriptor '(A;;0x1200a9;;;S-1-5-6)'
+        Invoke-TestPrivate Assert-ClcRuntimeAccess @('Config',$sid,'Read',$service)
+        { Invoke-TestPrivate Assert-ClcRuntimeAccess @('Config',$sid,'Read',$batch) } | Should -Throw -ErrorId 'Clc.HostPreflightFailed*'
+    }
+    It 'rejects a worker-group writer on <Path>' -ForEach @(
+        @{Path='Config';Role='Read'},@{Path='Deployment';Role='Protected'},@{Path='attempt.json';Role='Protected'},@{Path='Logs';Role='Write'}
+    ) {
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;;0x1200a9;;;$sid)(A;;0x1301bf;;;$pool)"
+        { Invoke-TestPrivate Assert-ClcRuntimeAccess @($Path,$sid,$Role,$batch) } | Should -Throw -ErrorId 'Clc.HostPreflightFailed*'
+    }
+    It 'requires inherited read and execute for files and directories at every depth' {
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;OICI;RC;;;OW)(A;OICI;0x1200a9;;;$pool)"
+        Invoke-TestPrivate Assert-ClcApplicationAcl @('Application',$sid,$batch)
+        foreach ($aces in @("(D;OIIO;0x20;;;$pool)(A;OICI;0x1200a9;;;$sid)","(A;OICINP;0x1200a9;;;$pool)")) {
+            $global:ClcWorkerSecurity=New-WorkerDescriptor ("(A;OICI;RC;;;OW)"+$aces)
+            { Invoke-TestPrivate Assert-ClcApplicationAcl @('Application',$sid,$batch) } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'
+        }
+    }
+    It 'checks the worker on an installed inventory descendant after the root passes' {
+        $root=Join-Path $TestDrive 'Application'
+        $null=[IO.Directory]::CreateDirectory($root)
+        $file=Join-Path $root 'test.dll'
+        [IO.File]::WriteAllBytes($file,[byte[]]@(42))
+        $files=@(@{path='application/test.dll';length=1;sha256=(Get-FileHash $file).Hash.ToLowerInvariant()})
+        $context=@{runtimeSid=$sid;workerGroups=$batch}
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;;0x1200a9;;;$pool)"
+        & (Get-Module Clc.Deployment) { param($p,$f,$c) $null=Get-ClcTreeInventory $p $f -HostContext $c } $root $files $context
+        $denied=New-WorkerDescriptor "(D;;0x20;;;$pool)(A;;0x1200a9;;;$sid)"
+        Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment -ParameterFilter { $Path -like '*\test.dll' } { $denied }
+        { & (Get-Module Clc.Deployment) { param($p,$f,$c) Get-ClcTreeInventory $p $f -HostContext $c } $root $files $context } |
+            Should -Throw -ErrorId 'Clc.HostPreflightFailed*'
+    }
+    It 'checks delete-child on ProgramData and its ancestors with the pool groups' -ForEach @('ProgramData','VolumeRoot') {
+        $layout=@{root='C:\ProgramData\clc-probe';programData='C:\ProgramData';deployment='Deployment';inbox='Inbox';application='Application';config='config'
+            keys='Keys';logs='Logs';hostRecord='host.json';state='state.json'}
+        Mock Assert-ClcRuntimeAccess -ModuleName Clc.Deployment {}
+        Mock Assert-ClcApplicationAcl -ModuleName Clc.Deployment {}
+        Mock Assert-ClcSafeDescendants -ModuleName Clc.Deployment {}
+        $blocked=if ($_ -eq 'ProgramData') { $layout.programData } else { 'C:\' }
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;;0x40;;;$pool)"
+        $safe=New-WorkerDescriptor '(A;;FR;;;WD)'
+        Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment -ParameterFilter { $Path -ne $blocked } { $safe }
+        { Invoke-TestPrivate Assert-ClcHostDirectoryAccess @($layout,$sid,$batch) } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'
+        Invoke-TestPrivate Assert-ClcHostDirectoryAccess @($layout,$sid,@('S-1-5-6'))
+    }
+    It 'reuses a successful ACL decision only for the same descriptor and policy' {
+        $cache=[Collections.Generic.HashSet[string]]::new()
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;;0x1;;;$pool)"
+        & (Get-Module Clc.Deployment) { param($sid,$groups,$owners,$cache)
+            $null=Assert-ClcAccess fixture $owners $owners $sid $groups -RequiredMask 1 -Cache $cache
+            $null=Assert-ClcAccess fixture $owners $owners $sid $groups -RequiredMask 1 -Cache $cache
+            { Assert-ClcAccess fixture $owners $owners $sid @('S-1-5-6') -RequiredMask 1 -Cache $cache } | Should -Throw
+            { Assert-ClcAccess fixture $owners $owners $sid $groups -RequiredMask 3 -Cache $cache } | Should -Throw
+            { Assert-ClcAccess fixture @('S-1-5-32-544') $owners $sid $groups -RequiredMask 1 -Cache $cache } | Should -Throw
+        } $sid $batch $admins $cache
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(D;;0x1;;;$pool)(A;;0x1;;;$sid)"
+        { & (Get-Module Clc.Deployment) { param($sid,$g,$a,$c) Assert-ClcAccess fixture $a $a $sid $g -RequiredMask 1 -Cache $c } $sid $batch $admins $cache } | Should -Throw
+        $cache.Count | Should -Be 1
+    }
+}

@@ -241,10 +241,20 @@ function Test-ClcBindingCertificate {
     }
 }
 
+function Get-ClcLocalUnicastAddresses {
+    foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($adapter.OperationalStatus -ne 'Up') { continue }
+        foreach ($unicast in $adapter.GetIPProperties().UnicastAddresses) {
+            if ($unicast.DuplicateAddressDetectionState -in 'Preferred','Deprecated') { $unicast.Address }
+        }
+    }
+}
+
 function Get-ClcIisBindingSnapshot {
     param($Manager,$Site)
     $count=$Site.Bindings.Count
-    $result=@{configured=$count;valid=0;endpoints=@();signature='';findings=@()}
+    $endpoints=[Collections.Generic.SortedDictionary[string,ipaddress[]]]::new([StringComparer]::Ordinal)
+    $result=@{configured=$count;valid=0;endpoints=$endpoints;signature='';findings=@()}
     $messages=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     $entries=[Collections.Generic.List[object]]::new()
     $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -252,6 +262,7 @@ function Get-ClcIisBindingSnapshot {
         if ($count -lt 1 -or $count -gt 16 -or $Manager.Sites.Count -gt 4096) {
             throw 'Binding inspection limit.'
         }
+        $local=@(Get-ClcLocalUnicastAddresses | Sort-Object -Property { -not [ipaddress]::IsLoopback($_) },{ $_.ToString() } -Unique)
         foreach ($binding in $Site.Bindings) {
             Assert-ClcDeadline $clock 30
             $name=ConvertTo-ClcBindingHostname $binding.Host
@@ -263,15 +274,24 @@ function Get-ClcIisBindingSnapshot {
             $port=$binding.EndPoint.Port
             $address=$binding.EndPoint.Address
             if ($address.IsIPv4MappedToIPv6) { $address=$address.MapToIPv4() }
+            $wildcard=$address.Equals([ipaddress]::Any) -or $address.Equals([ipaddress]::IPv6Any)
+            $allUnassigned=$wildcard -and $binding.BindingInformation.StartsWith('*:',[StringComparison]::Ordinal)
+            $addresses=[ipaddress[]]@($local | Where-Object {
+                $address.Equals($_) -or ($wildcard -and ($allUnassigned -or $_.AddressFamily -eq $address.AddressFamily))
+            })
             $uri=[UriBuilder]::new('https',$name,$port,'/health/ready').Uri.AbsoluteUri
             $thumbprint=if ($null -ne $binding.CertificateHash) { [Convert]::ToHexString($binding.CertificateHash) }
             $valid=$binding.CertificateStoreName -match '^[a-z0-9]+$' -and $thumbprint -and
                 (Test-ClcBindingCertificate $binding $name)
             if (-not $valid) { $null=$messages.Add('Verify every binding has a trusted server certificate and private key in LocalMachine. Check the hostname, dates and installed chain.') }
-            $signature="$uri|$address|$([int]$binding.SslFlags)|$($binding.CertificateStoreName)|$thumbprint"
-            $entries.Add(@{name=$name;port=$port;address=$address;sni=([int]$binding.SslFlags -eq 1);uri=$uri;signature=$signature;valid=$valid})
+            if ($addresses.Length -eq 0) {
+                $valid=$false
+                $null=$messages.Add('Configure each binding with an active local unicast address or a wildcard with a local address in its family.')
+            }
+            $signature="$uri|$address|$allUnassigned|$([int]$binding.SslFlags)|$($binding.CertificateStoreName)|$thumbprint"
+            $entries.Add(@{name=$name;port=$port;address=$address;local=$addresses;sni=([int]$binding.SslFlags -eq 1);uri=$uri;signature=$signature;valid=$valid})
         }
-        # Compare host routing even across disjoint addresses because DNS selects the address.
+        # Keep hostname/port routes unique even across disjoint addresses.
         # On overlapping listeners require distinct SNI names for TLS isolation.
         $inspected=0
         foreach ($other in $Manager.Sites) {
@@ -300,16 +320,16 @@ function Get-ClcIisBindingSnapshot {
                 }
             }
         }
-        $uris=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
         $signatures=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
         foreach ($entry in $entries) {
-            if (-not $uris.Add($entry.uri)) { $null=$messages.Add('Remove duplicate hostname and port definitions.') }
             $null=$signatures.Add($entry.signature)
         }
         foreach ($group in ($entries | Group-Object -Property { $_.uri })) {
-            if ($group.Count -eq 1 -and $group.Group[0].valid) { $result.valid++ }
+            $entry=$group.Group[0]
+            if ($group.Count -ne 1) { $null=$messages.Add('Remove duplicate hostname and port definitions.') }
+            elseif ($entry.valid) { $endpoints.Add($entry.uri,$entry.local) }
         }
-        $result.endpoints=@($uris)
+        $result.valid=$endpoints.Count
         $result.signature=$signatures -join "`n"
         Assert-ClcDeadline $clock 30
     } catch {

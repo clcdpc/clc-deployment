@@ -30,12 +30,12 @@ Describe 'Strict readiness protocol and actual HTTP response processing' {
         Invoke-TestPrivate Test-ClcReadinessIdentity @([Text.Encoding]::UTF8.GetBytes($json),$manifest,$configuration) | Should -BeFalse
     }
     It 'uses a transport with certificate verification, no redirect, cookie, credentials or proxy forwarding' {
-        $handler=[Clc.Lifecycle.V2.Native]::ReadinessHandler()
+        $handler=[Clc.Lifecycle.V2.Native]::ReadinessHandler('https://probe.invalid/health/ready',@([ipaddress]::Loopback))
         try {
             $handler.AllowAutoRedirect | Should -BeFalse; $handler.UseCookies | Should -BeFalse; $handler.UseProxy | Should -BeFalse
-            $handler.UseDefaultCredentials | Should -BeFalse; $handler.PreAuthenticate | Should -BeFalse
-            $handler.Credentials | Should -BeNullOrEmpty; $handler.ServerCertificateCustomValidationCallback | Should -BeNullOrEmpty
-            $handler.CheckCertificateRevocationList | Should -BeTrue
+            $handler.PreAuthenticate | Should -BeFalse; $handler.Credentials | Should -BeNullOrEmpty
+            $handler.SslOptions.RemoteCertificateValidationCallback | Should -BeNullOrEmpty
+            $handler.SslOptions.CertificateRevocationCheckMode | Should -Be 'Online'
         } finally { $handler.Dispose() }
     }
     It 'rejects an HTTP response with <Case> before accepting a body' -ForEach @(

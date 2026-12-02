@@ -52,6 +52,7 @@ BeforeAll {
         }
         Mock Assert-ClcRuntimeIdentity -ModuleName Clc.Deployment {}
         Mock Test-ClcBindingCertificate -ModuleName Clc.Deployment { $true }
+        Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment { [ipaddress]::Loopback }
         Mock Test-ClcIisEnvironment -ModuleName Clc.Deployment {
             $fixture=$global:ClcTestLifecycle
             $webConfig=Join-Path $fixture.layout.application 'web.config'
@@ -96,7 +97,8 @@ BeforeAll {
             $journal=Get-Content (Join-Path $fixture.layout.deployment ('attempt-'+$state.pending.attemptId+'/attempt.json')) -Raw | ConvertFrom-Json
             $reference=if ($journal.phase -ceq 'Recovering') { $state.current.release } else { $state.pending }
             $body=$fixture.responses[$reference.tag.Replace('.','-')]
-            foreach ($uri in $Endpoints) {
+            foreach ($uri in $Endpoints.Keys) {
+                if ($Endpoints[$uri].Count -ne 1 -or -not $Endpoints[$uri][0].Equals([ipaddress]::Loopback)) { throw 'Expected a local binding address.' }
                 if ($uri -notlike 'https://probe.invalid/*' -and -not $fixture.aliasHealthy) { @{Accepted=$false;Status='Timeout'} }
                 else { @{Accepted=$true;Status='';Bytes=[Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json))} }
             }
@@ -106,7 +108,7 @@ BeforeAll {
 
     function Set-TestBindings($Fixture) {
         $Fixture.site.Bindings=@(foreach ($hostname in @('probe.invalid','alias.invalid')) {
-            @{Protocol='https';Host=$hostname;EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,443);
+            @{Protocol='https';Host=$hostname;BindingInformation="*:443:$hostname";EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,443);
                 SslFlags=1;CertificateHash=[byte[]](1,2,3);CertificateStoreName='My'}
         })
     }
@@ -281,11 +283,11 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         Initialize-TestTarget $fixture
         [IO.File]::WriteAllText((Join-Path $fixture.layout.root 'Config\extra.json'),'{}')
         Mock Assert-ClcAccess -ModuleName Clc.Deployment -ParameterFilter {
-            $Path -like '*\Config\extra.json' -and $DeniedWriters -contains 'S-1-5-21-1-2-3-42'
+            $Path -like '*\Config\extra.json' -and $RuntimeSid -eq 'S-1-5-21-1-2-3-42' -and $WorkerGroups -contains 'S-1-5-32-568' -and -not $AllowRuntimeWrite
         } { throw 'synthetic writable configuration' }
         (Test-ClcDeploymentHost @identity).findings.code | Should -Contain 'Clc.RuntimeAccess'
         Should -Invoke Assert-ClcApplicationAcl -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
-            $Path -eq $global:ClcTestLifecycle.layout.application -and $RuntimeSid -eq 'S-1-5-21-1-2-3-42'
+            $Path -eq $global:ClcTestLifecycle.layout.application -and $RuntimeSid -eq 'S-1-5-21-1-2-3-42' -and $WorkerGroups -contains 'S-1-5-32-568'
         }
     }
 

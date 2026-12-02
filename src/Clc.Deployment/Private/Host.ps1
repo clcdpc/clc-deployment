@@ -112,7 +112,7 @@ function New-ClcHostDirectory {
     }
     [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$acl)
     Assert-ClcStoragePath $Path -Directory
-    $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators @()
+    $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators
 }
 
 function Resolve-ClcRuntimeSid {
@@ -138,40 +138,44 @@ function Assert-ClcRuntimeIdentity {
 }
 
 function Assert-ClcRuntimeAccess {
-    param([string] $Path,[string] $RuntimeSid,[ValidateSet('Protected','Read','Write')][string] $Role)
+    param([string] $Path,[string] $RuntimeSid,[ValidateSet('Protected','Read','Write')][string] $Role,[string[]] $WorkerGroups=@(),$Cache=$null)
     $writers=$script:ClcAdministrators
     $owners=$writers
-    $readers=@()
-    $denied=@($RuntimeSid)
-    if ($Role -cne 'Protected') { $readers=@($RuntimeSid) }
-    if ($Role -ceq 'Write') { $writers+=@($RuntimeSid,'S-1-3-0'); $owners+=@($RuntimeSid); $denied=@() }
-    $null=Assert-ClcAccess $Path $owners $writers $readers $denied -ReadMask 0x1200A9
+    $required=0
+    if ($Role -ceq 'Read') { $required=0x1200A9 }
     if ($Role -ceq 'Write') {
-        $mask=Get-ClcEffectiveAccess (Get-ClcSecurityObservation $Path).bytes $RuntimeSid
-        if (($mask -band 0x1301bf) -ne 0x1301bf) { Stop-ClcError Clc.RuntimeAccess 'Grant the runtime account inherited Modify access for Keys and Logs.' }
+        $writers+=@($RuntimeSid,'S-1-3-0'); $owners+=@($RuntimeSid)
+        $required=0x1301bf
     }
+    $null=Assert-ClcAccess $Path $owners $writers $RuntimeSid $WorkerGroups -RequiredMask $required -AllowRuntimeWrite:($Role -ceq 'Write') -Cache $Cache
 }
 
 function Assert-ClcApplicationAcl {
-    param([string] $Path,[string] $RuntimeSid)
-    Assert-ClcRuntimeAccess $Path $RuntimeSid Read
-    $acl=Get-Acl -LiteralPath $Path
-    # Files and directories created by the runner must inherit runtime read/execute.
-    $flags=[Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
-    $account=[Security.Principal.SecurityIdentifier]::new($RuntimeSid)
-    $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object {
-        $_.IdentityReference -eq $account -and $_.AccessControlType -eq 'Allow' -and
-        ($_.InheritanceFlags -band $flags) -eq $flags -and $_.PropagationFlags -eq 'None' -and
-        ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadAndExecute) -eq [Security.AccessControl.FileSystemRights]::ReadAndExecute
-    })
-    if ($rules.Count -eq 0) { Stop-ClcError Clc.RuntimeAccess 'Grant the service account inherited Read and Execute on Application.' }
+    param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups=@())
+    $security=Get-ClcSecurityObservation $Path
+    $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups -RequiredMask 0x1200A9 -Security $security
+    $parent=$security.bytes
+    $seen=[Collections.Generic.HashSet[string]]::new()
+    # A second generation tests inheritance after NoPropagateInherit entries expire.
+    for ($depth=0; $depth -lt 2; $depth++) {
+        $file=[Clc.Host.Native]::InheritedDescriptor($parent,'S-1-5-32-544',$false)
+        $parent=[Clc.Host.Native]::InheritedDescriptor($parent,'S-1-5-32-544',$true)
+        foreach ($child in $file,$parent) {
+            if ($seen.Add((Get-ClcBytesHash $child))) {
+                $access=Get-ClcEffectiveAccess $child $RuntimeSid $WorkerGroups
+                if (($access -band 0x1200A9) -ne 0x1200A9 -or ($access -band $script:ClcMutationMask) -ne 0) {
+                    Stop-ClcError Clc.RuntimeAccess 'Grant the IIS worker inherited Read and Execute on Application files and directories.'
+                }
+            }
+        }
+    }
 }
 
 function Assert-ClcKeyAccess {
     param([string] $Path,[string] $RuntimeSid,[ValidateSet('Root','Directory','File')][string] $Kind,$Cache,[string[]] $WorkerGroups=@())
     try {
         $security=Get-ClcSecurityObservation $Path
-        $cacheKey="$Kind/$($security.sha256)"
+        $cacheKey="$Kind/$RuntimeSid/$($WorkerGroups -join ',')/$($security.sha256)"
         if ($Cache.Contains($cacheKey)) { return }
         # NTFS grants READ_ATTRIBUTES through LIST_DIRECTORY on the already checked parent.
         $fileRead=0x120009 # FILE_GENERIC_READ without READ_ATTRIBUTES.
@@ -181,12 +185,12 @@ function Assert-ClcKeyAccess {
             File      { $fileRead }
         }
         $owners=$script:ClcAdministrators+@($RuntimeSid)
-        $null=Assert-ClcAccess $Path $owners ($owners+@('S-1-3-0')) @() -Security $security
+        $null=Assert-ClcAccess $Path $owners ($owners+@('S-1-3-0')) -Security $security
         $access=Get-ClcEffectiveAccess $security.bytes $RuntimeSid $WorkerGroups
         if (($access -band $required) -ne $required) { Stop-ClcError Clc.RuntimeAccess }
         if ($Kind -ne 'File') {
             # The writer writes through its create handle. Later opens need rename and read access.
-            $child=[Clc.Host.Native]::InheritedFileDescriptor($security.bytes,$RuntimeSid)
+            $child=[Clc.Host.Native]::InheritedDescriptor($security.bytes,$RuntimeSid,$false)
             $fileAccess=Get-ClcEffectiveAccess $child $RuntimeSid $WorkerGroups
             if (($fileAccess -band $fileRead) -ne $fileRead -or
                 (($fileAccess -band 0x10000) -eq 0 -and ($access -band 0x40) -eq 0)) {
@@ -219,7 +223,7 @@ function Assert-ClcSafeDescendants {
                 try {
                     $facts=Get-ClcChildPathObservation $path $parent $handles -Directory:$directory
                     if ($ConfigRuntimeSid) {
-                        $null=Assert-ClcAccess $path $script:ClcAdministrators $script:ClcAdministrators @() @($ConfigRuntimeSid) -Cache $aclCache
+                        $null=Assert-ClcAccess $path $script:ClcAdministrators $script:ClcAdministrators $ConfigRuntimeSid $WorkerGroups -Cache $aclCache
                     }
                     if ($KeyRuntimeSid) {
                         $kind=if ($directory) { 'Directory' } else { 'File' }
@@ -235,20 +239,21 @@ function Assert-ClcSafeDescendants {
 
 function Assert-ClcHostDirectoryAccess {
     param($Layout,[string] $RuntimeSid,[string[]] $WorkerGroups)
-    foreach ($path in @($Layout.root,$Layout.deployment,$Layout.inbox)) {
-        Assert-ClcRuntimeAccess $path $RuntimeSid Protected
+    $cache=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($path in @($Layout.root,$Layout.deployment,$Layout.inbox,$Layout.hostRecord,$Layout.state)) {
+        Assert-ClcRuntimeAccess $path $RuntimeSid Protected $WorkerGroups $cache
     }
-    Assert-ClcApplicationAcl $Layout.application $RuntimeSid
+    Assert-ClcApplicationAcl $Layout.application $RuntimeSid $WorkerGroups
     foreach ($path in @((Join-Path $Layout.root 'Config'),$Layout.config)) {
-        Assert-ClcRuntimeAccess $path $RuntimeSid Read
+        Assert-ClcRuntimeAccess $path $RuntimeSid Read $WorkerGroups $cache
     }
-    Assert-ClcRuntimeAccess $Layout.logs $RuntimeSid Write
-    Assert-ClcSafeDescendants (Join-Path $Layout.root 'Config') -ConfigRuntimeSid $RuntimeSid
+    Assert-ClcRuntimeAccess $Layout.logs $RuntimeSid Write $WorkerGroups $cache
+    Assert-ClcSafeDescendants (Join-Path $Layout.root 'Config') -ConfigRuntimeSid $RuntimeSid -WorkerGroups $WorkerGroups
     Assert-ClcSafeDescendants $Layout.keys -KeyRuntimeSid $RuntimeSid -WorkerGroups $WorkerGroups
     $cursor=$Layout.programData
     while ($cursor) {
         $acl=Get-ClcSecurityObservation $cursor
-        if (((Get-ClcEffectiveAccess $acl.bytes $RuntimeSid) -band 0x000D0040) -ne 0 -or $acl.ownerSid -ceq $RuntimeSid) {
+        if (((Get-ClcEffectiveAccess $acl.bytes $RuntimeSid $WorkerGroups) -band 0x000D0040) -ne 0 -or $acl.ownerSid -ceq $RuntimeSid) {
             Stop-ClcError Clc.RuntimeAccess 'Remove runtime delete-child or security-control access on ProgramData and its ancestors.'
         }
         $cursor=[IO.Path]::GetDirectoryName($cursor)

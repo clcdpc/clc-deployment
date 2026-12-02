@@ -84,16 +84,15 @@ namespace Clc.Host {
         [DllImport("advapi32.dll")] private static extern bool DestroyPrivateObjectSecurity(ref IntPtr descriptor);
         [DllImport("advapi32.dll")] private static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
 
-        public static byte[] InheritedFileDescriptor(byte[] parent, string runtimeSid) {
-            // The creator and its primary group both match the runtime identity for this access check.
-            // An empty explicit DACL requires the parent to supply the grants, even on an empty key ring.
-            var sid=new SecurityIdentifier(runtimeSid);
+        public static byte[] InheritedDescriptor(byte[] parent, string creatorSid, bool directory) {
+            // An empty explicit DACL requires the parent to supply the grants.
+            var sid=new SecurityIdentifier(creatorSid);
             var creator=new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent, sid, sid, null, new RawAcl(2,0));
             var bytes=new byte[creator.BinaryLength];
             creator.GetBinaryForm(bytes,0);
             var mapping=new GenericMapping { Read=0x120089, Write=0x120116, Execute=0x1200a0, All=0x1f01ff };
             // SEF_DACL_AUTO_INHERIT | SEF_AVOID_PRIVILEGE_CHECK | SEF_AVOID_OWNER_CHECK (in-memory only).
-            if (!CreatePrivateObjectSecurityEx(parent,bytes,out var child,IntPtr.Zero,false,0x19,IntPtr.Zero,ref mapping)) throw Failure();
+            if (!CreatePrivateObjectSecurityEx(parent,bytes,out var child,IntPtr.Zero,directory,0x19,IntPtr.Zero,ref mapping)) throw Failure();
             try {
                 var descriptor=new byte[GetSecurityDescriptorLength(child)];
                 Marshal.Copy(child,descriptor,0,descriptor.Length);
