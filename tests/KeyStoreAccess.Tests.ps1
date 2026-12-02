@@ -88,6 +88,8 @@ Describe 'Key-store preflight with NTFS ACLs and Windows Authz for the current t
         Set-FixtureDacl $root "(D;;0x2;;;$pool)(A;OICI;0x1301bf;;;$sid)"
         Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Write',@('S-1-5-6'))
         { Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Write',@($pool,'S-1-5-3')) } | Should -Throw -ErrorId 'Clc.HostPreflightFailed*'
+        Set-FixtureDacl $root "(D;OIIO;0x4;;;$pool)(A;OICI;0x1301bf;;;$sid)"
+        { Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Write',@($pool,'S-1-5-3')) } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'
     }
     It 'does not reuse cached key read access after IIS group membership changes' {
         $pool='S-1-5-82-1-2-3-4-5'

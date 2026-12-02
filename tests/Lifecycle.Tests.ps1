@@ -59,11 +59,12 @@ BeforeAll {
             if ($fixture.unusableWebConfig -and -not $SkipApplicationConfiguration -and [IO.File]::Exists($webConfig)) { return $false }
             return $fixture.environment
         }
-        Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment { @{bytes=[byte[]]@();ownerSid='S-1-5-18'} }
+        Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment { @{bytes=[byte[]]@();ownerSid='S-1-5-18';sha256='fixture'} }
         Mock Get-ClcEffectiveAccess -ModuleName Clc.Deployment { 0 }
         Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment {}
         Mock Assert-ClcAccess -ModuleName Clc.Deployment {}
         Mock Assert-ClcApplicationAcl -ModuleName Clc.Deployment {}
+        Mock Assert-ClcInheritedAccess -ModuleName Clc.Deployment {}
         Mock Assert-ClcRuntimeAccess -ModuleName Clc.Deployment {
             if (-not $global:ClcTestLifecycle.acl) { throw 'private fixture sentinel' }
         }
@@ -305,6 +306,14 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         Should -Invoke Assert-ClcKeyAccess -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
             $Kind -eq 'File' -and ($WorkerGroups -join ',') -eq 'S-1-5-82-1-2-3-4-5,S-1-5-6'
         }
+    }
+    It 'keeps built-in pool identities out of deployment admission' {
+        Initialize-TestTarget $fixture
+        foreach ($type in @('ApplicationPoolIdentity','NetworkService','LocalService','LocalSystem')) {
+            $fixture.pool.ProcessModel.IdentityType=$type
+            (Test-ClcDeploymentHost @identity).findings.code | Should -Contain 'Clc.RuntimeIdentity'
+        }
+        Should -Invoke Assert-ClcApplicationAcl -ModuleName Clc.Deployment -Times 0 -Exactly
     }
 }
 
@@ -706,6 +715,18 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $fixture.site.Bindings[1].CertificateHash=$null
         $deploy=New-LifecycleRelease $fixture 1
         { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.HostNotReady*'
+        (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+        $fixture.operations.Count | Should -Be 0
+    }
+    It 'rejects an unusable new subdirectory before recording intent or stopping the current release' {
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/one.txt'
+        $null=Invoke-ClcIisDeployment @first
+        $next=New-LifecycleRelease $fixture 2 -ExtraPath 'static/new/two.txt'
+        $fixture.operations.Clear()
+        Mock Assert-ClcInheritedAccess -ModuleName Clc.Deployment -ParameterFilter { $Role -eq 'NewDirectory' -and $Path -like '*\Application\static' } {
+            Stop-ClcError Clc.RuntimeAccess
+        }
+        { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'
         (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
         $fixture.operations.Count | Should -Be 0
     }

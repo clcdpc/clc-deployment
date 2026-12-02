@@ -56,7 +56,7 @@ namespace Clc.Lifecycle.V2 {
             var output=running.Output.GetAwaiter().GetResult(); var errors=running.Errors.GetAwaiter().GetResult();
             return new ValidationOutput { Bytes=output.Bytes, Overflow=output.Overflow || errors.Overflow, Failed=output.Overflow || errors.Overflow || running.Process.ExitCode!=0 };
         }
-        public static SocketsHttpHandler ReadinessHandler(Uri uri, IPAddress[] addresses) {
+        public static SocketsHttpHandler ReadinessHandler(Uri uri, IPAddress[] addresses, int round=0) {
             if (uri.Scheme!="https" || uri.HostNameType!=UriHostNameType.Dns || uri.AbsolutePath!="/health/ready" ||
                 uri.UserInfo!="" || uri.Query!="" || uri.Fragment!="" || addresses.Length==0) throw new IOException("Invalid readiness endpoint.");
             return new SocketsHttpHandler {
@@ -64,7 +64,9 @@ namespace Clc.Lifecycle.V2 {
                 SslOptions={ CertificateRevocationCheckMode=X509RevocationMode.Online },
                 ConnectCallback=async (context,token)=> {
                     if (context.DnsEndPoint.Host!=uri.IdnHost || context.DnsEndPoint.Port!=uri.Port) throw new IOException("Unexpected readiness endpoint.");
-                    foreach (var address in addresses) {
+                    // A TCP listener can accept and then fail TLS or return the wrong release.
+                    for (int i=0;i<addresses.Length;i++) {
+                        var address=addresses[(round+i)%addresses.Length];
                         token.ThrowIfCancellationRequested();
                         if (address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any)) throw new IOException("Expected a unicast address.");
                         var socket=new Socket(address.AddressFamily,SocketType.Stream,ProtocolType.Tcp) { NoDelay=true };
@@ -98,9 +100,9 @@ namespace Clc.Lifecycle.V2 {
                 return new HealthOutput { Accepted=true, Bytes=memory.ToArray() };
             }
         }
-        private static async Task<HealthOutput> Probe(string address, IPAddress[] local, CancellationToken token) {
+        private static async Task<HealthOutput> Probe(string address, IPAddress[] local, int round, CancellationToken token) {
             var uri=new Uri(address);
-            using var client=new HttpClient(ReadinessHandler(uri,local)) { Timeout=Timeout.InfiniteTimeSpan };
+            using var client=new HttpClient(ReadinessHandler(uri,local,round)) { Timeout=Timeout.InfiniteTimeSpan };
             try {
                 using var request=new HttpRequestMessage(HttpMethod.Get,uri);
                 request.Headers.CacheControl=new System.Net.Http.Headers.CacheControlHeaderValue { NoStore=true, NoCache=true };
@@ -116,11 +118,11 @@ namespace Clc.Lifecycle.V2 {
                 } };
             } catch (IOException) { return new HealthOutput { Status="Unreachable" }; }
         }
-        public static HealthOutput[] ProbeAll(SortedDictionary<string,IPAddress[]> endpoints, int milliseconds) {
+        public static HealthOutput[] ProbeAll(SortedDictionary<string,IPAddress[]> endpoints, int milliseconds, int round=0) {
             if (endpoints.Count<1 || endpoints.Count>16 || milliseconds<1 || milliseconds>5000) throw new ArgumentOutOfRangeException();
             using var cancel=new CancellationTokenSource(milliseconds);
             var tasks=new List<Task<HealthOutput>>(endpoints.Count);
-            foreach (var endpoint in endpoints) tasks.Add(Probe(endpoint.Key,endpoint.Value,cancel.Token));
+            foreach (var endpoint in endpoints) tasks.Add(Probe(endpoint.Key,endpoint.Value,round,cancel.Token));
             return Task.WhenAll(tasks).GetAwaiter().GetResult();
         }
     }
@@ -181,8 +183,8 @@ function Invoke-ClcApplicationValidation {
     return @{revision=$validation.configurationRevision;keyStoreCompatibilityId=$validation.keyStoreCompatibilityId;runtimeEnvironment=$validation.runtimeEnvironment}
 }
 function Invoke-ClcReadinessRequests {
-    param($Endpoints,[int] $Milliseconds)
-    return [Clc.Lifecycle.V2.Native]::ProbeAll($Endpoints,$Milliseconds)
+    param($Endpoints,[int] $Milliseconds,[int] $Round)
+    return [Clc.Lifecycle.V2.Native]::ProbeAll($Endpoints,$Milliseconds,$Round)
 }
 function Test-ClcReadinessIdentity {
     param([byte[]] $Bytes, $Manifest, $Configuration)
@@ -202,10 +204,12 @@ function Wait-ClcApplicationReady {
     $statuses=[ordered]@{}
     $ready=$false
     $verified=0
+    $round=0
     do {
         $budget=[Math]::Min(5000,120000-$clock.ElapsedMilliseconds)
         if ($budget -le 0) { break }
-        $responses=@(Invoke-ClcReadinessRequests $endpoints $budget)
+        $responses=@(Invoke-ClcReadinessRequests $endpoints $budget $round)
+        $round++
         $verified=0
         $i=0
         foreach ($uri in $endpoints.Keys) {

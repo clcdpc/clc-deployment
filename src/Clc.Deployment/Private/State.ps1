@@ -219,5 +219,5 @@ function Assert-ClcHostState {
         Stop-ClcError Clc.IisSettings 'Verify both automatic-start flags on the commissioned site and pool.'
     }
     $files=@(if ($null -ne $Context.previous) { $Context.previous.files })
-    $null=Get-ClcTreeInventory $Context.layout.application $files -HostContext $Context
+    $Context.liveDirectories=(Get-ClcTreeInventory $Context.layout.application $files -HostContext $Context).directories
 }

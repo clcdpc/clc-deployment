@@ -52,7 +52,8 @@ function Restore-ClcIisDeployment {
             $candidateFiles=$candidate.files
             Assert-ClcCompatibleLayout $priorFiles $candidateFiles
         }
-        $null=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -HostContext $context
+        $live=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -HostContext $context
+        if ($mayHaveReplaced) { Assert-ClcNewApplicationDirectories $context $live.directories $priorFiles }
         if ($attempt.backupVerified) {
             $null=Get-ClcTreeInventory $paths.backup $priorFiles -HostContext $context -Protected
         } elseif ($mayHaveReplaced) {

@@ -146,6 +146,38 @@ function Get-ClcTreeInventory {
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 
+function Assert-ClcNewApplicationDirectories {
+    param($Context,[string[]] $ExistingDirectories,[object[]] $Files)
+    if ($ExistingDirectories.Count -eq 0) { return } # The Application root was checked at preflight.
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $existing=[Collections.Generic.HashSet[string]]::new($ExistingDirectories,[StringComparer]::Ordinal)
+    $parents=@{}
+    foreach ($file in $Files) {
+        Assert-ClcDeadline $clock
+        $prefixes=@(Get-ClcNamePrefixes $file.path)
+        for ($i=$prefixes.Count-1; $i -ge 1; $i--) {
+            $parent=$prefixes[$i]
+            if ($existing.Contains($parent)) {
+                $depth=[Math]::Min(2,$prefixes.Count-1-$i)
+                if ($depth -gt [int]$parents[$parent]) { $parents[$parent]=$depth }
+                break
+            }
+        }
+    }
+    $checked=[Collections.Generic.HashSet[string]]::new()
+    foreach ($parent in $parents.Keys) {
+        Assert-ClcDeadline $clock
+        $path=Get-ClcManagedPath $Context.layout.application $parent
+        Assert-ClcStoragePath $path -Directory
+        $security=Get-ClcSecurityObservation $path
+        $depth=$parents[$parent]
+        if ($checked.Add("$depth/$($security.sha256)")) {
+            Assert-ClcInheritedAccess $path $security.bytes $Context.runtimeSid $Context.workerGroups NewDirectory $depth
+        }
+    }
+    Assert-ClcDeadline $clock
+}
+
 function New-ClcPayloadParent {
     param([string] $Root,[string] $FilePath)
     $parent=[IO.Path]::GetDirectoryName($FilePath)
@@ -262,6 +294,7 @@ function Set-ClcApplicationFiles {
     Assert-ClcReplacementSafe $Context
     $null=Get-ClcTreeInventory $Source $Selected -DeadlineClock $clock -HostContext $Context -Protected
     $live=Get-ClcTreeInventory $root $Previous -OtherFiles $Candidate -Partial:$Partial -DeadlineClock $clock -HostContext $Context
+    Assert-ClcNewApplicationDirectories $Context $live.directories $Selected
     $old=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($file in $live.files) { $old.Add($file.path,$file) }
     $needed=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)

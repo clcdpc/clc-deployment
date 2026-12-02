@@ -43,6 +43,26 @@ Describe 'Runtime filesystem policy with Windows Authz and modeled IIS worker gr
             { Invoke-TestPrivate Assert-ClcApplicationAcl @('Application',$sid,$batch) } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'
         }
     }
+    It 'uses the actual runner primary group when NTFS substitutes CREATOR GROUP' {
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(D;CIIO;0x20;;;CG)(A;OICI;RC;;;OW)(A;OICI;0x1200a9;;;$sid)"
+        $actual=Get-Acl -LiteralPath ([IO.Directory]::CreateDirectory((Join-Path $TestDrive 'creator-group')).FullName)
+        $primary=$actual.GetGroup([Security.Principal.SecurityIdentifier])
+        $child=[Clc.Host.Native]::InheritedDescriptor($global:ClcWorkerSecurity.bytes,$null,$true)
+        $raw=[Security.AccessControl.RawSecurityDescriptor]::new($child,0)
+        $raw.Group | Should -Be $primary
+        $raw.Owner.Value | Should -Be 'S-1-5-32-544'
+        @($raw.DiscretionaryAcl | Where-Object { $_.AceQualifier -eq 'AccessDenied' }).SecurityIdentifier | Should -Contain $primary
+        { Invoke-TestPrivate Assert-ClcApplicationAcl @('Application',$sid,($batch+@($primary.Value))) } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'
+    }
+    It 'checks an existing parent only when a new managed directory needs to inherit its ACL' {
+        $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'live')).FullName
+        $null=[IO.Directory]::CreateDirectory((Join-Path $root 'static'))
+        $ctx=@{runtimeSid=$sid;workerGroups=$batch;layout=@{application=$root}}
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(D;CIIO;0x20;;;$pool)(A;OICI;RC;;;OW)(A;OICI;0x1200a9;;;$sid)"
+        Invoke-TestPrivate Assert-ClcNewApplicationDirectories @($ctx,@('application/static'),@(@{path='application/static/file.txt'}))
+        { Invoke-TestPrivate Assert-ClcNewApplicationDirectories @($ctx,@('application/static'),@(@{path='application/static/images/file.txt'})) } |
+            Should -Throw -ErrorId 'Clc.RuntimeAccess*'
+    }
     It 'checks the worker on an installed inventory descendant after the root passes' {
         $root=Join-Path $TestDrive 'Application'
         $null=[IO.Directory]::CreateDirectory($root)
@@ -57,14 +77,19 @@ Describe 'Runtime filesystem policy with Windows Authz and modeled IIS worker gr
         { & (Get-Module Clc.Deployment) { param($p,$f,$c) Get-ClcTreeInventory $p $f -HostContext $c } $root $files $context } |
             Should -Throw -ErrorId 'Clc.HostPreflightFailed*'
     }
-    It 'checks delete-child on ProgramData and its ancestors with the pool groups' -ForEach @('ProgramData','VolumeRoot') {
+    It 'rejects worker control at <_> with the configured pool groups' -ForEach @('ProgramData','VolumeRoot','Lock') {
         $layout=@{root='C:\ProgramData\clc-probe';programData='C:\ProgramData';deployment='Deployment';inbox='Inbox';application='Application';config='config'
-            keys='Keys';logs='Logs';hostRecord='host.json';state='state.json'}
+            keys='Keys';logs='Logs';hostRecord='host.json';state='state.json';lock=(Join-Path $TestDrive 'deployment.lock')}
         Mock Assert-ClcRuntimeAccess -ModuleName Clc.Deployment {}
         Mock Assert-ClcApplicationAcl -ModuleName Clc.Deployment {}
         Mock Assert-ClcSafeDescendants -ModuleName Clc.Deployment {}
-        $blocked=if ($_ -eq 'ProgramData') { $layout.programData } else { 'C:\' }
-        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;;0x40;;;$pool)"
+        $blocked=switch ($_) {
+            ProgramData { $layout.programData }
+            VolumeRoot { 'C:\' }
+            Lock { [IO.File]::WriteAllBytes($layout.lock,[byte[]]@()); $layout.lock }
+        }
+        $right=if ($_ -eq 'Lock') { '0x2' } else { '0x40' }
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;;$right;;;$pool)"
         $safe=New-WorkerDescriptor '(A;;FR;;;WD)'
         Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment -ParameterFilter { $Path -ne $blocked } { $safe }
         { Invoke-TestPrivate Assert-ClcHostDirectoryAccess @($layout,$sid,$batch) } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'

@@ -138,6 +138,52 @@ Describe 'Production HTTPS client against bounded test-owned loopback peers with
             $peer.ReceivedHttp | Should -BeFalse
         } finally { $peer.Dispose() }
     }
+    It 'qualifies another address of the same wildcard binding after a local identity mismatch' {
+        $body=Get-Content -Raw -LiteralPath (Join-Path $script:FixtureRoot 'readiness.json')
+        $ready=$body | ConvertFrom-Json
+        $manifest=@{applicationId=$ready.applicationId;releaseId=$ready.releaseId;source=@{commit=$ready.sourceCommit}}
+        $config=@{revision=$ready.configurationRevision;runtimeEnvironment=$ready.runtimeEnvironment}
+        $ready.releaseId='older'
+        $first=[Clc.Test.LocalHealthPeer]::new($true,[ipaddress]::Loopback,0,'wildcard.invalid',($ready | ConvertTo-Json))
+        try {
+            $second=[Clc.Test.LocalHealthPeer]::new($true,[ipaddress]'127.0.0.2',$first.Port,'wildcard.invalid',$body)
+            try {
+                Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment { [ipaddress]::Loopback; [ipaddress]'127.0.0.2' }
+                Mock Test-ClcBindingCertificate -ModuleName Clc.Deployment { $true }
+                $binding=@{Protocol='https';Host='wildcard.invalid';BindingInformation="*:$($first.Port):wildcard.invalid";SslFlags=1
+                    CertificateHash=[byte[]](42);CertificateStoreName='My';EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,$first.Port)}
+                $site=@{Name='fixture';Bindings=@($binding)}
+                $snapshot=Invoke-TestPrivate Get-ClcIisBindingSnapshot @(@{Sites=@($site)},$site)
+                $snapshot.valid | Should -Be 1
+                $context=@{bindings=$snapshot;readiness=$null}
+                Mock Invoke-ClcReadinessRequests -ModuleName Clc.Deployment {
+                    $uri=@($Endpoints.Keys)[0]
+                    $handler=[Clc.Lifecycle.V2.Native]::ReadinessHandler($uri,$Endpoints[$uri],$Round)
+                    Read-TestPeer $handler @($first,$second) $uri
+                }
+                Mock Get-ClcLiveIisState -ModuleName Clc.Deployment { @{siteState='Started';poolState='Started';workerCount=1} }
+                Mock Write-ClcLocalBytes -ModuleName Clc.Deployment {}
+                Mock Start-Sleep -ModuleName Clc.Deployment {}
+                $null=Invoke-TestPrivate Wait-ClcApplicationReady @($context,$manifest,$config,'fixture')
+                $context.readiness.verified | Should -Be 1
+                $first.Requests | Should -Be 1
+                $second.Requests | Should -Be 1
+            } finally { $second.Dispose() }
+        } finally { $first.Dispose() }
+    }
+    It 'rotates past a stalled TCP listener on the next bounded probe round' {
+        $stalled=[Clc.Test.LocalHealthPeer]::new($false)
+        try {
+            $tls=[Clc.Test.LocalHealthPeer]::new($true,[ipaddress]'127.0.0.2',$stalled.Port,'probe.invalid','{}')
+            try {
+                $routes=New-TestRoutes $stalled
+                $routes[@($routes.Keys)[0]]=@([ipaddress]::Loopback,[ipaddress]'127.0.0.2')
+                [Clc.Lifecycle.V2.Native]::ProbeAll($routes,500,0)[0].Status | Should -Be 'Timeout'
+                [Clc.Lifecycle.V2.Native]::ProbeAll($routes,5000,1)[0].Status | Should -Be 'TlsFailure'
+                $tls.Sni | Should -Be 'probe.invalid'
+            } finally { $tls.Dispose() }
+        } finally { $stalled.Dispose() }
+    }
     It 'cannot use a healthy DNS destination when the selected local binding is unhealthy' {
         $body=Get-Content -Raw -LiteralPath (Join-Path $script:FixtureRoot 'readiness.json')
         $ready=$body | ConvertFrom-Json

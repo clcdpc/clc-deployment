@@ -46,6 +46,7 @@ function Invoke-ClcIisDeployment {
         Assert-ClcOrdering $context.state $tag $package.archiveSha256 $context.previous $ExpectedRepository
         $previousFiles=@(if ($null -ne $context.previous) {$context.previous.files})
         Assert-ClcCompatibleLayout $previousFiles $manifest.files
+        Assert-ClcNewApplicationDirectories $context $context.liveDirectories $manifest.files
         $context.configurationFile=Read-ClcHeldFile $layout.config $handles 4194304 -NoCapture
 
         $reference=@{attemptId=[guid]::NewGuid().ToString('D');tag=$tag.tag;archiveSha256=$package.archiveSha256;manifestSha256=$package.manifestSha256}

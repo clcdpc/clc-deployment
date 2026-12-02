@@ -83,11 +83,25 @@ namespace Clc.Host {
             IntPtr type, bool container, uint flags, IntPtr token, ref GenericMapping mapping);
         [DllImport("advapi32.dll")] private static extern bool DestroyPrivateObjectSecurity(ref IntPtr descriptor);
         [DllImport("advapi32.dll")] private static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
+        [DllImport("advapi32.dll", SetLastError=true)]
+        private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int informationClass, IntPtr buffer, int size, out int needed);
+
+        private static SecurityIdentifier PrimaryGroup(WindowsIdentity identity) {
+            int size=IntPtr.Size+SecurityIdentifier.MaxBinaryLength;
+            var buffer=Marshal.AllocHGlobal(size);
+            try {
+                if (!GetTokenInformation(identity.AccessToken,5,buffer,size,out _)) throw Failure(); // TokenPrimaryGroup
+                return new SecurityIdentifier(Marshal.ReadIntPtr(buffer));
+            } finally { Marshal.FreeHGlobal(buffer); }
+        }
 
         public static byte[] InheritedDescriptor(byte[] parent, string creatorSid, bool directory) {
             // An empty explicit DACL requires the parent to supply the grants.
-            var sid=new SecurityIdentifier(creatorSid);
-            var creator=new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent, sid, sid, null, new RawAcl(2,0));
+            // For runner-created content, Windows substitutes the runner token's owner and primary group.
+            using var runner=String.IsNullOrEmpty(creatorSid) ? WindowsIdentity.GetCurrent() : null;
+            var owner=runner==null ? new SecurityIdentifier(creatorSid) : runner.Owner;
+            var group=runner==null ? owner : PrimaryGroup(runner);
+            var creator=new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent, owner, group, null, new RawAcl(2,0));
             var bytes=new byte[creator.BinaryLength];
             creator.GetBinaryForm(bytes,0);
             var mapping=new GenericMapping { Read=0x120089, Write=0x120116, Execute=0x1200a0, All=0x1f01ff };
@@ -96,6 +110,13 @@ namespace Clc.Host {
             try {
                 var descriptor=new byte[GetSecurityDescriptorLength(child)];
                 Marshal.Copy(child,descriptor,0,descriptor.Length);
+                if (runner!=null) {
+                    // New-ClcPayloadParent changes only the owner after NTFS has inherited the ACEs.
+                    var managed=new RawSecurityDescriptor(descriptor,0);
+                    managed.Owner=new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null);
+                    descriptor=new byte[managed.BinaryLength];
+                    managed.GetBinaryForm(descriptor,0);
+                }
                 return descriptor;
             } finally { DestroyPrivateObjectSecurity(ref child); }
         }

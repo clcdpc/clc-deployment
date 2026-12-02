@@ -147,26 +147,36 @@ function Assert-ClcRuntimeAccess {
         $writers+=@($RuntimeSid,'S-1-3-0'); $owners+=@($RuntimeSid)
         $required=0x1301bf
     }
-    $null=Assert-ClcAccess $Path $owners $writers $RuntimeSid $WorkerGroups -RequiredMask $required -AllowRuntimeWrite:($Role -ceq 'Write') -Cache $Cache
+    $security=Get-ClcSecurityObservation $Path
+    $null=Assert-ClcAccess $Path $owners $writers $RuntimeSid $WorkerGroups -RequiredMask $required -AllowRuntimeWrite:($Role -ceq 'Write') -Cache $Cache -Security $security
+    if ($Role -ceq 'Write') { Assert-ClcInheritedAccess $Path $security.bytes $RuntimeSid $WorkerGroups Logs }
 }
 
 function Assert-ClcApplicationAcl {
     param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups=@())
     $security=Get-ClcSecurityObservation $Path
     $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups -RequiredMask 0x1200A9 -Security $security
-    $parent=$security.bytes
+    Assert-ClcInheritedAccess $Path $security.bytes $RuntimeSid $WorkerGroups Application
+}
+
+function Assert-ClcInheritedAccess {
+    param([string] $Path,[byte[]] $Parent,[string] $RuntimeSid,[string[]] $WorkerGroups,
+        [ValidateSet('Application','NewDirectory','Logs')][string] $Role,[int] $Depth=2)
+    $creator=if ($Role -ceq 'Logs') { $RuntimeSid }
+    $required=if ($Role -ceq 'Logs') { 0x1301bf } else { 0x1200A9 }
     $seen=[Collections.Generic.HashSet[string]]::new()
     # A second generation tests inheritance after NoPropagateInherit entries expire.
-    for ($depth=0; $depth -lt 2; $depth++) {
-        $file=[Clc.Host.Native]::InheritedDescriptor($parent,'S-1-5-32-544',$false)
-        $parent=[Clc.Host.Native]::InheritedDescriptor($parent,'S-1-5-32-544',$true)
-        foreach ($child in $file,$parent) {
+    for ($level=0; $level -lt $Depth; $level++) {
+        foreach ($directory in @($false,$true)) {
+            if (-not $directory -and $Role -ceq 'NewDirectory') { continue }
+            $child=[Clc.Host.Native]::InheritedDescriptor($Parent,$creator,$directory)
             if ($seen.Add((Get-ClcBytesHash $child))) {
                 $access=Get-ClcEffectiveAccess $child $RuntimeSid $WorkerGroups
-                if (($access -band 0x1200A9) -ne 0x1200A9 -or ($access -band $script:ClcMutationMask) -ne 0) {
-                    Stop-ClcError Clc.RuntimeAccess 'Grant the IIS worker inherited Read and Execute on Application files and directories.'
+                if (($access -band $required) -ne $required -or ($Role -cne 'Logs' -and ($access -band $script:ClcMutationMask) -ne 0)) {
+                    Stop-ClcError Clc.RuntimeAccess "Verify the IIS worker's inherited $Role permissions at '$Path'."
                 }
             }
+            if ($directory) { $Parent=$child }
         }
     }
 }
@@ -242,6 +252,15 @@ function Assert-ClcHostDirectoryAccess {
     $cache=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($path in @($Layout.root,$Layout.deployment,$Layout.inbox,$Layout.hostRecord,$Layout.state)) {
         Assert-ClcRuntimeAccess $path $RuntimeSid Protected $WorkerGroups $cache
+    }
+    if (Test-ClcStorageEntry $Layout.lock) {
+        Assert-ClcStoragePath $Layout.lock
+        # Windows assigns the lock's creator as owner when the runner first opens it.
+        $lockAcl=Get-ClcSecurityObservation $Layout.lock
+        $lockAccess=Get-ClcEffectiveAccess $lockAcl.bytes $RuntimeSid $WorkerGroups
+        if (($lockAccess -band $script:ClcMutationMask) -ne 0 -or $lockAcl.ownerSid -ceq $RuntimeSid) {
+            Stop-ClcError Clc.RuntimeAccess 'Remove worker write and control access from deployment.lock.'
+        }
     }
     Assert-ClcApplicationAcl $Layout.application $RuntimeSid $WorkerGroups
     foreach ($path in @((Join-Path $Layout.root 'Config'),$Layout.config)) {
