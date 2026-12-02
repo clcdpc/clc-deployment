@@ -46,6 +46,9 @@ namespace Clc.Foundation {
         }
         [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
         private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError=true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FlushFileBuffers(SafeFileHandle handle);
         [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool CreateDirectoryW(string path, IntPtr security);
         [DllImport("kernel32.dll", SetLastError=true)]
@@ -113,6 +116,14 @@ namespace Clc.Foundation {
             if (handle.IsInvalid) { handle.Dispose(); throw Failure(); }
             try { return new FileStream(handle, FileAccess.ReadWrite); }
             catch { handle.Dispose(); throw; }
+        }
+        public static void FlushVolume(string drive) {
+            // GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING.
+            using (var handle = CreateFileW(@"\\.\" + drive, 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+                if (handle.IsInvalid || !FlushFileBuffers(handle)) {
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                }
+            }
         }
         public static FileStream CreateOutput(string path) {
             // CREATE_NEW with DELETE access permits rename/delete of this exact held file.

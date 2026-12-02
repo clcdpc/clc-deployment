@@ -11,6 +11,9 @@ on:
 permissions:
   contents: read
 
+env:
+  CLC_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -27,7 +30,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          ref: ${{ env.CLC_SOURCE_COMMIT }}
+      - name: Verify checked-out source commit
+        shell: pwsh
+        run: |
+          $head = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:CLC_SOURCE_COMMIT) { throw 'Checked-out HEAD differs from the workflow source commit.' }
       - name: Select writable NTFS for verification
         shell: pwsh
         run: |
@@ -38,7 +46,6 @@ jobs:
         shell: pwsh
         env:
           CLC_RELEASE_TAG: ${{ github.ref_name }}
-          CLC_SOURCE_COMMIT: ${{ github.sha }}
         run: |
           & tools/Test-SharedReleaseTag.ps1 -RepositoryRoot $PWD.Path -Tag $env:CLC_RELEASE_TAG -SourceCommit $env:CLC_SOURCE_COMMIT
       - name: Provision exact verified test dependencies
@@ -76,11 +83,11 @@ jobs:
         run: |
           & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tests/Test-PackedCompanion.ps1 -DotnetPath $env:CLC_PINNED_DOTNET -OutputRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'companion')
           if ($LASTEXITCODE -ne 0) { throw 'Packed companion matrix failed' }
-      - name: Qualify conventional application packaging
+      - name: Qualify conventional and prequalified application packaging
         shell: pwsh
         run: |
           & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tests/Test-ConventionalPackage.ps1 -DotnetPath $env:CLC_PINNED_DOTNET -Work (Join-Path $env:CLC_HOSTED_SCRATCH 'conventional')
-          if ($LASTEXITCODE -ne 0) { throw 'Conventional application qualification failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Application package qualification failed' }
       - name: Run offline and Windows-native toolkit tests
         shell: pwsh
         run: |
@@ -92,7 +99,7 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         shell: pwsh
         run: |
-          & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tools/Test-Candidate.ps1 -OutputRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'candidate')
+          & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tools/Test-Candidate.ps1 -ExpectedSourceCommit $env:CLC_SOURCE_COMMIT -OutputRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'candidate')
           if ($LASTEXITCODE -ne 0) { throw 'Candidate verification failed' }
       - name: Build and test shared release artifacts
         id: release_bundle
@@ -100,9 +107,8 @@ jobs:
         shell: pwsh
         env:
           CLC_RELEASE_TAG: ${{ github.ref_name }}
-          CLC_SOURCE_COMMIT: ${{ github.sha }}
         run: |
-          $artifactName = 'clc-release-' + $env:GITHUB_SHA + '-' + $env:GITHUB_RUN_ATTEMPT
+          $artifactName = 'clc-release-' + $env:CLC_SOURCE_COMMIT + '-' + $env:GITHUB_RUN_ATTEMPT
           "artifact_name=$artifactName" | Out-File -LiteralPath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "run_attempt=$env:GITHUB_RUN_ATTEMPT" | Out-File -LiteralPath $env:GITHUB_OUTPUT -Append -Encoding utf8
           & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tools/New-SharedReleaseArtifacts.ps1 -RepositoryRoot $PWD.Path -Tag $env:CLC_RELEASE_TAG -SourceCommit $env:CLC_SOURCE_COMMIT -DotnetPath $env:CLC_PINNED_DOTNET -BundleRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'bundle') -ProducerRunId $env:GITHUB_RUN_ID -ProducerRunAttempt ([int]$env:GITHUB_RUN_ATTEMPT) -ProducerJob foundation -ArtifactName $artifactName
@@ -111,7 +117,7 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0, Node.js 24
         with:
-          name: clc-candidate-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          name: clc-candidate-${{ env.CLC_SOURCE_COMMIT }}-${{ github.run_attempt }}
           path: ${{ env.CLC_HOSTED_SCRATCH }}/candidate/
           if-no-files-found: error
           compression-level: 0
@@ -140,7 +146,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: ${{ github.ref }}
+          ref: ${{ env.CLC_SOURCE_COMMIT }}
       - name: Select writable NTFS for publication
         shell: pwsh
         run: |
@@ -158,7 +164,6 @@ jobs:
         shell: pwsh
         env:
           CLC_RELEASE_TAG: ${{ github.ref_name }}
-          CLC_SOURCE_COMMIT: ${{ github.sha }}
           CLC_ARTIFACT_NAME: ${{ needs.foundation.outputs.release_artifact_name }}
           CLC_PRODUCER_RUN_ATTEMPT: ${{ needs.foundation.outputs.release_run_attempt }}
         run: |
@@ -174,7 +179,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CLC_RELEASE_TAG: ${{ github.ref_name }}
-          CLC_SOURCE_COMMIT: ${{ github.sha }}
           CLC_ARTIFACT_NAME: ${{ needs.foundation.outputs.release_artifact_name }}
           CLC_PRODUCER_RUN_ATTEMPT: ${{ needs.foundation.outputs.release_run_attempt }}
         run: |
@@ -190,7 +194,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CLC_NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
           CLC_RELEASE_TAG: ${{ github.ref_name }}
-          CLC_SOURCE_COMMIT: ${{ github.sha }}
           CLC_ARTIFACT_NAME: ${{ needs.foundation.outputs.release_artifact_name }}
           CLC_PRODUCER_RUN_ATTEMPT: ${{ needs.foundation.outputs.release_run_attempt }}
         run: |

@@ -153,6 +153,12 @@ function Invoke-ClcApplicationValidation {
     $running=$null; $identity=$null
     $Attempt.helper=@{status='Intent';processId=$null;creationUtc=$null}
     Write-ClcLocalRecord $Paths.journal $Attempt -Replace
+    if ($Attempt.phase -ceq 'PreparingRecovery') {
+        try { Sync-ClcLocalRecordVolume $Paths.journal }
+        catch {
+            Stop-ClcError Clc.RecoveryIntentUnconfirmed 'Could not flush the recovery validator intent to disk. Recovery stopped before launch. Preserve the journal and check the deployment volume.'
+        }
+    }
     try {
         $running=Start-ClcApplicationValidator $Context (Join-Path $Root $Manifest.validation.entryPoint)
         $identity=Get-ClcProcessIdentity $running.Process

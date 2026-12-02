@@ -24,16 +24,16 @@ function Assert-ClcDeploymentPaths {
 function Get-ClcPayloadFootprint {
     param([object[]] $Files,[long] $AllocationUnit)
     $directories=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $bytes=0L
-    $largest=0L
+    $bytes=0D
+    $largest=0D
     foreach ($file in $Files) {
-        $clusters=[long][Math]::Ceiling($file.length / $AllocationUnit)
+        $clusters=[Math]::Ceiling([decimal]$file.length / $AllocationUnit)
         $size=$clusters*$AllocationUnit+4096L
         $bytes+=$size
         $largest=[Math]::Max($largest,$size)
         foreach ($prefix in Get-ClcNamePrefixes $file.path) { $null=$directories.Add($prefix) }
     }
-    return @{bytes=$bytes+[Math]::Max(4096L,$AllocationUnit)*$directories.Count;largest=$largest}
+    return @{bytes=$bytes+[decimal][Math]::Max(4096L,$AllocationUnit)*$directories.Count;largest=$largest}
 }
 
 function Get-ClcVolumeCapacity {
@@ -45,21 +45,27 @@ function Get-ClcVolumeCapacity {
 }
 
 function Assert-ClcFreeSpace {
-    param($Volume,[long] $Bytes)
+    param($Volume,[decimal] $Bytes)
     $required=$Bytes+16MB
-    if ($Volume.available -lt $required) {
+    if ([decimal]$Volume.available -lt $required) {
         Stop-ClcError Clc.InsufficientStorage "Volume $($Volume.root) requires $required available bytes and reports $($Volume.available)."
     }
 }
 
 function Assert-ClcReplacementCapacity {
-    param($Layout,[object[]] $Previous,[object[]] $Candidate)
+    param($Layout,[object[]] $Previous,[object[]] $Candidate=@(),[switch] $Recovery)
     $work=Get-ClcVolumeCapacity $Layout.deployment
+    if ($Recovery -and $Previous.Count -eq 0) {
+        # Empty or intact application: only recovery records need new storage.
+        Assert-ClcFreeSpace $work 0
+        return
+    }
     $live=Get-ClcVolumeCapacity $Layout.application
     # A failed replacement temp may survive alongside the later recovery temp.
     $previousSize=Get-ClcPayloadFootprint $Previous $work.allocationUnit
     $candidateSize=Get-ClcPayloadFootprint $Candidate $work.allocationUnit
-    $workBytes=$previousSize.bytes+$candidateSize.largest+$previousSize.largest
+    $workBytes=$candidateSize.largest+$previousSize.largest
+    if (-not $Recovery) { $workBytes+=$previousSize.bytes }
     if ($work.allocationUnit -ne $live.allocationUnit) {
         $previousSize=Get-ClcPayloadFootprint $Previous $live.allocationUnit
         $candidateSize=Get-ClcPayloadFootprint $Candidate $live.allocationUnit

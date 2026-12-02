@@ -249,20 +249,23 @@ namespace Clc.Distribution {
   public static FileStream OpenEvidenceFile(string path) {
    var h=CreateFileW(path,0x80000000,1,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
    Info i; if(h.IsInvalid || !GetFileInformationByHandle(h,out i) || (i.Attributes&0x410)!=0 || i.Links!=1) { h.Dispose(); throw new IOException("Unsafe evidence file."); }
-   try { return new FileStream(h,FileAccess.Read); } catch { h.Dispose(); throw; }
+   try { CheckNameAndStreams(path,h); return new FileStream(h,FileAccess.Read); } catch { h.Dispose(); throw; }
+  }
+  static string CheckNameAndStreams(string path,SafeFileHandle h) {
+    var b=new StringBuilder(32768); if(GetFinalPathNameByHandleW(h,b,(uint)b.Capacity,0)==0 || !b.ToString().StartsWith(@"\\?\")) throw new IOException("Unknown path identity.");
+    var canonical=b.ToString().Substring(4); if(!String.Equals(canonical,path,StringComparison.OrdinalIgnoreCase)) throw new IOException("Path alias.");
+    b.Clear(); if(GetLongPathNameW(path,b,(uint)b.Capacity)==0 || !String.Equals(b.ToString(),path,StringComparison.OrdinalIgnoreCase)) throw new IOException("Short path alias.");
+    StreamInfo stream; var sh=FindFirstStreamW(path,0,out stream,0);
+    if(sh==new IntPtr(-1)) { if(Marshal.GetLastWin32Error()!=38) throw new IOException("Unknown streams."); }
+    else { try { do { if(stream.Name!="::$DATA") throw new IOException("Unexpected named stream."); } while(FindNextStreamW(sh,out stream)); if(Marshal.GetLastWin32Error()!=38) throw new IOException("Unknown streams."); } finally { FindClose(sh); } }
+    return canonical;
   }
   public static Facts Observe(string path,bool directory) {
    using(var h=CreateFileW(path,0x20080,1,IntPtr.Zero,3,0x02200000,IntPtr.Zero)) {
     Info i; if(h.IsInvalid || !GetFileInformationByHandle(h,out i) || (i.Attributes&0x400)!=0 || ((i.Attributes&16)!=0)!=directory || (!directory && i.Links!=1)) throw new IOException("Unsafe physical path.");
-    var b=new StringBuilder(32768); if(GetFinalPathNameByHandleW(h,b,(uint)b.Capacity,0)==0 || !b.ToString().StartsWith(@"\\?\")) throw new IOException("Unknown path identity.");
-    var canonical=b.ToString().Substring(4); if(!String.Equals(canonical,path,StringComparison.OrdinalIgnoreCase)) throw new IOException("Path alias.");
-    b.Clear(); if(GetLongPathNameW(path,b,(uint)b.Capacity)==0 || !String.Equals(b.ToString(),path,StringComparison.OrdinalIgnoreCase)) throw new IOException("Short path alias.");
     uint flags; if(directory && (!GetFileInformationByHandleEx(h,23,out flags,4) || flags!=0)) throw new IOException("Unknown directory mode.");
     var fs=new StringBuilder(64); uint serial,max; if(!GetVolumeInformationByHandleW(h,null,0,out serial,out max,out flags,fs,(uint)fs.Capacity) || fs.ToString()!="NTFS") throw new IOException("NTFS required.");
-    StreamInfo stream; var sh=FindFirstStreamW(path,0,out stream,0);
-    if(sh==new IntPtr(-1)) { if(Marshal.GetLastWin32Error()!=38) throw new IOException("Unknown streams."); }
-    else { try { do { if(stream.Name!="::$DATA") throw new IOException("Unexpected named stream."); } while(FindNextStreamW(sh,out stream)); if(Marshal.GetLastWin32Error()!=38) throw new IOException("Unknown streams."); } finally { FindClose(sh); } }
-    return new Facts { Identity=i.Volume.ToString("x8")+":"+i.IndexHigh.ToString("x8")+i.IndexLow.ToString("x8"), CanonicalPath=canonical };
+    return new Facts { Identity=i.Volume.ToString("x8")+":"+i.IndexHigh.ToString("x8")+i.IndexLow.ToString("x8"), CanonicalPath=CheckNameAndStreams(path,h) };
    }
   }
  }

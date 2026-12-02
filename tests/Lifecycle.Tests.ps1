@@ -31,6 +31,10 @@ BeforeAll {
 
     function Set-LifecycleMocks {
         Mock Assert-ClcPlatform -ModuleName Clc.Deployment {}
+        if (-not (Invoke-TestPrivate Test-ClcAdministratorToken)) {
+            # Native volume flush requires an administrator token. Keep offline fixtures usable without one.
+            Mock Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment {}
+        }
         Mock Get-ClcHostLayout -ModuleName Clc.Deployment { $global:ClcTestLifecycle.layout }
         Mock Assert-ClcInitializationAccess -ModuleName Clc.Deployment {}
         Mock Open-ClcIis -ModuleName Clc.Deployment { $global:ClcTestLifecycle.manager }
@@ -86,7 +90,9 @@ BeforeAll {
                 StartSite { $fixture.iis.siteState='Started'; $fixture.iis.workerCount=1 }
             }
         }
-        Mock Invoke-ClcApplicationValidation -ModuleName Clc.Deployment {
+        Mock Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -ParameterFilter {
+            $Attempt.phase -cne 'PreparingRecovery' -or -not $global:ClcTestLifecycle['trackRecoveryValidator']
+        } {
             $global:ClcTestLifecycle.responses[$Manifest.releaseId]=@{readinessContractVersion=1;status='ready';applicationId=$Manifest.applicationId;releaseId=$Manifest.releaseId;
                 sourceCommit=$Manifest.source.commit;runtimeEnvironment=$Context.environment;configurationRevision='revision-one'}
             return @{revision='revision-one';keyStoreCompatibilityId='key-store-one';runtimeEnvironment=$Context.environment}
@@ -622,6 +628,15 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         & $check
     }
 
+    It 'rejects a recovery allocation requirement beyond signed 64-bit space' -Tag Transaction {
+        Mock Get-ClcVolumeCapacity -ModuleName Clc.Deployment {
+            @{id='disk';root='C:\';allocationUnit=[long]::MaxValue;available=[long]::MaxValue}
+        }
+        { & (Get-Module Clc.Deployment) { param($layout)
+            Assert-ClcReplacementCapacity $layout @(@{path='application/old';length=1L}) -Recovery
+        } $fixture.layout } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
+    }
+
     It 'recovers a mixed live tree above the single-release <Limit> limit' -Tag Transaction -ForEach @(
         @{Limit='Entries'},@{Limit='Expanded'}
     ) {
@@ -810,6 +825,17 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $fixture.operations.Count | Should -Be 0
         Test-Path -LiteralPath (Join-Path $failed.root 'before-recovery.json') | Should -BeFalse
         $fixture.health=$true
+        $journal=Join-Path $failed.root 'attempt.json'
+        $original=(Get-FileHash $journal).Hash
+        $fixture.free=0L
+        Mock Get-ClcVolumeCapacity -ModuleName Clc.Deployment {
+            if ($Path -ne $global:ClcTestLifecycle.layout.deployment) { throw 'Unexpected allocation on the emptied volume' }
+            @{id='work';root='W:\';allocationUnit=4096L;available=$global:ClcTestLifecycle.free}
+        }
+        { Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'incident-123' } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
+        $fixture.operations.Count | Should -Be 0
+        (Get-FileHash $journal).Hash | Should -BeExactly $original
+        $fixture.free=16MB
         (Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'incident-123').status | Should -Be 'RestoredEmpty'
         @(Get-ChildItem -LiteralPath $fixture.layout.application -Force).Count | Should -Be 0
         { Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'incident-123' } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'
@@ -846,8 +872,306 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         [IO.File]::ReadAllText((Join-Path $fixture.layout.logs 'example.log')) | Should -BeExactly 'persistent-log'
     }
 
+    Context 'Recovery preparation and execution commitment' -Tag RecoveryPreflight {
+        BeforeAll {
+            $seed=New-LifecycleFixture
+            Set-LifecycleMocks
+            Initialize-TestTarget $seed
+            $first=New-LifecycleRelease $seed 1
+            $former=Invoke-ClcIisDeployment @first
+            $previous=Get-TestTreeHashes $seed.layout.application
+            $upgrade=New-LifecycleRelease $seed 2
+            $seed.health=$false
+            { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        }
+        AfterAll { Remove-TestWorkspace $seed.parent }
+        BeforeEach {
+            # Each case starts with an independent copy of the same failed, journaled upgrade.
+            Copy-Item (Join-Path $seed.layout.application '*') -Destination $fixture.layout.application -Recurse
+            Copy-Item (Join-Path $seed.layout.deployment 'attempt-*') -Destination $fixture.layout.deployment -Recurse
+            Copy-Item -LiteralPath $seed.layout.state -Destination $fixture.layout.state -Force
+            $fixture.responses=$seed.responses.Clone()
+            $failed=Get-UnresolvedAttempt $fixture
+            $restore=$identity.Clone()
+            $restore.AttemptId=$failed.id
+            $restore.Reason='incident-123'
+            $fixture.journal=Join-Path $failed.root 'attempt.json'
+            $commitment=Join-Path $failed.root 'before-recovery.json'
+            $original=Get-Content -Raw -LiteralPath $fixture.journal
+            $stateHash=(Get-FileHash $fixture.layout.state).Hash
+            $live=Get-TestTreeHashes $fixture.layout.application
+            $fixture.operations.Clear()
+            $fixture.health=$true
+            $fixture.trackRecoveryValidator=$true
+            $fixture.fault=''
+            $fixture.observation='Unknown'
+            $fixture.launches=0
+            $fixture.validation=@{validationContractVersion=1;valid=$true;errorCodes=@();applicationId='probe';
+                releaseId=$former.releaseId;sourceCommit=$first.ExpectedSourceCommit;runtimeEnvironment=$identity.RuntimeEnvironment;
+                configurationRevision='revision-one';keyStoreCompatibilityId='key-store-one'}
+            Mock Start-ClcApplicationValidator -ModuleName Clc.Deployment {
+                $f=$global:ClcTestLifecycle
+                $intent=Get-Content -Raw -LiteralPath $f.journal | ConvertFrom-Json
+                if ($intent.phase -cne 'PreparingRecovery' -or $intent.helper.status -cne 'Intent') { throw 'Missing durable validator intent' }
+                $f.launches++
+                if ($f.fault -ceq 'launch') { throw 'Injected launch failure' }
+                @{Process=[Diagnostics.Process]::new()}
+            }
+            Mock Get-ClcProcessIdentity -ModuleName Clc.Deployment {
+                if ($global:ClcTestLifecycle.fault -ceq 'identity') { Stop-ClcError Clc.HelperQuiescenceUnknown }
+                @{processId=1234L;creationUtc='2026-01-01T00:00:00.1234567Z'}
+            }
+            Mock Complete-ClcApplicationValidator -ModuleName Clc.Deployment {
+                $f=$global:ClcTestLifecycle
+                $result=$f.validation.Clone()
+                if ($f.fault -in @('configuration','key store')) {
+                    $config=Get-Content -Raw -LiteralPath $f.layout.config | ConvertFrom-Json
+                    $result.valid=$config.enabled
+                    $result.keyStoreCompatibilityId=$config.keyStore
+                    if (-not $result.valid) { $result.errorCodes=@('ConfigurationRejected') }
+                }
+                $json=if ($f.fault -ceq 'malformed') { '{' } else { $result | ConvertTo-Json -Compress }
+                @{Failed=$f.fault -ceq 'unsuccessful';Bytes=[Text.Encoding]::UTF8.GetBytes($json)}
+            }
+            Mock Wait-ClcTrackedProcess -ModuleName Clc.Deployment {
+                if ($global:ClcTestLifecycle.fault -ceq 'wait') { Stop-ClcError Clc.HelperQuiescenceUnknown }
+                0
+            }
+            Mock Get-ClcNativeProcessObservation -ModuleName Clc.Deployment -ParameterFilter {
+                $ProcessId -eq 1234 -and $CreationUtc -ceq '2026-01-01T00:00:00.1234567Z'
+            } { $global:ClcTestLifecycle.observation }
+        }
+
+        It 'retains <Failure> with a confirmed exit and restores the previous release on correction' -ForEach @(
+            @{Failure='configuration'},@{Failure='key store'},@{Failure='malformed'},@{Failure='unsuccessful'}
+        ) {
+            $fixture.fault=$Failure
+            Write-TestJson $fixture.layout.config @{enabled=$Failure -ne 'configuration';keyStore='other-store'}
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.ConfigurationInvalid*'
+            $prep=Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json -AsHashtable -DateKind String
+            $prep.phase | Should -BeExactly 'PreparingRecovery'
+            $prep.helper.status | Should -BeExactly 'Exited'
+            ($prep.deployment | ConvertTo-Json -Compress -Depth 8) | Should -BeExactly $original
+            $prep.errorCode | Should -BeExactly 'Clc.ConfigurationInvalid'
+            $evidence=(Get-FileHash $fixture.journal).Hash
+            (Test-Path -LiteralPath $commitment) | Should -BeFalse
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            $fixture.operations.Count | Should -Be 0
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+
+            Write-TestJson $fixture.layout.config @{enabled=$true;keyStore='key-store-one'}
+            if ($Failure -notin @('configuration','key store')) { $fixture.fault='' }
+            (Restore-ClcIisDeployment @restore).status | Should -Be 'RestoredPrevious'
+            (Get-FileHash (Get-ChildItem $failed.root -Filter 'prep-*.json').FullName).Hash | Should -BeExactly $evidence
+            (Get-Content -Raw -LiteralPath $commitment) | Should -BeExactly $original
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
+            $state=Get-LifecycleState $fixture
+            $state.pending | Should -BeNullOrEmpty
+            $state.current.release.attemptId | Should -BeExactly $former.attemptId
+            $state.highWater.attemptId | Should -BeExactly $failed.id
+            foreach ($completed in @($failed.id,$former.attemptId)) {
+                $restore.AttemptId=$completed
+                { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'
+            }
+        }
+
+        It 'refuses another validator after <Fault> until its exact exit is established' -ForEach @(
+            @{Fault='launch';Status='Intent'},@{Fault='identity';Status='Intent'},@{Fault='wait';Status='Started'}
+        ) {
+            $fixture.fault=$Fault
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.*'
+            (Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json).helper.status | Should -BeExactly $Status
+            $fixture.fault=''
+            foreach ($observation in @('Running','Unknown')) {
+                $fixture.observation=$observation
+                { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.HelperQuiescenceUnknown*'
+            }
+            $fixture.launches | Should -Be 1
+            $fixture.operations.Count | Should -Be 0
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+            (Test-Path -LiteralPath $commitment) | Should -BeFalse
+            $fixture.observation='Exited'
+            if ($Status -eq 'Started') {
+                (Restore-ClcIisDeployment @restore).status | Should -Be 'RestoredPrevious'
+            } else {
+                { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.HelperQuiescenceUnknown*'
+                Should -Invoke Get-ClcNativeProcessObservation -ModuleName Clc.Deployment -Times 0 -Exactly
+            }
+        }
+
+        It 'rechecks <Volume> capacity before any IIS or file change, then retries with sufficient space' -ForEach @(
+            @{Volume='application'},@{Volume='deployment'},@{Volume='shared'}
+        ) {
+            $fixture.workSpace=@{id='work';root='W:\';allocationUnit=4096L;available=1GB}
+            $fixture.liveSpace=@{id='live';root='L:\';allocationUnit=65536L;available=1GB}
+            if ($Volume -eq 'deployment') { $fixture.workSpace.available=16MB }
+            else { $fixture.liveSpace.available=16MB }
+            if ($Volume -eq 'shared') {
+                $fixture.liveSpace.id='work'
+                $fixture.liveSpace.allocationUnit=4096L
+                # Four prior files (28 KiB), one directory (4 KiB), one temporary file (8 KiB).
+                $fixture.liveSpace.available=16MB+40KB-1
+            }
+            Mock Get-ClcVolumeCapacity -ModuleName Clc.Deployment {
+                if ($Path -eq $global:ClcTestLifecycle.layout.deployment) { return $global:ClcTestLifecycle.workSpace.Clone() }
+                $global:ClcTestLifecycle.liveSpace.Clone()
+            }
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
+            $fixture.operations.Count | Should -Be 0
+            Should -Invoke Set-ClcInstalledFileAcl -ModuleName Clc.Deployment -Exactly -Times 0 -ParameterFilter { $Path -like '*\restore.tmp' }
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+            (Test-Path -LiteralPath $commitment) | Should -BeFalse
+            (Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json).errorCode | Should -BeExactly 'Clc.InsufficientStorage'
+            # Exact budgets include one margin per volume and exclude the verified backup.
+            $fixture.workSpace.available=16MB+8KB
+            $fixture.liveSpace.available=16MB+272KB
+            if ($Volume -eq 'shared') { $fixture.workSpace.available=$fixture.liveSpace.available=16MB+40KB }
+            (Restore-ClcIisDeployment @restore).status | Should -Be 'RestoredPrevious'
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
+        }
+
+        It 'keeps a committed recovery pending after the first <Effect> mutation' -ForEach @(
+            @{Effect='IIS'},@{Effect='file'}
+        ) {
+            if ($Effect -eq 'IIS') {
+                Mock Invoke-ClcIisChange -ModuleName Clc.Deployment -ParameterFilter { $Operation -ceq 'StopSite' } { throw 'Injected stop failure' }
+            } else {
+                Mock Assert-ClcPayloadUnchanged -ModuleName Clc.Deployment -ParameterFilter { $Path -like '*\Probe.runtimeconfig.json' } { throw 'Injected replacement failure' }
+            }
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.OperationFailed*'
+            (Get-Content -Raw -LiteralPath $commitment) | Should -BeExactly $original
+            (Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json).phase | Should -BeExactly 'Recovering'
+            $fixture.operations | Should -Contain 'DisableStartup'
+            if ($Effect -eq 'file') {
+                [IO.File]::ReadAllText((Join-Path $fixture.layout.application 'Probe.dll')) | Should -BeExactly 'synthetic release 1'
+            }
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            $fixture.operations.Clear()
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'
+            $fixture.operations.Count | Should -Be 0
+        }
+
+        It 'blocks recovery validator launch when flushing its published intent fails' {
+            $fixture.intentAtFlush=$null
+            Mock Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment -ParameterFilter { $Path -ceq $global:ClcTestLifecycle.journal } {
+                $global:ClcTestLifecycle.intentAtFlush=(Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json).helper.status
+                throw [IO.IOException]::new('Injected recovery intent flush failure')
+            }
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryIntentUnconfirmed*'
+            $fixture.intentAtFlush | Should -BeExactly 'Intent'
+            $journal=Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json
+            $journal.helper.status | Should -BeExactly 'Intent'
+            $journal.errorCode | Should -BeExactly 'Clc.RecoveryIntentUnconfirmed'
+            (Test-Path -LiteralPath $commitment) | Should -BeFalse
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.HelperQuiescenceUnknown*'
+            Should -Invoke Start-ClcApplicationValidator -ModuleName Clc.Deployment -Times 0 -Exactly
+            $fixture.operations.Count | Should -Be 0
+        }
+
+        It 'preserves the published marker and blocks IIS changes and retry when the volume flush fails' {
+            $fixture.markerAtFlush=$false
+            Mock Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment -ParameterFilter { $Path -like '*\before-recovery.json' } {
+                $global:ClcTestLifecycle.markerAtFlush=[IO.File]::Exists($Path)
+                throw [IO.IOException]::new('Injected volume flush failure')
+            }
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryCommitUnconfirmed*'
+            $fixture.markerAtFlush | Should -BeTrue
+            (Get-Content -Raw -LiteralPath $commitment) | Should -BeExactly $original
+            $journal=Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json
+            $journal.phase | Should -BeExactly 'PreparingRecovery'
+            $journal.errorCode | Should -BeExactly 'Clc.RecoveryCommitUnconfirmed'
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'
+            Should -Invoke Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter { $Path -like '*\before-recovery.json' }
+            $fixture.launches | Should -Be 1
+            $fixture.operations.Count | Should -Be 0
+        }
+
+        It 'admits the next request from durable evidence after interruption <Side> <Point>' -ForEach @(
+            foreach ($row in @(
+                @('Prepare','Deployment','Prepared'),@('Intent','Prepared','Intent'),@('Started','Intent','Started'),
+                @('Exited','Started','Exited'),@('Error','Exited','Exited'),@('Archive','Exited','Exited'),
+                @('Commit','Exited','Committed'),@('Recovering','Committed','Committed')
+            )) {
+                @{Point=$row[0];Side='before';Expected=$row[1]}
+                @{Point=$row[0];Side='after';Expected=$row[2]}
+            }
+        ) {
+            if ($Point -in @('Archive','Error')) { $fixture.fault='malformed' }
+            if ($Point -eq 'Archive') {
+                { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.ConfigurationInvalid*'
+                $fixture.fault=''
+            }
+            $fixture.point=$Point
+            $fixture.publish=$Side -eq 'after'
+            $fixture.frozen=$false
+            Mock Write-ClcLocalBytes -ModuleName Clc.Deployment -ParameterFilter {
+                $f=$global:ClcTestLifecycle
+                if (-not $f.point) { return $false }
+                if ($f.frozen) { return $true }
+                if ($Path -like '*\before-recovery.json') { return $f.point -eq 'Commit' }
+                if ($Path -like '*\prep-*.json') { return $f.point -eq 'Archive' }
+                if ($Path -ne $f.journal) { return $false }
+                $record=[Text.Encoding]::UTF8.GetString($Bytes) | ConvertFrom-Json
+                if ($record.phase -ne 'PreparingRecovery') { return $f.point -eq $record.phase }
+                if ($record.errorCode) { return $f.point -eq 'Error' }
+                if ($null -eq $record.helper) { return $f.point -eq 'Prepare' }
+                return $f.point -eq $record.helper.status
+            } {
+                $f=$global:ClcTestLifecycle
+                if (-not $f.frozen -and $f.publish) {
+                    [IO.File]::WriteAllBytes($Path+'.publishing',$Bytes)
+                    [IO.File]::Move($Path+'.publishing',$Path,[bool]$Replace)
+                }
+                # Freeze the disk prefix through the validator's finally and diagnostic writes.
+                $f.frozen=$true
+                throw 'Injected journal interruption'
+            }
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.*'
+            $fixture.frozen | Should -BeTrue
+            $fixture.operations.Count | Should -Be 0
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+            $journal=Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json
+            $durable=if (Test-Path -LiteralPath $commitment) { 'Committed' }
+                elseif ($journal.phase -eq 'Checking') { 'Deployment' }
+                elseif ($null -eq $journal.helper) { 'Prepared' } else { $journal.helper.status }
+            $durable | Should -BeExactly $Expected
+            if ($Point -eq 'Error') {
+                if ($fixture.publish) { $journal.errorCode | Should -Be 'Clc.ConfigurationInvalid' }
+                else { $journal.errorCode | Should -BeNullOrEmpty }
+            }
+            if ($Point -eq 'Archive') { @(Get-ChildItem $failed.root -Filter 'prep-*.json').Count | Should -Be ([int]$fixture.publish) }
+            $fixture.point=''
+            $fixture.fault=''
+            $launches=$fixture.launches
+            if ($durable -eq 'Committed') {
+                { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'
+            } elseif ($durable -eq 'Intent') {
+                { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.HelperQuiescenceUnknown*'
+            } else {
+                if ($durable -eq 'Started') {
+                    { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.HelperQuiescenceUnknown*'
+                    $fixture.launches | Should -Be $launches
+                    $fixture.observation='Exited'
+                }
+                (Restore-ClcIisDeployment @restore).status | Should -Be 'RestoredPrevious'
+                (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
+                return
+            }
+            $fixture.launches | Should -Be $launches
+            $fixture.operations.Count | Should -Be 0
+        }
+    }
+
     It 'refuses ambiguous recovery for <Case> while preserving application bytes and state' -ForEach @(
-        @{Case='corrupt backup'},@{Case='missing backup'},@{Case='live drift'},@{Case='unrecognized file'},@{Case='helper intent'},@{Case='interrupted recovery'}
+        @{Case='corrupt backup'},@{Case='missing backup'},@{Case='live drift'},@{Case='unrecognized file'},@{Case='helper intent'},
+        @{Case='interrupted recovery'},@{Case='legacy commitment'}
     ) {
         $first=New-LifecycleRelease $fixture 1
         $null=Invoke-ClcIisDeployment @first
@@ -873,6 +1197,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
                 $record.reason='prior-attempt'
                 Write-TestJson $journal $record
             }
+            'legacy commitment' { [IO.File]::Copy($journal,(Join-Path $failed.root 'before-recovery.json')) }
         }
         $fixture.operations.Clear()
         $before=Get-TestTreeHashes $fixture.layout.application
