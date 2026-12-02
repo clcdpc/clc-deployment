@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.Loader;
 using Clc.Deployment.AspNetCore;
 
 internal static class IdentityFixtures
@@ -38,6 +39,10 @@ internal static class IdentityFixtures
             {
                 assembly.SetCustomAttribute(new CustomAttributeBuilder(constructor, [key, value]));
             }
+            if (expectedRelease)
+            {
+                assembly.SetCustomAttribute(new CustomAttributeBuilder(LookalikeConstructor(), ["Clc.ApplicationId", "probe"]));
+            }
             if (malformed) { assembly.SetCustomAttribute(constructor, new byte[] { 0 }); }
             var path = Path.Combine(directory, name + ".dll");
             assembly.Save(path);
@@ -47,5 +52,23 @@ internal static class IdentityFixtures
                 throw new InvalidOperationException($"Unexpected companion identity for {name}.");
             }
         }
+    }
+
+    // A separate annotation library happens to use the framework attribute's full type name.
+    private static ConstructorInfo LookalikeConstructor()
+    {
+        var library = new PersistedAssemblyBuilder(new AssemblyName("FixtureAnnotations"), typeof(object).Assembly);
+        var typeName = typeof(AssemblyMetadataAttribute).FullName!;
+        var type = library.DefineDynamicModule("Annotations").DefineType(typeName, TypeAttributes.Public, typeof(Attribute));
+        Type[] parameters = [typeof(string), typeof(string)];
+        var il = type.DefineConstructor(MethodAttributes.Public, CallingConventions.Standard, parameters).GetILGenerator();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Call, typeof(Attribute).GetConstructor(BindingFlags.NonPublic | BindingFlags.Instance, [])!);
+        il.Emit(OpCodes.Ret);
+        type.CreateType();
+        using var bytes = new MemoryStream();
+        library.Save(bytes);
+        bytes.Position = 0;
+        return AssemblyLoadContext.Default.LoadFromStream(bytes).GetType(typeName, true)!.GetConstructor(parameters)!;
     }
 }

@@ -47,6 +47,17 @@ function Assert-FixtureFailure([string] $Name, [string] $Message) {
 }
 
 try {
+    foreach ($project in @('App','Tests')) {
+        $lock = Join-Path $source "$project/packages.lock.json"
+        [IO.File]::Delete($lock)
+        $message = if ($project -ceq 'App') { 'Application dependency lock is required.' } else { 'Test project dependency lock is required.' }
+        Assert-FixtureFailure "missing-lock-$project" $message
+        if ([IO.File]::Exists($lock) -or (Test-Path -LiteralPath (Join-Path $source 'App/obj/project.assets.json'))) {
+            throw 'Restore ran before both dependency locks were checked.'
+        }
+        Copy-Item -LiteralPath (Join-Path $fixture "$project/packages.lock.json") -Destination $lock
+    }
+
     Invoke-FixturePackage 'passing'
     if (-not (Test-Path -LiteralPath (Join-Path $Work 'passing/qualified/release.zip'))) { throw 'Missing qualified release.' }
     foreach ($project in @('App','Tests')) {
@@ -60,7 +71,13 @@ try {
     [IO.File]::WriteAllText($test, [IO.File]::ReadAllText($test).Replace('v1-2-3-dev-1','wrong-release'))
     Assert-FixtureFailure 'failing-test' 'Application qualification failed.'
 
-    Copy-Item -LiteralPath (Join-Path $fixture 'Tests/ProbeTests.cs') -Destination $test -Force
+    $originalTest = [IO.File]::ReadAllText((Join-Path $fixture 'Tests/ProbeTests.cs'))
+    foreach ($attribute in @('', '[Fact(Skip = "fixture")]')) {
+        [IO.File]::WriteAllText($test, $originalTest.Replace('[Fact]', $attribute))
+        $name = if ($attribute) { 'all-skipped' } else { 'no-tests' }
+        Assert-FixtureFailure $name 'No application tests passed.'
+    }
+    [IO.File]::WriteAllText($test, $originalTest)
     $lock = Join-Path $source 'Tests/packages.lock.json'
     [IO.File]::WriteAllText($lock, [IO.File]::ReadAllText($lock).Replace('net10.0/win-x64','net10.0/linux-x64'))
     Assert-FixtureFailure 'invalid-lock' 'Locked test restore failed.'

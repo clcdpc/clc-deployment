@@ -12,16 +12,31 @@ if ($cache.Parent.Parent.FullName -cne $output -or $cache.Parent.Name -cnotmatch
     throw 'Unexpected qualification cache path.'
 }
 Remove-Item -LiteralPath $cache.FullName -Recurse -Force
-$stable = & $verify @params -ReleaseVersion '1.2.3'
+# Change a compile input while preserving its timestamp across the two stable packs.
+$fixture = [IO.Directory]::CreateDirectory((Join-Path $output ([guid]::NewGuid().ToString('N'))))
+$targets = Join-Path $fixture.FullName 'Marker.targets'
+$marker = Join-Path $fixture.FullName 'Marker.cs'
+[IO.File]::WriteAllText($targets, @'
+<Project>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Clc.Deployment.AspNetCore'">
+    <Compile Include="$(MSBuildThisFileDirectory)Marker.cs" />
+  </ItemGroup>
+</Project>
+'@)
 $testedDll = Join-Path $PSScriptRoot 'Clc.Deployment.AspNetCore.Tests/bin/Release/net10.0/Clc.Deployment.AspNetCore.dll'
-$firstHash = (Get-FileHash -LiteralPath $testedDll).Hash
-$original = $env:InformationalVersion
+$original = $env:CustomAfterMicrosoftCommonTargets
 try {
-    # Change the assembly bytes while keeping the NuGet package ID and version.
-    $env:InformationalVersion = '1.2.3+second-candidate'
+    $env:CustomAfterMicrosoftCommonTargets = $targets
+    $attribute = '[assembly: System.Reflection.AssemblyMetadata("Marker", "first")]'
+    [IO.File]::WriteAllText($marker, $attribute)
+    $timestamp = [IO.File]::GetLastWriteTimeUtc($marker)
+    $stable = & $verify @params -ReleaseVersion '1.2.3'
+    $firstHash = (Get-FileHash -LiteralPath $testedDll).Hash
+    [IO.File]::WriteAllText($marker, $attribute.Replace('first','other'))
+    [IO.File]::SetLastWriteTimeUtc($marker, $timestamp)
     $repeat = & $verify @params -ReleaseVersion '1.2.3'
 } finally {
-    $env:InformationalVersion = $original
+    $env:CustomAfterMicrosoftCommonTargets = $original
 }
 if ($stable.packageSha256 -ceq $repeat.packageSha256 -or (Get-FileHash -LiteralPath $testedDll).Hash -ceq $firstHash) {
     throw 'Same-version qualification reused the first candidate.'

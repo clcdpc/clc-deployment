@@ -37,7 +37,10 @@ if ([IO.File]::Exists($committedTestLock)) { throw 'Candidate package tests must
 
 $packageName = 'Clc.Deployment.AspNetCore.' + $version + '.nupkg'
 if (-not $PackagePath) {
-    & $dotnet pack $packageProject --configuration Release --output $feed --nologo -warnaserror -p:RestoreLockedMode=true -p:RepositoryCommit=$SourceCommit -p:ContinuousIntegrationBuild=true -p:ClcReleaseVersion=$version | Out-Host
+    $packProperties = @('-p:RestoreLockedMode=true', "-p:RepositoryCommit=$SourceCommit", '-p:ContinuousIntegrationBuild=true', "-p:ClcReleaseVersion=$version")
+    & $dotnet build $packageProject --configuration Release --no-incremental --nologo -warnaserror @packProperties | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'ASP.NET Core companion rebuild failed.' }
+    & $dotnet pack $packageProject --configuration Release --no-build --output $feed --nologo -warnaserror @packProperties | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'ASP.NET Core companion package creation failed.' }
     $package = Join-Path $feed $packageName
 } else {

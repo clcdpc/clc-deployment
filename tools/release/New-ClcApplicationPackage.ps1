@@ -30,9 +30,16 @@ if ($PSCmdlet.ParameterSetName -ceq 'Prequalified') {
     $lockPath=$qualified.dependencyLockPath
 } else {
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE='false'; $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'; $env:DOTNET_NOLOGO='1'
+$project=Join-Path $SourceRoot $c.project
+$lockPath=Join-Path ([IO.Path]::GetDirectoryName($project)) 'packages.lock.json'
+if (-not [IO.File]::Exists($lockPath)) { throw 'Application dependency lock is required.' }
+if ($c.Contains('testProject')) {
+    $test=Join-Path $SourceRoot $c.testProject
+    $testLock=Join-Path ([IO.Path]::GetDirectoryName($test)) 'packages.lock.json'
+    if (-not [IO.File]::Exists($testLock)) { throw 'Test project dependency lock is required.' }
+}
 $sdk=& (Join-Path $PSScriptRoot '../Initialize-PinnedSdk.ps1') -DestinationRoot (Join-Path $OutputDirectory 'sdk')
 $dotnet=$sdk.dotnetPath
-$project=Join-Path $SourceRoot $c.project
 $properties=@('-p:RuntimeIdentifier=win-x64','-p:SelfContained=false','-p:Configuration=Release',
     ('-p:ClcApplicationId='+$c.applicationId),('-p:ClcReleaseId='+$source.identity.releaseId),('-p:ClcSourceCommit='+$SourceCommit))
 Push-Location $SourceRoot
@@ -42,11 +49,16 @@ try {
     & $dotnet build $project --no-restore @properties
     if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
     if ($c.Contains('testProject')) {
-        $test=Join-Path $SourceRoot $c.testProject
         & $dotnet restore $test --locked-mode --force @properties
         if ($LASTEXITCODE -ne 0) { throw 'Locked test restore failed.' }
-        & $dotnet test $test --no-restore @properties
+        $results=[IO.Directory]::CreateDirectory((Join-Path $OutputDirectory 'test-results'))
+        & $dotnet test $test --no-restore --logger trx --results-directory $results.FullName @properties
         if ($LASTEXITCODE -ne 0) { throw 'Application qualification failed.' }
+        $passed = Get-ChildItem -LiteralPath $results.FullName -Filter '*.trx' -File | ForEach-Object {
+            Select-Xml -LiteralPath $_.FullName -Namespace @{t='http://microsoft.com/schemas/VisualStudio/TeamTest/2010'} `
+                -XPath '/t:TestRun/t:ResultSummary/t:Counters[number(@passed) > 0]'
+        }
+        if (-not $passed) { throw 'No application tests passed.' }
     }
     $publish=Join-Path $OutputDirectory 'publish'
     & $dotnet publish $project --no-restore --output $publish @properties
@@ -54,9 +66,6 @@ try {
     $assembly=(& $dotnet msbuild $project -nologo -getProperty:AssemblyName @properties).Trim()
     if ($LASTEXITCODE -ne 0 -or $assembly -cnotmatch '^[A-Za-z0-9_-][A-Za-z0-9_.-]*$') { throw 'Application assembly identity is invalid.' }
 } finally { Pop-Location }
-$lockDirectory=if ($c.Contains('project')) {[IO.Path]::GetDirectoryName((Join-Path $SourceRoot $c.project))} else {$SourceRoot}
-$lockPath=Join-Path $lockDirectory 'packages.lock.json'
-if (-not [IO.File]::Exists($lockPath)) { throw 'Application dependency lock is required.' }
 }
 $lockHash=if ($null -ne $lockPath) { (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
 $embedded=Get-ClcEmbeddedMetadata (Join-Path $publish ($assembly+'.dll'))
