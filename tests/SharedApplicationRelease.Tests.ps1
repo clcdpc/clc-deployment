@@ -284,6 +284,41 @@ Describe 'Application release publication preserves completed bytes' {
         $result=Invoke-ClcApplicationPublication $script:identity @($script:asset) $script:publishApi $script:assetHash $script:upload
         $result.status | Should -BeExactly 'Preserved'; $script:writes | Should -Be 0
     }
+    It 'retains Release.zip with matching bytes on a draft=<Draft> release' -ForEach @(@{Draft=$true},@{Draft=$false}) {
+        $script:release.assets[0].name='Release.zip'
+        $script:release.draft=$Draft
+        $api={
+            param($method,$path,$body)
+            if ($Draft -and $path.Contains('/tags/')) { return $null }
+            if ($path.Contains('/releases?')) { return ,@($script:release) }
+            return & $script:publishApi $method $path $body
+        }
+        { Invoke-ClcApplicationPublication $script:identity @($script:asset) $api $script:assetHash $script:upload } | Should -Throw '*exact names are release.zip*'
+        $script:writes | Should -Be 0
+        $script:release.assets[0].name | Should -BeExactly 'Release.zip'
+    }
+    It 'blocks a changed asset name on the last observation before publishing a complete draft' {
+        $script:release.draft=$true
+        $api={
+            param($method,$path,$body)
+            if ($path.EndsWith('/releases/42')) { $script:release.assets[0].name='Release.zip' }
+            return & $script:publishApi $method $path $body
+        }
+        { Invoke-ClcApplicationPublication $script:identity @($script:asset) $api $script:assetHash $script:upload } | Should -Throw '*asset name conflicts*'
+        $script:writes | Should -Be 0
+        $script:release.draft | Should -BeTrue
+    }
+    It 'does not create or upload after an incomplete collection lookup' {
+        $api={
+            param($method,$path,$body)
+            if ($method -cne 'GET') { $script:writes++; throw 'Unexpected write' }
+            if ($path.Contains('/tags/')) { return $null }
+            if ($path.EndsWith('page=1')) { return ,@(1..100 | ForEach-Object { @{id=$_;tag_name="other-$_"} }) }
+            return $null
+        }
+        { Invoke-ClcApplicationPublication $script:identity @($script:asset) $api $script:assetHash $script:upload } | Should -Throw '*bounded GitHub releases array*'
+        $script:writes | Should -Be 0
+    }
     It 'rejects a published release with <Field> immutability without any writes' -ForEach @(
         @{Field='false';Value=$false},@{Field='null';Value=$null},@{Field='missing';Value=$null},
         @{Field='string true';Value='true'},@{Field='string false';Value='false'},@{Field='number';Value=1},
@@ -344,11 +379,38 @@ Describe 'Application release publication preserves completed bytes' {
         { Invoke-ClcApplicationPublication $script:identity @($script:asset) $script:publishApi $script:assetHash $script:upload } | Should -Throw '*missing expected*'
         $script:writes | Should -Be 0
     }
+    It 'requires an observed asset array before resuming a draft' {
+        $script:release.draft=$true
+        $script:release.assets=$null
+        { Invoke-ClcApplicationPublication $script:identity @($script:asset) $script:publishApi $script:assetHash $script:upload } | Should -Throw '*asset list is incomplete*'
+        $script:writes | Should -Be 0
+    }
     It 'accepts a racing draft asset upload only after exact winning-byte verification' {
         $script:release.draft=$true; $script:release.assets=@()
         $api={param($method,$path,$body) if ($method -ceq 'PATCH') {$script:release.draft=$false}; return $script:release}
         $upload={param($release,$asset) $script:release.assets=@(@{id=9;name='release.zip';size=$asset.length}); throw 'Duplicate race'}
         (Invoke-ClcApplicationPublication $script:identity @($script:asset) $api $script:assetHash $upload).status | Should -BeExactly 'Published'
+    }
+    It 'rejects the incorrect asset name observed after a racing <Operation>' -ForEach @(@{Operation='upload'},@{Operation='publication'}) {
+        $script:release.draft=$true
+        $upload=$script:upload
+        if ($Operation -ceq 'upload') {
+            $script:release.assets=@()
+            $upload={param($release,$asset) $script:release.assets=@(@{id=9;name='Release.zip';size=$asset.length}); throw 'Concurrent upload'}
+        }
+        $api={
+            param($method,$path,$body)
+            if ($method -ceq 'PATCH') {
+                $script:writes++
+                $script:release.draft=$false
+                $script:release.assets[0].name='Release.zip'
+                throw 'Concurrent publication'
+            }
+            return $script:release
+        }
+        { Invoke-ClcApplicationPublication $script:identity @($script:asset) $api $script:assetHash $upload } | Should -Throw '*asset name conflicts*'
+        $script:writes | Should -Be ([int]($Operation -ceq 'publication'))
+        $script:release.assets[0].name | Should -BeExactly 'Release.zip'
     }
     It 'revalidates immutable=<Immutable> on a matching completed creation-race winner' -ForEach @(@{Immutable=$true},@{Immutable=$false}) {
         $script:release.immutable=$Immutable
@@ -447,13 +509,16 @@ Describe 'Immutable publication digest used by the deployment workflow' {
         Assert-ClcPublishedPackage $source $inspection $releaseApi | Should -BeExactly $inspection.archiveSha256
     }
     It 'rejects <Case> before passing a digest to deployment' -ForEach @(
-        @{Case='mutable release'},@{Case='draft'},@{Case='wrong digest'},@{Case='duplicate assets'}
+        @{Case='mutable release'},@{Case='draft'},@{Case='wrong digest'},@{Case='duplicate assets'},
+        @{Case='miscased name'},@{Case='extra asset'}
     ) {
         switch ($Case) {
             'mutable release' { $response.immutable=$false }
             draft { $response.draft=$true }
             'wrong digest' { $response.assets[0].digest='sha256:'+('b'*64) }
             'duplicate assets' { $response.assets+=@($response.assets[0]) }
+            'miscased name' { $response.assets[0].name='Release.zip' }
+            'extra asset' { $response.assets+=@(@{name='Release.zip';state='uploaded';digest=$response.assets[0].digest}) }
         }
         { Assert-ClcPublishedPackage $source $inspection $releaseApi } | Should -Throw
     }

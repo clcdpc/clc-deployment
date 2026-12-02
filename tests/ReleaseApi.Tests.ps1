@@ -29,34 +29,11 @@ Describe 'Application release GitHub REST responses' {
         $script:handler.AuthorizationValues[0] | Should -BeExactly 'Bearer fixture-token'
     }
 
-    It 'returns raw bytes only for the binary request when the same response can also be parsed as JSON' {
-        $path = '/repos/example/portal/releases/assets/456'
-        $body = [Text.Encoding]::UTF8.GetBytes('{"value":123}')
-        $script:handler.Enqueue(200, $null, $body)
-        $script:handler.Enqueue(200, $null, $body)
-        $binary = Invoke-ClcReleaseApi $script:repository GET $path -Bytes
-        $binary.GetType() | Should -Be ([byte[]])
-        [Convert]::ToHexString($binary) | Should -BeExactly ([Convert]::ToHexString($body))
-        (Invoke-ClcReleaseApi $script:repository GET $path -Bytes:$false).value | Should -Be 123
-        ($script:handler.AcceptValues -join ',') | Should -BeExactly 'application/octet-stream,application/vnd.github+json'
-    }
-
-    It 'returns a single byte array for the <Case> binary response' -ForEach @(
-        @{Case='non-UTF-8'; Body=[byte[]]@(255,0,128)}, @{Case='empty'; Body=[byte[]]::new(0)}
-    ) {
-        $script:handler.Enqueue(200, $null, $Body)
-        $result = Invoke-ClcReleaseApi $script:repository GET '/repos/example/portal/releases/assets/456' -Bytes
-        $result.GetType() | Should -Be ([byte[]])
-        [Convert]::ToHexString($result) | Should -BeExactly ([Convert]::ToHexString($Body))
-    }
-
-    It 'rejects a declared length beyond the <Mode> limit' -ForEach @(
-        @{Mode='JSON'; Binary=$false; Length=4194305L}, @{Mode='binary'; Binary=$true; Length=1073741825L}
-    ) {
+    It 'rejects a declared length beyond the JSON limit' {
         $content = [Net.Http.ByteArrayContent]::new([byte[]]::new(0))
-        $content.Headers.ContentLength = $Length
+        $content.Headers.ContentLength = 4194305
         $script:handler.EnqueueContent(200, $null, $content)
-        { Invoke-ClcReleaseApi $script:repository GET $script:branchPath -Bytes:$Binary } | Should -Throw '*exceeds its byte bound*'
+        { Invoke-ClcReleaseApi $script:repository GET $script:branchPath } | Should -Throw '*exceeds its byte bound*'
     }
 
     It 'enforces the JSON byte limit while reading even when the declared length is smaller' {
@@ -111,6 +88,15 @@ Describe 'Application release GitHub REST responses' {
         $result = Invoke-ClcReleaseApi $script:repository GET $script:branchPath
         ($null -eq $result) | Should -BeTrue
     }
+    It 'fails closed on a <Case> lookup response' -ForEach @(
+        @{Case='successful null tag';Status=200;Json='null';Message='*empty JSON response*'},
+        @{Case='partial collection';Status=206;Json='[]';Message='*status 206*'}
+    ) {
+        if ($Status -eq 206) { $script:handler.Enqueue(404,$null,[byte[]]::new(0)) }
+        $script:handler.Enqueue($Status,$null,[Text.Encoding]::UTF8.GetBytes($Json))
+        $get={param($path,$token) Invoke-ClcReleaseApi $script:repository GET $path -CancellationToken $token}
+        { Get-SharedReleaseByTag $script:repository v1 $get } | Should -Throw $Message
+    }
 
     It 'rejects HTTP <Status> without exposing the response body' -ForEach @(
         @{Status=401}, @{Status=403}, @{Status=429}, @{Status=500}
@@ -127,6 +113,86 @@ Describe 'Application release GitHub REST responses' {
     It 'rejects invalid UTF-8 in a JSON response' {
         $script:handler.Enqueue(200, $null, [byte[]]@(255))
         { Invoke-ClcReleaseApi $script:repository GET $script:branchPath } | Should -Throw '*GetString*'
+    }
+
+    It 'cancels in-flight pagination <Stage> at the overall lookup deadline' -ForEach @(@{Stage='headers'},@{Stage='body'}) {
+        $script:handler.Enqueue(404,$null,[byte[]]::new(0))
+        if ($Stage -eq 'headers') { $script:handler.EnqueuePendingHeaders() }
+        else {
+            $stream=[ClcReleaseTests.FailingReadStream]::new([byte[]]::new(64),$true)
+            $script:handler.EnqueueContent(200,$null,[Net.Http.StreamContent]::new($stream))
+        }
+        $get={param($path,$token) Invoke-ClcReleaseApi $script:repository GET $path -CancellationToken $token}
+        { Get-SharedReleaseByTag $script:repository v1 $get -Timeout ([TimeSpan]::FromSeconds(1)) } | Should -Throw '*lookup deadline exceeded*'
+        if ($Stage -eq 'headers') { $script:handler.HeadersCanceled | Should -BeTrue }
+        else { $stream.ReadCanceled | Should -BeTrue }
+        $script:handler.RequestUris.Count | Should -Be 2
+    }
+
+    Context 'Streamed GitHub Release asset hashes' {
+        BeforeEach { $assetClient=New-SharedReleaseHttpClient }
+        AfterEach { $assetClient.Dispose() }
+
+        It 'hashes exact binary bytes with Content-Length present=<Declared>' -ForEach @(@{Declared=$true},@{Declared=$false}) {
+            $bytes=[byte[]]@(255,0,128)
+            $content=[Net.Http.ByteArrayContent]::new($bytes)
+            if (-not $Declared) { $content.Headers.ContentLength=$null }
+            $script:handler.Enqueue(302,'https://release-assets.githubusercontent.com/asset',[byte[]]::new(0))
+            $script:handler.EnqueueContent(200,$null,$content)
+            $actual=Get-SharedReleaseGitHubAssetHash $assetClient $script:repository $env:GH_TOKEN @{id=42;size=3} 32
+            $actual | Should -BeExactly ([Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes)))
+            $script:handler.AcceptValues[0] | Should -BeExactly 'application/octet-stream'
+            $script:handler.AuthorizationValues[0] | Should -BeExactly 'Bearer fixture-token'
+            $script:handler.AuthorizationValues[1] | Should -BeNullOrEmpty
+        }
+
+        It 'verifies a 64 MiB file plus a partial final buffer using one 64 KiB read buffer' {
+            $path=Join-Path $TestDrive 'large-asset'
+            $writer=[IO.File]::Create($path)
+            try { $writer.SetLength(64MB+17) } finally { $writer.Dispose() }
+            $stream=[ClcReleaseTests.MeasuredFileStream]::new($path)
+            $asset=@{id=42;size=$stream.Length}
+            $script:handler.EnqueueContent(200,$null,[Net.Http.StreamContent]::new($stream))
+            $actual=Get-SharedReleaseGitHubAssetHash $assetClient $script:repository $env:GH_TOKEN $asset $asset.size
+            $actual | Should -BeExactly ((Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant())
+            $stream.LargestRead | Should -Be 65536
+            $stream.Reads | Should -BeGreaterThan 1024
+            $stream.ReusedBuffer | Should -BeTrue
+            $stream.CanRead | Should -BeFalse
+        }
+
+        It 'rejects <Case> while hashing and closes the response' -ForEach @(
+            @{Case='header mismatch';Message='*Content-Length*'}, @{Case='oversized header';Message='*Content-Length*'},
+            @{Case='actual overflow';Message='*exceeds its qualified size*'},
+            @{Case='truncated';Message='*truncated*'}, @{Case='interrupted';Message='*fixture interruption*'},
+            @{Case='timeout';Message='*cancel*'}
+        ) {
+            $size=64
+            $stream=if ($Case -in @('interrupted','timeout')) { [ClcReleaseTests.FailingReadStream]::new([byte[]]::new($size),($Case -eq 'timeout')) }
+                else { [IO.MemoryStream]::new([byte[]]::new($size)) }
+            $content=[Net.Http.StreamContent]::new($stream)
+            $content.Headers.ContentLength=$null
+            switch ($Case) {
+                'header mismatch' { $content.Headers.ContentLength=63 }
+                'oversized header' { $content.Headers.ContentLength=65 }
+                'actual overflow' { $size-- }
+                truncated { $size++ }
+            }
+            $script:handler.EnqueueContent(200,$null,$content)
+            { Get-SharedReleaseGitHubAssetHash $assetClient $script:repository $env:GH_TOKEN @{id=42;size=$size} $size -Timeout ([TimeSpan]::FromSeconds(1)) } | Should -Throw $Message
+            $stream.CanRead | Should -BeFalse
+            if ($Case -eq 'timeout') { $stream.ReadCanceled | Should -BeTrue }
+        }
+
+        It 'refuses an oversized asset before the request' {
+            { Get-SharedReleaseGitHubAssetHash $assetClient $script:repository $env:GH_TOKEN @{id=42;size=65} 64 } | Should -Throw '*size exceeds its bound*'
+            $script:handler.RequestUris.Count | Should -Be 0
+        }
+        It 'rejects a storage redirect outside the release host list' {
+            $script:handler.Enqueue(302,'https://fixture.blob.core.windows.net/asset',[byte[]]::new(0))
+            { Get-SharedReleaseGitHubAssetHash $assetClient $script:repository $env:GH_TOKEN @{id=42;size=4} 4 } | Should -Throw '*not allowlisted*'
+            $script:handler.RequestUris.Count | Should -Be 1
+        }
     }
 
     Context 'Streamed Actions artifact intake' {

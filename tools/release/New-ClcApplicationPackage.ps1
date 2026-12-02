@@ -20,7 +20,7 @@ if (-not $c.Contains('orchestration') -or $SharedSourceCommit -cne $c.orchestrat
 if ($PSCmdlet.ParameterSetName -ceq 'Build' -and -not $c.Contains('project')) { throw 'The conventional build requires one application project.' }
 if ([IO.Directory]::Exists($OutputDirectory) -or [IO.File]::Exists($OutputDirectory)) { throw 'Build output must be new.' }
 $null=[IO.Directory]::CreateDirectory($OutputDirectory)
-$api={param($method,$path,$body,[switch]$Bytes) Invoke-ClcReleaseApi -Repository $c.repository -Method $method -Path $path -Body $body -Bytes:$Bytes}
+$api={param($method,$path,$body) Invoke-ClcReleaseApi -Repository $c.repository -Method $method -Path $path -Body $body}
 $source=Get-ClcVerifiedSource $c $Reference $SourceCommit $RunId $api
 if ($PSCmdlet.ParameterSetName -ceq 'Prequalified') {
     . (Join-Path $PSScriptRoot '../../src/Clc.Deployment/Private/Paths.ps1')

@@ -137,26 +137,27 @@ function Get-ClcVerifiedProducer {
 }
 
 function Invoke-ClcReleaseApi {
-    param([string] $Repository,[string] $Method,[string] $Path,$Body=$null,[switch] $Bytes,[IO.FileStream] $ArtifactStream,[long] $ExpectedSize)
+    param([string] $Repository,[string] $Method,[string] $Path,$Body=$null,[IO.FileStream] $ArtifactStream,[long] $ExpectedSize,
+        [Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None)
     if (-not $Path.StartsWith('/repos/'+$Repository+'/',[StringComparison]::Ordinal)) { throw 'API path is outside the selected repository.' }
     $actionsDownload=$Path -cmatch ('\A/repos/'+[regex]::Escape($Repository)+'/actions/artifacts/[1-9][0-9]*/zip\z')
     if ($actionsDownload -ne ($null -ne $ArtifactStream)) { throw 'Actions artifact download requires a file stream and its exact API endpoint.' }
     $client=New-SharedReleaseHttpClient
     $client.Timeout=[TimeSpan]::FromSeconds(60); $client.DefaultRequestHeaders.UserAgent.ParseAdd('clc-application-release/1')
     $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method),'https://api.github.com'+$Path)
-    $request.Headers.Accept.ParseAdd($(if ($Bytes -or $actionsDownload) {'application/octet-stream'} else {'application/vnd.github+json'}))
+    $request.Headers.Accept.ParseAdd($(if ($actionsDownload) {'application/octet-stream'} else {'application/vnd.github+json'}))
     $request.Headers.Add('X-GitHub-Api-Version','2022-11-28')
     try {
         if ($null -ne $Body) { $request.Content=[Net.Http.StringContent]::new(($Body | ConvertTo-Json -Depth 20 -Compress),[Text.Encoding]::UTF8,'application/json') }
-        $response=Send-SharedReleaseHttpRequest -Client $client -Request $request -Repository $Repository -GitHubToken $env:GH_TOKEN -GitHubAuthorization -AllowActionsStorageRedirect:$actionsDownload -AllowedRedirectHosts @('api.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com','results-receiver.actions.githubusercontent.com')
+        $response=Send-SharedReleaseHttpRequest -Client $client -Request $request -Repository $Repository -GitHubToken $env:GH_TOKEN -GitHubAuthorization -AllowActionsStorageRedirect:$actionsDownload -AllowedRedirectHosts @('api.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com','results-receiver.actions.githubusercontent.com') -CancellationToken $CancellationToken
         try {
             if ([int]$response.StatusCode -eq 404) { return $null }
-            if (-not $response.IsSuccessStatusCode) { throw ('GitHub request refused; status '+[int]$response.StatusCode+'.') }
+            if (-not $response.IsSuccessStatusCode -or ($Method -ceq 'GET' -and -not $actionsDownload -and [int]$response.StatusCode -ne 200)) { throw ('GitHub request refused; status '+[int]$response.StatusCode+'.') }
             if ($actionsDownload) { return Copy-SharedReleaseArtifactResponse $response.Content $ArtifactStream $ExpectedSize }
-            $limit=if ($Bytes) {1073741824L} else {4194304L}
-            $responseBytes=Read-SharedReleaseBoundedResponseBytes $response.Content $limit
-            if ($Bytes) { return ,$responseBytes }
-            return [Text.UTF8Encoding]::new($false,$true).GetString($responseBytes) | ConvertFrom-Json -AsHashtable -DateKind String -NoEnumerate
+            $responseBytes=Read-SharedReleaseBoundedResponseBytes $response.Content 4194304 $CancellationToken
+            $json=[Text.UTF8Encoding]::new($false,$true).GetString($responseBytes) | ConvertFrom-Json -AsHashtable -DateKind String -NoEnumerate
+            if ($null -eq $json) { throw 'GitHub returned an empty JSON response.' }
+            return ,$json
         } finally { $response.Dispose() }
     } finally { $request.Dispose(); $client.Dispose() }
 }
@@ -250,13 +251,16 @@ function Assert-ClcPublishedPackage {
     param($Source,$Inspection,[scriptblock] $Api)
     $tag=$Source.identity.tag
     $release=& $Api GET ('/repos/'+$Source.identity.repository+'/releases/tags/'+[Uri]::EscapeDataString($tag)) $null
-    if ($null -eq $release -or $release.tag_name -cne $tag -or $release.draft -isnot [bool] -or $release.draft -or
+    if ($null -eq $release -or -not [string]::Equals($release.tag_name,$tag,[StringComparison]::Ordinal) -or $release.draft -isnot [bool] -or $release.draft -or
         $release.immutable -isnot [bool] -or -not $release.immutable -or $release.prerelease -isnot [bool] -or
         $release.prerelease -ne ($Source.identity.channel -cne 'Production')) {
         throw 'The selected tag needs an immutable published GitHub release.'
     }
-    $assets=@($release.assets | Where-Object { $_.name -ceq 'release.zip' })
-    if ($assets.Count -ne 1 -or $assets[0].state -cne 'uploaded' -or $assets[0].digest -cne ('sha256:'+$Inspection.archiveSha256)) {
+    $assets=$release.assets
+    if ($assets -isnot [array] -or $assets.Count -ne 1 -or -not [string]::Equals($assets[0].name,'release.zip',[StringComparison]::Ordinal)) {
+        throw 'The immutable release must contain exactly one asset named release.zip. Inspect the published release.'
+    }
+    if ($assets[0].state -cne 'uploaded' -or $assets[0].digest -cne ('sha256:'+$Inspection.archiveSha256)) {
         throw 'The published release asset digest differs from the qualified Actions artifact.'
     }
     return $assets[0].digest.Substring(7)
