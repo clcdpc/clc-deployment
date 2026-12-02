@@ -27,7 +27,7 @@ function Assert-ClcReleaseReference {
 function Assert-ClcHostRecord {
     param($Value,[string] $Kind)
     if ($Value -isnot [Collections.IDictionary] -or -not $Value.Contains('schemaVersion') -or
-        $Value.schemaVersion -isnot [long] -or ($Value.schemaVersion -ne 1 -and ($Kind -cne 'host' -or $Value.schemaVersion -ne 2)) -or -not $Value.Contains('recordKind') -or
+        $Value.schemaVersion -isnot [long] -or ($Value.schemaVersion -ne 1 -and ($Kind -cnotin @('host','attempt') -or $Value.schemaVersion -ne 2)) -or -not $Value.Contains('recordKind') -or
         $Value.recordKind -cne $Kind) { Stop-ClcError Clc.InvalidState 'The local deployment record is missing, unsupported or inconsistent.' }
     switch -CaseSensitive ($Kind) {
         host {
@@ -58,15 +58,25 @@ function Assert-ClcHostRecord {
             }
         }
         attempt {
-            Assert-ClcObject $Value @('schemaVersion','recordKind','applicationId','targetId','release','previous','phase','backupVerified','helper','startedUtc','toolkitVersion','reason','errorCode')
-            Assert-ClcId $Value.applicationId
-            Assert-ClcId $Value.targetId
-            Assert-ClcReleaseReference $Value.release
-            if ($null -ne $Value.previous) { Assert-ClcReleaseReference $Value.previous }
-            Assert-ClcEnum $Value.phase @('Preparing','Stopping','Replacing','Checking','Ready','Recovering','Restored')
-            Assert-ClcBoolean $Value.backupVerified
+            if ($Value.schemaVersion -eq 2) {
+                Assert-ClcObject $Value @('schemaVersion','recordKind','phase','deployment','helper','startedUtc','reason','errorCode')
+                Assert-ClcEnum $Value.phase @('PreparingRecovery')
+                Assert-ClcCode $Value.reason
+                if ($Value.deployment.schemaVersion -ne 1) { Stop-ClcError Clc.InvalidState }
+                Assert-ClcHostRecord $Value.deployment attempt
+                if ($Value.deployment.phase -cin @('Recovering','Restored')) { Stop-ClcError Clc.InvalidState }
+            } else {
+                Assert-ClcObject $Value @('schemaVersion','recordKind','applicationId','targetId','release','previous','phase','backupVerified','helper','startedUtc','toolkitVersion','reason','errorCode')
+                Assert-ClcId $Value.applicationId
+                Assert-ClcId $Value.targetId
+                Assert-ClcReleaseReference $Value.release
+                if ($null -ne $Value.previous) { Assert-ClcReleaseReference $Value.previous }
+                Assert-ClcEnum $Value.phase @('Preparing','Stopping','Replacing','Checking','Ready','Recovering','Restored')
+                Assert-ClcBoolean $Value.backupVerified
+                Assert-ClcVersion $Value.toolkitVersion
+                if ($null -ne $Value.reason) { Assert-ClcCode $Value.reason }
+            }
             Assert-ClcTimestamp $Value.startedUtc
-            Assert-ClcVersion $Value.toolkitVersion
             if ($null -ne $Value.helper) {
                 Assert-ClcObject $Value.helper @('status','processId','creationUtc')
                 Assert-ClcEnum $Value.helper.status @('Intent','Started','Exited')
@@ -77,7 +87,6 @@ function Assert-ClcHostRecord {
                     Assert-ClcTimestamp $Value.helper.creationUtc -Native
                 }
             }
-            if ($null -ne $Value.reason) { Assert-ClcCode $Value.reason }
             if ($null -ne $Value.errorCode) { Assert-ClcCode $Value.errorCode }
         }
         default { Stop-ClcError Clc.UnsupportedContract }
@@ -85,11 +94,11 @@ function Assert-ClcHostRecord {
 }
 
 function Read-ClcLocalRecord {
-    param([string] $Path,[string] $Kind)
+    param([string] $Path,[string] $Kind,[string] $RuntimeSid,[string[]] $WorkerGroups)
     $handles=[Collections.Generic.List[IDisposable]]::new()
     try {
         $file=Read-ClcHeldFile $Path $handles
-        $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators @()
+        $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups
         $record=Read-ClcJson $file.bytes $Kind
         if ($Kind -ceq 'host') { $record.Remove('readinessUri') }
         return ,$record
@@ -120,6 +129,11 @@ function Write-ClcLocalRecord {
     $null=Read-ClcJson $bytes $Record.recordKind
     Write-ClcLocalBytes $Path $bytes -Replace:$Replace
 }
+function Sync-ClcLocalRecordVolume {
+    param([string] $Path)
+    # The record writer validates the parent on a native volume with no mount-point reparses.
+    [Clc.Foundation.NativePaths]::FlushVolume([IO.Path]::GetPathRoot($Path).TrimEnd('\'))
+}
 # Under the target lock, null means publication could not be resolved from disk.
 function Write-ClcAttemptState {
     param($Context,$Reference,[ref] $Pending)
@@ -128,7 +142,7 @@ function Write-ClcAttemptState {
         $Pending.Value=$null -ne $Context.state.pending
     } catch {
         $Pending.Value=$null
-        try { $observed=Read-ClcLocalRecord $Context.layout.state state }
+        try { $observed=Read-ClcLocalRecord $Context.layout.state state $Context.runtimeSid $Context.workerGroups }
         catch {
             Stop-ClcError Clc.InvalidState "Could not confirm state publication for attempt $($Reference.attemptId). Preserve its records and inspect state.json and IIS before proceeding."
         }
@@ -144,7 +158,7 @@ function Get-ClcUtc {
 function Enter-ClcDeploymentLock {
     param($Layout)
     Assert-ClcStoragePath $Layout.deployment -Directory
-    $null=Assert-ClcAccess $Layout.deployment $script:ClcAdministrators $script:ClcAdministrators @()
+    $null=Assert-ClcAccess $Layout.deployment $script:ClcAdministrators $script:ClcAdministrators
     try {
         # FileShare.None is held by the mutator through the final state write.
         # Open the leaf itself, including a reparse point, to avoid following it.
@@ -174,8 +188,8 @@ function Read-ClcRetainedManifest {
     $handles=[Collections.Generic.List[IDisposable]]::new()
     try {
         $file=Read-ClcHeldFile $paths.manifest $handles
-        $null=Assert-ClcAccess $paths.root $script:ClcAdministrators $script:ClcAdministrators @()
-        $null=Assert-ClcAccess $paths.manifest $script:ClcAdministrators $script:ClcAdministrators @()
+        $null=Assert-ClcAccess $paths.root $script:ClcAdministrators $script:ClcAdministrators $HostContext.runtimeSid $HostContext.workerGroups
+        $null=Assert-ClcAccess $paths.manifest $script:ClcAdministrators $script:ClcAdministrators $HostContext.runtimeSid $HostContext.workerGroups
         if ($file.sha256 -cne $Reference.manifestSha256) { Stop-ClcError Clc.ContentDrift 'The retained release manifest no longer matches the recorded digest.' }
         $manifest=Read-ClcJson $file.bytes 'release-manifest'
         $tag=Get-ClcDeploymentTag $Reference.tag
@@ -219,5 +233,5 @@ function Assert-ClcHostState {
         Stop-ClcError Clc.IisSettings 'Verify both automatic-start flags on the commissioned site and pool.'
     }
     $files=@(if ($null -ne $Context.previous) { $Context.previous.files })
-    $null=Get-ClcTreeInventory $Context.layout.application $files -RuntimeSid $Context.runtimeSid
+    $Context.liveDirectories=(Get-ClcTreeInventory $Context.layout.application $files -HostContext $Context).directories
 }

@@ -1,7 +1,7 @@
 BeforeAll {
     . "$PSScriptRoot/Support.ps1"
     function New-TestBinding([string] $Dns='portal.example.org',[int] $Port=443,[string] $Address='0.0.0.0') {
-        @{Protocol='https';Host=$Dns;EndPoint=[Net.IPEndPoint]::new([ipaddress]$Address,$Port);SslFlags=1;
+        @{Protocol='https';Host=$Dns;BindingInformation="${Address}:${Port}:$Dns";EndPoint=[Net.IPEndPoint]::new([ipaddress]$Address,$Port);SslFlags=1;
             CertificateHash=[byte[]](1,2,3);CertificateStoreName='My'}
     }
 }
@@ -13,6 +13,7 @@ Describe 'Managed HTTPS binding discovery' {
         $other=@{Name='Other';Bindings=@()}
         $manager=@{Sites=@($site,$other)}
         Mock Test-ClcBindingCertificate -ModuleName Clc.Deployment { $true }
+        Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment { [ipaddress]'10.0.0.1'; [ipaddress]'2001:db8::1'; [ipaddress]::Loopback; [ipaddress]::IPv6Loopback }
     }
     It 'derives sorted canonical endpoints and an order-independent snapshot' {
         $single=Invoke-TestPrivate Get-ClcIisBindingSnapshot @($manager,$site)
@@ -22,11 +23,32 @@ Describe 'Managed HTTPS binding discovery' {
         $snapshot=Invoke-TestPrivate Get-ClcIisBindingSnapshot @($manager,$site)
         $snapshot.findings | Should -BeNullOrEmpty
         $snapshot.valid | Should -Be 3
-        $snapshot.endpoints | Should -Be @('https://alias.example.org/health/ready','https://internal.example.org:8443/health/ready','https://portal.example.org/health/ready')
+        @($snapshot.endpoints.Keys) | Should -Be @('https://alias.example.org/health/ready','https://internal.example.org:8443/health/ready','https://portal.example.org/health/ready')
         [array]::Reverse($site.Bindings)
         (Invoke-TestPrivate Get-ClcIisBindingSnapshot @($manager,$site)).signature | Should -BeExactly $snapshot.signature
         $alias.CertificateHash=[byte[]](4,5,6)
         (Invoke-TestPrivate Get-ClcIisBindingSnapshot @($manager,$site)).signature | Should -Not -BeExactly $snapshot.signature
+    }
+    It 'pins <Address> to the eligible local unicast addresses for its binding' -ForEach @(
+        @{Address='10.0.0.1';Expected=@('10.0.0.1')},@{Address='::ffff:10.0.0.1';Expected=@('10.0.0.1')},
+        @{Address='2001:db8::1';Expected=@('2001:db8::1')},@{Address='::';Expected=@('::1','2001:db8::1')},
+        @{Address='0.0.0.0';Expected=@('127.0.0.1','10.0.0.1')},
+        @{Address='*';Expected=@('::1','127.0.0.1','10.0.0.1','2001:db8::1')}
+    ) {
+        $ip=if ($Address -eq '*') { '0.0.0.0' } else { $Address }
+        $binding=New-TestBinding 'portal.example.org' 8443 $ip
+        $binding.BindingInformation="${Address}:8443:portal.example.org"
+        $site.Bindings=@($binding)
+        $snapshot=Invoke-TestPrivate Get-ClcIisBindingSnapshot @($manager,$site)
+        $snapshot.findings | Should -BeNullOrEmpty
+        @($snapshot.endpoints['https://portal.example.org:8443/health/ready'].ForEach('ToString') | Sort-Object) | Should -Be @($Expected | Sort-Object)
+    }
+    It 'rejects an unassigned explicit IP even when the binding hostname and certificate are valid' {
+        $site.Bindings=@(New-TestBinding 'portal.example.org' 8443 '192.0.2.80')
+        $snapshot=Invoke-TestPrivate Get-ClcIisBindingSnapshot @($manager,$site)
+        $snapshot.valid | Should -Be 0
+        $snapshot.endpoints.Count | Should -Be 0
+        $snapshot.findings.message | Should -Match 'local unicast'
     }
     It 'blocks an invalid binding even with a healthy primary for <_>' -ForEach @(
         'NoBindings','Empty','Wildcard','Ip','Http','CentralStore','StoreName','NoCertificate','Duplicate','NoSni','OtherName',

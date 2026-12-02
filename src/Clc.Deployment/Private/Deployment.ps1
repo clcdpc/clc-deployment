@@ -12,8 +12,6 @@ function Assert-ClcRunnableContext {
     if ($Context.findings.Count -gt 0) {
         Stop-ClcError Clc.HostNotReady (($Context.findings | ForEach-Object {$_.message}) -join ' ')
     }
-    $null=Assert-ClcAccess $Context.layout.hostRecord $script:ClcAdministrators $script:ClcAdministrators @() @($Context.runtimeSid)
-    $null=Assert-ClcAccess $Context.layout.state $script:ClcAdministrators $script:ClcAdministrators @() @($Context.runtimeSid)
 }
 
 function Assert-ClcEffectContext {
@@ -37,19 +35,14 @@ function Assert-ClcEffectContext {
     foreach ($name in $script:ClcHostDirectories) {
         Assert-ClcStoragePath (Join-Path $Context.layout.root $name) -Directory
     }
-    Assert-ClcApplicationAcl $Context.layout.application $Context.runtimeSid
-    foreach ($path in @($Context.layout.root,$Context.layout.deployment)) {
-        Assert-ClcRuntimeAccess $path $Context.runtimeSid Protected
-    }
-    Assert-ClcSafeDescendants $Context.layout.keys -KeyRuntimeSid $Context.runtimeSid -WorkerGroups $Context.workerGroups
+    Assert-ClcHostDirectoryAccess $Context.layout $Context.runtimeSid $Context.workerGroups
     $file=$Context.configurationFile
-    Assert-ClcRuntimeAccess $Context.layout.config $Context.runtimeSid Read
-    Assert-ClcRuntimeAccess $Context.layout.logs $Context.runtimeSid Write
     $file.stream.Position=0
     try {
         $current=Read-ClcStream $file.stream 4194304 ([Diagnostics.Stopwatch]::StartNew()) -Seconds 30
         if ($current.sha256 -cne $file.sha256) { Stop-ClcError Clc.ConfigurationInvalid 'External application configuration changed during the attempt.' }
     } finally { $file.stream.Position=0 }
+    $Context.bindings=$bindings
 }
 
 function Assert-ClcQuiescent {
@@ -84,7 +77,7 @@ function Start-ClcApplication {
     $null=Wait-ClcIisState $Context Started
     $null=Wait-ClcApplicationReady $Context $Manifest $Configuration ($DiagnosticPrefix+'-startup.json')
     Assert-ClcEffectContext $Context
-    $null=Get-ClcTreeInventory $Context.layout.application $Manifest.files -RuntimeSid $Context.runtimeSid
+    $null=Get-ClcTreeInventory $Context.layout.application $Manifest.files -HostContext $Context
     Invoke-ClcIisChange $Context EnableStartup
     $iis=Wait-ClcApplicationReady $Context $Manifest $Configuration ($DiagnosticPrefix+'-commissioned.json')
     if (-not $iis.siteAutoStart -or -not $iis.poolAutoStart -or $iis.siteState -cne 'Started' -or
