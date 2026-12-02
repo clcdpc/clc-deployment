@@ -156,11 +156,17 @@ function Invoke-ClcReleaseApi {
     } finally { $request.Dispose(); $client.Dispose() }
 }
 
+function New-ClcArtifactOutputStream {
+    param([string] $Path)
+    return [Clc.Foundation.NativePaths]::CreateOutput($Path)
+}
+
 function Save-ClcVerifiedArtifact {
     param([string] $Repository,$Provenance,[string] $DestinationDirectory,[scriptblock] $Api)
     if ([IO.Directory]::Exists($DestinationDirectory) -or [IO.File]::Exists($DestinationDirectory)) { throw 'Artifact destination must be new.' }
     . (Join-Path $PSScriptRoot '../../src/Clc.Deployment/Private/Paths.ps1')
     $handles=[Collections.Generic.List[IDisposable]]::new()
+    $failure=$null
     try {
         Assert-ClcPathSpelling $DestinationDirectory
         $parent=Get-ClcPathObservation ([IO.Path]::GetDirectoryName($DestinationDirectory)) $handles -Directory -PinnedDirectory
@@ -179,8 +185,10 @@ function Save-ClcVerifiedArtifact {
         $path=Join-Path $DestinationDirectory 'release.zip'
         $input=$zip.Entries[0].Open()
         $handles.Add($input)
-        $output=[Clc.Foundation.NativePaths]::CreateOutput($path)
+        $output=New-ClcArtifactOutputStream $path
         $handles.Add($output)
+        # Reading SafeFileHandle after a failed write would flush the same buffer again.
+        $outputHandle=$output.SafeFileHandle
         try {
             $buffer=[byte[]]::new(65536); $total=0L; $watch=[Diagnostics.Stopwatch]::StartNew()
             while (($count=$input.Read($buffer,0,$buffer.Length)) -gt 0) {
@@ -191,13 +199,19 @@ function Save-ClcVerifiedArtifact {
             if ($total -ne $zip.Entries[0].Length) { throw 'Artifact entry length is inconsistent.' }
             $output.Flush($true)
         } catch {
-            [Clc.Foundation.NativePaths]::DeleteOutput($output.SafeFileHandle)
+            [Clc.Foundation.NativePaths]::DeleteOutput($outputHandle)
             throw
         }
-        return $path
+    } catch {
+        $failure=$_
     } finally {
-        for ($i=$handles.Count-1; $i -ge 0; $i--) { $handles[$i].Dispose() }
+        for ($i=$handles.Count-1; $i -ge 0; $i--) {
+            try { $handles[$i].Dispose() }
+            catch { if ($null -eq $failure) { $failure=$_ } }
+        }
     }
+    if ($null -ne $failure) { throw $failure }
+    return $path
 }
 
 function Get-ClcVerifiedPackage {
