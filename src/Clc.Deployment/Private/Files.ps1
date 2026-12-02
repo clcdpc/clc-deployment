@@ -5,6 +5,75 @@ function Get-ClcManagedPath {
     Assert-ClcPathSpelling $path
     return $path
 }
+function Assert-ClcDeploymentPaths {
+    param($Layout,$Paths,[object[]] $Previous,[object[]] $Candidate)
+    foreach ($file in $Candidate) {
+        $null=Get-ClcManagedPath $Paths.stage $file.path
+    }
+    # Every attempt GUID has the same length, including the candidate's future backup.
+    foreach ($file in @($Previous)+@($Candidate)) {
+        $null=Get-ClcManagedPath $Layout.application $file.path
+        $null=Get-ClcManagedPath $Paths.backup $file.path
+    }
+    foreach ($path in $Paths.Values) { Assert-ClcPathSpelling $path }
+    foreach ($name in @('restore.tmp','deployment-readiness-commissioned.json','recovery-readiness-commissioned.json')) {
+        Assert-ClcPathSpelling (Join-Path $Paths.root $name)
+    }
+}
+
+function Get-ClcPayloadFootprint {
+    param([object[]] $Files,[long] $AllocationUnit)
+    $directories=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $bytes=0L
+    $largest=0L
+    foreach ($file in $Files) {
+        $clusters=[long][Math]::Ceiling($file.length / $AllocationUnit)
+        $size=$clusters*$AllocationUnit+4096L
+        $bytes+=$size
+        $largest=[Math]::Max($largest,$size)
+        foreach ($prefix in Get-ClcNamePrefixes $file.path) { $null=$directories.Add($prefix) }
+    }
+    return @{bytes=$bytes+[Math]::Max(4096L,$AllocationUnit)*$directories.Count;largest=$largest}
+}
+
+function Get-ClcVolumeCapacity {
+    param([string] $Path)
+    # Validated host paths are on native drive letters and exclude mount-point reparses.
+    $drive=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($Path))
+    return @{id=[Clc.Foundation.NativePaths]::DriveTarget($Path.Substring(0,2));available=$drive.AvailableFreeSpace;
+        root=$drive.Name;allocationUnit=[Clc.Foundation.NativePaths]::AllocationUnitSize($drive.Name)}
+}
+
+function Assert-ClcFreeSpace {
+    param($Volume,[long] $Bytes)
+    $required=$Bytes+16MB
+    if ($Volume.available -lt $required) {
+        Stop-ClcError Clc.InsufficientStorage "Volume $($Volume.root) requires $required available bytes and reports $($Volume.available)."
+    }
+}
+
+function Assert-ClcReplacementCapacity {
+    param($Layout,[object[]] $Previous,[object[]] $Candidate)
+    $work=Get-ClcVolumeCapacity $Layout.deployment
+    $live=Get-ClcVolumeCapacity $Layout.application
+    # A failed replacement temp may survive alongside the later recovery temp.
+    $previousSize=Get-ClcPayloadFootprint $Previous $work.allocationUnit
+    $candidateSize=Get-ClcPayloadFootprint $Candidate $work.allocationUnit
+    $workBytes=$previousSize.bytes+$candidateSize.largest+$previousSize.largest
+    if ($work.allocationUnit -ne $live.allocationUnit) {
+        $previousSize=Get-ClcPayloadFootprint $Previous $live.allocationUnit
+        $candidateSize=Get-ClcPayloadFootprint $Candidate $live.allocationUnit
+    }
+    $liveBytes=$candidateSize.bytes+$previousSize.bytes
+    if ($work.id -ceq $live.id) {
+        $live.available=[Math]::Min($work.available,$live.available)
+        Assert-ClcFreeSpace $live ($workBytes+$liveBytes)
+    } else {
+        Assert-ClcFreeSpace $work $workBytes
+        Assert-ClcFreeSpace $live $liveBytes
+    }
+}
+
 function Get-ClcTreeInventory {
     param([string] $Root,[object[]] $ExpectedFiles,[switch] $Partial,[object[]] $OtherFiles=@(),
         [Diagnostics.Stopwatch] $DeadlineClock=$null,[int] $DeadlineSeconds=300, [string] $RuntimeSid, [switch] $Protected)
@@ -26,6 +95,19 @@ function Get-ClcTreeInventory {
             $allowed[$file.path].Add($file)
             foreach ($prefix in Get-ClcNamePrefixes $file.path) { $null=$directories.Add($prefix) }
         }
+        $entryLimit=$script:ClcLimits.Entries
+        $byteLimit=$script:ClcLimits.Expanded
+        if ($Partial) {
+            $null=$directories.Remove('application') # The walk excludes its root.
+            $entryLimit=[long]$allowed.Count+$directories.Count
+            # Both manifests are verified and individually bounded to 1 GiB.
+            $byteLimit=0L
+            foreach ($versions in $allowed.Values) {
+                $largest=0L
+                foreach ($version in $versions) { $largest=[Math]::Max($largest,$version.length) }
+                $byteLimit+=$largest
+            }
+        }
         $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $actualDirectories=[Collections.Generic.List[string]]::new()
         $queue=[Collections.Generic.Queue[object]]::new(); $queue.Enqueue(@{path=$Root;facts=$rootFacts})
@@ -34,7 +116,7 @@ function Get-ClcTreeInventory {
             $parent=$queue.Dequeue()
             foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($parent.path)) {
                 Assert-ClcDeadline $DeadlineClock $DeadlineSeconds
-                $count++; if ($count -gt $script:ClcLimits.Entries) { Stop-ClcError Clc.ContentDrift }
+                $count++; if ($count -gt $entryLimit) { Stop-ClcError Clc.ContentDrift }
                 $relative='application/'+$entry.Substring($Root.Length+1).Replace('\','/')
                 Assert-ClcArchiveName $relative -PayloadOnly
                 if (-not $seen.Add($relative)) { Stop-ClcError Clc.ContentDrift }
@@ -50,7 +132,7 @@ function Get-ClcTreeInventory {
                 $stream=Open-ClcReadFile $entry $facts $handles
                 $digest=Read-ClcStream $stream $script:ClcLimits.File $DeadlineClock -Seconds $DeadlineSeconds
                 if (@($allowed[$relative] | Where-Object { $_.length -eq $digest.length -and $_.sha256 -ceq $digest.sha256 }).Count -eq 0) { Stop-ClcError Clc.ContentDrift }
-                $total+=$digest.length; if ($total -gt $script:ClcLimits.Expanded) { Stop-ClcError Clc.ContentDrift }
+                $total+=$digest.length; if ($total -gt $byteLimit) { Stop-ClcError Clc.ContentDrift }
                 $files.Add(@{path=$relative;length=$digest.length;sha256=$digest.sha256})
             }
         }
