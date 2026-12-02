@@ -37,61 +37,29 @@ $nugetClient.Timeout=[TimeSpan]::FromMinutes(10)
 try {
     $githubClient.DefaultRequestHeaders.UserAgent.ParseAdd('clc-deployment-release/1')
 
-    function Get-BoundedResponseHash([Net.Http.HttpContent] $Content,[long] $MaximumBytes) {
-        if ($Content.Headers.ContentLength -gt $MaximumBytes) { throw 'Release service response exceeds its byte bound.' }
-        $inputStream=$Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-        $hash=[Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
-        $timeout=[Threading.CancellationTokenSource]::new([TimeSpan]::FromMinutes(5))
-        try {
-            $buffer=[byte[]]::new(65536)
-            [long]$total=0
-            while (($count=$inputStream.ReadAsync($buffer,0,$buffer.Length,$timeout.Token).GetAwaiter().GetResult()) -gt 0) {
-                if ($count -gt ($MaximumBytes-$total)) { throw 'Release service response exceeds its byte bound.' }
-                $hash.AppendData($buffer,0,$count)
-                $total += $count
-            }
-            return [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant()
-        } finally {
-            $timeout.Dispose()
-            $hash.Dispose()
-            $inputStream.Dispose()
-        }
-    }
-
-    function Get-GitHubJson([string] $Method,[string] $Path,$Body=$null,[switch] $NotFoundIsNull) {
+    function Get-GitHubJson([string] $Method,[string] $Path,$Body=$null,[switch] $NotFoundIsNull,
+        [Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None,[hashtable] $PageInfo) {
         $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method),'https://api.github.com'+$Path)
         try {
             $request.Headers.Accept.ParseAdd('application/vnd.github+json')
             $request.Headers.Add('X-GitHub-Api-Version','2022-11-28')
             if ($null -ne $Body) { $request.Content=[Net.Http.StringContent]::new(($Body | ConvertTo-Json -Depth 12 -Compress),[Text.Encoding]::UTF8,'application/json') }
-            $response=Send-SharedReleaseHttpRequest -Client $githubClient -Request $request -GitHubToken $githubToken -GitHubAuthorization -AllowedRedirectHosts @('api.github.com')
+            $response=Send-SharedReleaseHttpRequest -Client $githubClient -Request $request -GitHubToken $githubToken -GitHubAuthorization -AllowedRedirectHosts @('api.github.com') -CancellationToken $CancellationToken
             try {
                 if ($NotFoundIsNull -and [int]$response.StatusCode -eq 404) { return $null }
-                if (-not $response.IsSuccessStatusCode) { throw 'GitHub release API request failed.' }
-                $responseBytes=Read-SharedReleaseBoundedResponseBytes -Content $response.Content -MaximumBytes 4194304
+                if (-not $response.IsSuccessStatusCode -or ($Method -ceq 'GET' -and [int]$response.StatusCode -ne 200)) { throw 'GitHub release API request failed.' }
+                if ($null -ne $PageInfo -and $response.Headers.Contains('Link')) { $PageInfo.link=$response.Headers.GetValues('Link') -join ', ' }
+                $responseBytes=Read-SharedReleaseBoundedResponseBytes -Content $response.Content -MaximumBytes 4194304 -CancellationToken $CancellationToken
                 $text=[Text.UTF8Encoding]::new($false,$true).GetString($responseBytes)
-                return $text | ConvertFrom-Json -AsHashtable -NoEnumerate
+                $json=$text | ConvertFrom-Json -AsHashtable -DateKind String -NoEnumerate
+                if ($null -eq $json) { throw 'GitHub returned an empty JSON response.' }
+                return ,$json
             } finally { $response.Dispose() }
         } finally { $request.Dispose() }
     }
-    function Get-Release([string] $ReleaseTag) {
-        Get-SharedReleaseByTag -Repository $Repository -Tag $ReleaseTag -GetJson {
-            param($Path)
-            Get-GitHubJson GET $Path -NotFoundIsNull
-        }
-    }
-    function Get-ReleaseAssetHash($Asset) {
-        if ($Asset.id -isnot [long] -and $Asset.id -isnot [int]) { throw 'GitHub release asset identity is invalid.' }
-        $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get,'https://api.github.com/repos/'+$Repository+'/releases/assets/'+$Asset.id)
-        $request.Headers.Accept.Clear()
-        $request.Headers.Accept.ParseAdd('application/octet-stream')
-        try {
-            $response=Send-SharedReleaseHttpRequest -Client $githubClient -Request $request -GitHubToken $githubToken -GitHubAuthorization -AllowedRedirectHosts @('api.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com')
-            try {
-                if (-not $response.IsSuccessStatusCode) { throw 'Could not read existing GitHub Release asset bytes.' }
-                return Get-BoundedResponseHash $response.Content 268435456
-            } finally { $response.Dispose() }
-        } finally { $request.Dispose() }
+    $assetHash={
+        param($asset)
+        Get-SharedReleaseGitHubAssetHash $githubClient $Repository $githubToken $asset 268435456
     }
     $githubIdentity=@{repository=$Repository;tag=$Tag;sourceCommit=$SourceCommit;prerelease=$prerelease}
     $githubAssets=@(
@@ -99,9 +67,6 @@ try {
         @{name=$manifest.toolkit.file;path=$toolkitPath;length=(Get-Item -LiteralPath $toolkitPath).Length;sha256=$manifest.toolkit.sha256},
         @{name=$manifest.companion.file;path=$packagePath;length=(Get-Item -LiteralPath $packagePath).Length;sha256=$manifest.companion.sha256}
     )
-    function Assert-ReleaseAssets($Release,[switch] $AllowMissing) {
-        Assert-SharedReleaseGitHubAssets $Release $githubIdentity $githubAssets {param($asset) Get-ReleaseAssetHash $asset} -AllowMissing:$AllowMissing
-    }
     function Upload-ReleaseAsset($Release,[string] $Path) {
         $name=[IO.Path]::GetFileName($Path)
         $uploadBase=[string]$Release.upload_url
@@ -125,14 +90,14 @@ try {
         throw 'NuGet already contains this version with different identity or package contents; refusing publication.'
     }
 
-    $release=Get-Release $Tag
+    $release=Get-SharedReleaseByTag $Repository $Tag {
+        param($path,$token,$pageInfo)
+        Get-GitHubJson GET $path -NotFoundIsNull -CancellationToken $token -PageInfo $pageInfo
+    }
     $releaseAlreadyPublished=$false
     if ($null -ne $release) {
-        $null=Assert-ReleaseAssets $release -AllowMissing
-        if (-not $release.draft) {
-            $null=Assert-ReleaseAssets $release
-            $releaseAlreadyPublished=$true
-        }
+        $null=Assert-SharedReleaseGitHubAssets $release $githubIdentity $githubAssets $assetHash -AllowMissing:$release.draft
+        $releaseAlreadyPublished=-not $release.draft
     }
     if ($PreflightOnly) {
         [pscustomobject]@{
@@ -160,8 +125,9 @@ try {
     }
 
     $githubResult=Invoke-SharedReleaseGitHubPublication $githubIdentity $githubAssets `
-        {param($method,$path,$body) Get-GitHubJson $method $path $body -NotFoundIsNull:($method -ceq 'GET')} `
-        {param($asset) Get-ReleaseAssetHash $asset} `
+        {param($method,$path,$body,[Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None,[hashtable] $PageInfo)
+            Get-GitHubJson $method $path $body -NotFoundIsNull:($method -ceq 'GET') -CancellationToken $CancellationToken -PageInfo $PageInfo} `
+        $assetHash `
         {param($release,$asset) Upload-ReleaseAsset $release $asset.path}
     [pscustomobject]@{nuGet=$nuGetResult;githubRelease=$(if ($githubResult.status -ceq 'Preserved') {'already-published-identical'} else {'published'});tag=$Tag;version=$version}
 } finally {

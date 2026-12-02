@@ -40,4 +40,10 @@ Maintain these controls and verify them before publishing the toolkit and compan
 
 The current repository, toolkit source and companion package use the MIT License, matching the companion package expression. The previously published `0.1.0-beta.2` artifacts came from the predecessor repository and remain licensed under AGPL-3.0-only; their source revision is not part of this repository. Consumer teams own acceptance for their applications. SSRS Web integration and actual Windows Server 2022/IIS commissioning remain **NOT RUN**. [MIT License](../LICENSE) · [IIS acceptance](iis-verification.md)
 
-Draft releases are located through the release collection because GitHub's tag endpoint does not return them. Asset uploads refresh the same release by ID, so retries resume the existing draft without creating or mistaking a second release.
+## Publication conflicts and time limits
+
+Asset names must match exactly, including case. Application releases require `release.zip`. Toolkit releases require the three names listed above. A draft can resume with missing assets. An unexpected or duplicate name, including `Release.zip`, stops publication even when the bytes match. Preserve the release and inspect its assets. For an immutable release with a conflicting name, issue a new authorized tag for the corrected release.
+
+After a tag lookup misses, the publisher requests up to 100 releases per page until it finds the exact tag or exhausts the collection. It continues when GitHub advertises a next page, including after a short page. The lookup has no fixed release-count limit. All requests, redirects and response reads in one lookup share a five-minute deadline. Each JSON response is limited to 4 MiB. If a page fails, repeats or times out, retry after inspecting the release. The publisher requires a completed lookup before creating a draft.
+
+Each existing release asset has a separate five-minute download deadline, including redirects. Application requests also have a 60-second limit to receive headers per request. SHA-256 verification reads 64 KiB at a time and requires the exact verified length, up to 1 GiB per application asset or 256 MiB per toolkit asset.

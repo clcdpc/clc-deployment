@@ -185,18 +185,108 @@ Context 'Draft GitHub release lookup and refresh' {
         }
         (Get-SharedReleaseByTag -Repository 'clcdpc/clc-deployment' -Tag 'v0.1.0-beta.1' -GetJson $getJson).draft | Should -BeFalse
     }
+    It 'rejects a refresh that returns a different release ID' {
+        { Get-SharedReleaseById example/app 42 { @{id=43} } } | Should -Throw '*release ID changed*'
+    }
     It 'returns absent only after checking the draft collection' {
         $getJson={ param($Path) if ($Path.Contains('/tags/')) { return $null }; return ,@(@{tag_name='v9.0.0';id=9L;draft=$true}) }
         Get-SharedReleaseByTag -Repository 'clcdpc/clc-deployment' -Tag 'v0.1.0-beta.1' -GetJson $getJson | Should -BeNullOrEmpty
     }
-    It 'continues collection lookup past a full unrelated page' {
+    It 'scans <Total> releases with the requested draft at <MatchId>' -ForEach @(
+        @{Total=0;MatchId=0;Pages=1}, @{Total=100;MatchId=0;Pages=2},
+        @{Total=1000;MatchId=0;Pages=11}, @{Total=1234;MatchId=1175;Pages=12}, @{Total=1234;MatchId=0;Pages=13}
+    ) {
+        $script:pages=0
+        $getJson={
+            param($Path,$token)
+            if ($Path.Contains('/tags/')) { return $null }
+            $script:pages++
+            $Path | Should -BeExactly ("/repos/example/app/releases?per_page=100&page="+$script:pages)
+            $token.CanBeCanceled | Should -BeTrue
+            return ,@(for ($id=1+100*($script:pages-1); $id -le [Math]::Min($Total,100*$script:pages); $id++) {
+                $name=if ($id -eq $MatchId) {'v1'} else {'V1'}
+                @{id=$id;tag_name=$name;draft=$true}
+            })
+        }
+        $result=Get-SharedReleaseByTag example/app v1 $getJson
+        if ($MatchId) { $result.id | Should -Be $MatchId; $result.draft | Should -BeTrue }
+        else { $result | Should -BeNullOrEmpty }
+        $script:pages | Should -Be $Pages
+    }
+    It 'fails closed on <Case> during release enumeration' -ForEach @(
+        @{Case='missing page';Message='*bounded GitHub releases array*'},
+        @{Case='object';Message='*bounded GitHub releases array*'}, @{Case='oversized';Message='*bounded GitHub releases array*'},
+        @{Case='invalid item';Message='*Malformed GitHub release*'}, @{Case='missing tag';Message='*Malformed GitHub release*'},
+        @{Case='invalid ID';Message='*Malformed GitHub release*'}, @{Case='duplicate tag';Message='*Multiple GitHub releases*'},
+        @{Case='duplicate ID';Message='*pagination repeated*'}, @{Case='overlap';Message='*pagination repeated*'},
+        @{Case='repeated page';Message='*pagination repeated*'}, @{Case='cycle';Message='*pagination repeated*'},
+        @{Case='API error';Message='*fixture API failure*'}
+    ) {
+        $first=@(1..100 | ForEach-Object { @{id=$_;tag_name="other-$_"} })
         $getJson={
             param($Path)
             if ($Path.Contains('/tags/')) { return $null }
-            if ($Path.EndsWith('page=1')) { return ,@(1..100 | ForEach-Object { @{id=$_;tag_name=('v9.0.'+$_);draft=$true} }) }
-            return ,@(@{id=142L;tag_name='v0.1.0-beta.1';draft=$true})
+            if ($Path.EndsWith('page=1')) { return ,$first }
+            switch ($Case) {
+                'missing page' {return $null}
+                object {return @{}}
+                oversized {return ,(@($first[0])*101)}
+                'invalid item' {return ,@(42)}
+                'missing tag' {return ,@(@{id=101})}
+                'invalid ID' {return ,@(@{id='101';tag_name='v1'})}
+                'duplicate tag' {return ,@(@{id=101;tag_name='v1'},@{id=102;tag_name='v1'})}
+                'duplicate ID' {return ,@(@{id=101;tag_name='v1'},@{id=101;tag_name='v2'})}
+                overlap {return ,@($first[75],@{id=101;tag_name='v1'})}
+                'repeated page' {return ,$first}
+                cycle {
+                    if ($Path.EndsWith('page=2')) {return ,@(101..200 | ForEach-Object { @{id=$_;tag_name="other-$_"} })}
+                    return ,$first
+                }
+                'API error' {throw 'fixture API failure'}
+            }
         }
-        (Get-SharedReleaseByTag -Repository 'clcdpc/clc-deployment' -Tag 'v0.1.0-beta.1' -GetJson $getJson).id | Should -Be 142
+        { Get-SharedReleaseByTag example/app v1 $getJson } | Should -Throw $Message
+    }
+    It 'rejects an empty page observed after the lookup deadline' {
+        $getJson={
+            param($path,$token)
+            if ($path.Contains('/tags/')) { return $null }
+            $null=$token.WaitHandle.WaitOne(3000)
+            return ,@()
+        }
+        { Get-SharedReleaseByTag example/app v1 $getJson -Timeout ([TimeSpan]::FromMilliseconds(100)) } | Should -Throw '*lookup deadline exceeded*'
+    }
+}
+
+Context 'Canonical toolkit release asset names' {
+    BeforeEach {
+        $identity=@{tag='v1.0.0';sourceCommit=$script:sourceCommit;prerelease=$false}
+        $expected=@('Clc.Deployment-1.0.0.zip','Clc.Deployment.AspNetCore.1.0.0.nupkg','release-manifest.json') | ForEach-Object {
+            @{name=$_;length=8;sha256=('a'*64)}
+        }
+        $release=@{tag_name=$identity.tag;target_commitish=$identity.sourceCommit;draft=$false;prerelease=$false
+            assets=@($expected | ForEach-Object { @{name=$_.name;size=$_.length} })}
+        $hash={ 'a'*64 }
+    }
+    It 'accepts all three canonical names and identifies only the missing draft asset' {
+        @(Assert-SharedReleaseGitHubAssets $release $identity $expected $hash).Count | Should -Be 0
+        $release.draft=$true
+        $release.assets=$release.assets[1..2]
+        (Assert-SharedReleaseGitHubAssets $release $identity $expected $hash -AllowMissing).name | Should -BeExactly 'Clc.Deployment-1.0.0.zip'
+    }
+    It 'rejects <Case> with matching toolkit bytes' -ForEach @(
+        @{Case='miscased expected ZIP'}, @{Case='miscased observed package'}, @{Case='unexpected manifest'},
+        @{Case='duplicate expected'}, @{Case='duplicate observed'}
+    ) {
+        switch ($Case) {
+            'miscased expected ZIP' {$expected[0].name=$expected[0].name.ToLowerInvariant()}
+            'miscased observed package' {$release.assets[1].name=$expected[1].name.ToLowerInvariant()}
+            'unexpected manifest' {$release.assets[2].name='manifest.json'}
+            'duplicate expected' {$extra=$expected[0].Clone(); $extra.name=$extra.name.ToLowerInvariant(); $expected+=@($extra)}
+            'duplicate observed' {$extra=$release.assets[0].Clone(); $extra.name=$extra.name.ToLowerInvariant(); $release.assets+=@($extra)}
+        }
+        $unexpectedHash={ throw 'Unexpected download.' }
+        { Assert-SharedReleaseGitHubAssets $release $identity $expected $unexpectedHash -AllowMissing } | Should -Throw '*asset name*'
     }
 }
 

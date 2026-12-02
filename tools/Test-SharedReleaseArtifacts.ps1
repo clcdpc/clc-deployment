@@ -44,14 +44,15 @@ if ($manifest.companion.nuGetContentHashSha512 -isnot [string] -or $manifest.com
 
 $expectedToolkitFile='Clc.Deployment-'+$version+'.zip'
 $expectedPackageFile='Clc.Deployment.AspNetCore.'+$version+'.nupkg'
-if ($manifest.toolkit.file -cne $expectedToolkitFile -or $manifest.companion.file -cne $expectedPackageFile) { throw 'Release artifact filenames differ from the shared version.' }
+if (-not [string]::Equals($manifest.toolkit.file,$expectedToolkitFile,[StringComparison]::Ordinal) -or
+    -not [string]::Equals($manifest.companion.file,$expectedPackageFile,[StringComparison]::Ordinal)) { throw 'Release artifact filenames differ from the shared version.' }
 $expectedFiles=[string[]]@($expectedToolkitFile,$expectedPackageFile,'release-manifest.json')
 [Array]::Sort($expectedFiles,[StringComparer]::Ordinal)
 $actualFiles=[string[]]@((Get-ChildItem -LiteralPath $bundle -File -Force | ForEach-Object { $_.Name }))
 [Array]::Sort($actualFiles,[StringComparer]::Ordinal)
 if ($actualFiles.Count -ne $expectedFiles.Count) { throw 'Release bundle contains missing or unexpected files.' }
 for ($index=0; $index -lt $expectedFiles.Count; $index++) {
-    if ($actualFiles[$index] -cne $expectedFiles[$index]) { throw 'Release bundle contains missing or unexpected files.' }
+    if (-not [string]::Equals($actualFiles[$index],$expectedFiles[$index],[StringComparison]::Ordinal)) { throw 'Release bundle contains missing or unexpected files.' }
 }
 
 $toolkitPath=Join-Path $bundle $expectedToolkitFile
