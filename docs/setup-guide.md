@@ -42,6 +42,8 @@ On `Keys`, grant the pool account Modify on **this folder, subfolders and files*
 
 Existing administrator-provisioned keys need effective Read. Protected files can grant it directly or through a group, and List folder on the parent supplies Read attributes.
 
+Keep write grants on `Deployment\deployment.lock` limited to Administrators and SYSTEM. The elevated account running the toolkit can also own its existing lock file.
+
 If preflight reports `Clc.KeyStoreAccess`, inspect the named location in Advanced Security Settings. Check the owner, Effective Access for the configured pool account, deny entries and the **Applies to** scope on its parent. Correct the specific entry or inheritance scope and rerun host validation. Keep writable trustees limited to Administrators, SYSTEM, the runtime account and applicable Creator Owner entries. Preserve existing key material.
 
 ## 4. Validate and deploy

@@ -1,9 +1,9 @@
 BeforeAll {
     . "$PSScriptRoot/Support.ps1"
 
-    function New-WorkerDescriptor([string]$Aces) {
+    function New-WorkerDescriptor([string]$Aces,[string]$Owner='SY') {
         # Model an administrator-provisioned object without changing the workstation's owners.
-        $raw=[Security.AccessControl.RawSecurityDescriptor]::new("O:SYG:SYD:P$Aces")
+        $raw=[Security.AccessControl.RawSecurityDescriptor]::new("O:${Owner}G:SYD:P$Aces")
         $bytes=[byte[]]::new($raw.BinaryLength)
         $raw.GetBinaryForm($bytes,0)
         return @{ownerSid=$raw.Owner.Value;dacl=$raw.DiscretionaryAcl;bytes=$bytes;sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))}
@@ -77,7 +77,7 @@ Describe 'Runtime filesystem policy with Windows Authz and modeled IIS worker gr
         { & (Get-Module Clc.Deployment) { param($p,$f,$c) Get-ClcTreeInventory $p $f -HostContext $c } $root $files $context } |
             Should -Throw -ErrorId 'Clc.HostPreflightFailed*'
     }
-    It 'rejects worker control at <_> with the configured pool groups' -ForEach @('ProgramData','VolumeRoot','Lock') {
+    It 'rejects worker control at <_> with the configured pool groups' -ForEach @('ProgramData','VolumeRoot') {
         $layout=@{root='C:\ProgramData\clc-probe';programData='C:\ProgramData';deployment='Deployment';inbox='Inbox';application='Application';config='config'
             keys='Keys';logs='Logs';hostRecord='host.json';state='state.json';lock=(Join-Path $TestDrive 'deployment.lock')}
         Mock Assert-ClcRuntimeAccess -ModuleName Clc.Deployment {}
@@ -86,14 +86,39 @@ Describe 'Runtime filesystem policy with Windows Authz and modeled IIS worker gr
         $blocked=switch ($_) {
             ProgramData { $layout.programData }
             VolumeRoot { 'C:\' }
-            Lock { [IO.File]::WriteAllBytes($layout.lock,[byte[]]@()); $layout.lock }
         }
-        $right=if ($_ -eq 'Lock') { '0x2' } else { '0x40' }
-        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;;$right;;;$pool)"
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;;0x40;;;$pool)"
         $safe=New-WorkerDescriptor '(A;;FR;;;WD)'
         Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment -ParameterFilter { $Path -ne $blocked } { $safe }
         { Invoke-TestPrivate Assert-ClcHostDirectoryAccess @($layout,$sid,$batch) } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'
         Invoke-TestPrivate Assert-ClcHostDirectoryAccess @($layout,$sid,@('S-1-5-6'))
+    }
+    It 'accepts an elevated runner-owned lock and refuses unapproved owners and write grants' {
+        $layout=@{root=$TestDrive;programData=$null;deployment='Deployment';inbox='Inbox';application='Application';config='config'
+            keys='Keys';logs='Logs';hostRecord='host.json';state='state.json';lock=(Join-Path $TestDrive 'deployment.lock')}
+        [IO.File]::WriteAllBytes($layout.lock,[byte[]]@())
+        Mock Assert-ClcRuntimeAccess -ModuleName Clc.Deployment {}
+        Mock Assert-ClcApplicationAcl -ModuleName Clc.Deployment {}
+        Mock Assert-ClcSafeDescendants -ModuleName Clc.Deployment {}
+        Mock Get-ClcEffectiveAccess -ModuleName Clc.Deployment { 0 }
+        $worker='S-1-5-21-1-2-3-42'
+        $unapproved='S-1-5-21-1-2-3-43'
+        $grants='(A;;FA;;;SY)(A;;FA;;;BA)'
+        foreach ($owner in @($sid,'SY','BA')) {
+            $global:ClcWorkerSecurity=New-WorkerDescriptor $grants $owner
+            Invoke-TestPrivate Assert-ClcHostDirectoryAccess @($layout,$worker,$batch)
+        }
+        Should -Invoke Get-ClcEffectiveAccess -ModuleName Clc.Deployment -Times 3 -Exactly -ParameterFilter {
+            $Sid -eq 'S-1-5-21-1-2-3-42' -and $WorkerGroups -contains 'S-1-5-32-568'
+        }
+        $global:ClcWorkerSecurity=New-WorkerDescriptor $grants $unapproved
+        { Invoke-TestPrivate Assert-ClcHostDirectoryAccess @($layout,$worker,$batch) } |
+            Should -Throw -ErrorId 'Clc.RuntimeAccess*' -ExpectedMessage '*deployment.lock*'
+        foreach ($writer in @($unapproved,$pool)) {
+            $global:ClcWorkerSecurity=New-WorkerDescriptor "$grants(A;;0x2;;;$writer)" $sid
+            { Invoke-TestPrivate Assert-ClcHostDirectoryAccess @($layout,$worker,$batch) } |
+                Should -Throw -ErrorId 'Clc.RuntimeAccess*' -ExpectedMessage '*deployment.lock*'
+        }
     }
     It 'reuses a successful ACL decision only for the same descriptor and policy' {
         $cache=[Collections.Generic.HashSet[string]]::new()

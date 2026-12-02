@@ -255,11 +255,12 @@ function Assert-ClcHostDirectoryAccess {
     }
     if (Test-ClcStorageEntry $Layout.lock) {
         Assert-ClcStoragePath $Layout.lock
-        # Windows assigns the lock's creator as owner when the runner first opens it.
-        $lockAcl=Get-ClcSecurityObservation $Layout.lock
-        $lockAccess=Get-ClcEffectiveAccess $lockAcl.bytes $RuntimeSid $WorkerGroups
-        if (($lockAccess -band $script:ClcMutationMask) -ne 0 -or $lockAcl.ownerSid -ceq $RuntimeSid) {
-            Stop-ClcError Clc.RuntimeAccess 'Remove worker write and control access from deployment.lock.'
+        # A lock created by the elevated runner can have that account as its owner.
+        $owners=$script:ClcAdministrators+@((Get-ClcCallerSid))
+        try {
+            $null=Assert-ClcAccess $Layout.lock $owners $script:ClcAdministrators $RuntimeSid $WorkerGroups -Cache $cache
+        } catch {
+            Stop-ClcError Clc.RuntimeAccess 'Verify the owner, approved writers and IIS worker access on deployment.lock.'
         }
     }
     Assert-ClcApplicationAcl $Layout.application $RuntimeSid $WorkerGroups

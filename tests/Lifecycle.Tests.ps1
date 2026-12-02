@@ -731,6 +731,29 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $fixture.operations.Count | Should -Be 0
     }
 
+    It 'uses refreshed wildcard addresses at startup and commissioning' {
+        $fixture.probedStartup=$false
+        Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment {
+            $fixture=$global:ClcTestLifecycle
+            if ($fixture.probedStartup) { [ipaddress]'127.0.0.3' }
+            elseif ($fixture.operations -contains 'StopPool') { [ipaddress]'127.0.0.2' }
+            else { [ipaddress]::Loopback }
+        }
+        Mock Invoke-ClcReadinessRequests -ModuleName Clc.Deployment {
+            $fixture=$global:ClcTestLifecycle
+            $expected=if ($fixture.probedStartup) { [ipaddress]'127.0.0.3' } else { [ipaddress]'127.0.0.2' }
+            $body=$fixture.responses['v1-0-0-dev-1']
+            foreach ($addresses in $Endpoints.Values) {
+                if ($addresses.Count -ne 1 -or -not $addresses[0].Equals($expected)) { throw 'Expected the refreshed wildcard address.' }
+                @{Accepted=$true;Status='';Bytes=[Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json))}
+            }
+            $fixture.probedStartup=$true
+        }
+        $deploy=New-LifecycleRelease $fixture 1
+        (Invoke-ClcIisDeployment @deploy).readiness.verified | Should -Be 2
+        Should -Invoke Invoke-ClcReadinessRequests -ModuleName Clc.Deployment -Times 2 -Exactly
+    }
+
     It 'retains a pending attempt when an otherwise valid binding drifts during activation' {
         Mock Invoke-ClcReadinessRequests -ModuleName Clc.Deployment {
             $global:ClcTestLifecycle.site.Bindings[1].EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,8443)

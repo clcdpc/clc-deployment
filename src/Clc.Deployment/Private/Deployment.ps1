@@ -42,6 +42,7 @@ function Assert-ClcEffectContext {
         $current=Read-ClcStream $file.stream 4194304 ([Diagnostics.Stopwatch]::StartNew()) -Seconds 30
         if ($current.sha256 -cne $file.sha256) { Stop-ClcError Clc.ConfigurationInvalid 'External application configuration changed during the attempt.' }
     } finally { $file.stream.Position=0 }
+    $Context.bindings=$bindings
 }
 
 function Assert-ClcQuiescent {
