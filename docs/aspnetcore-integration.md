@@ -6,7 +6,7 @@ The consuming application still owns external configuration loading and semantic
 
 ## Application integration
 
-Keep the four `Clc.*` assembly metadata values in the application build. Use the consuming assembly explicitly in both early validation and normal startup:
+Supply exactly one value for each of the four `Clc.*` release identity fields. Unrelated assembly metadata keys may repeat. Use the consuming assembly explicitly in both early validation and normal startup:
 
 ```csharp
 const string applicationId = "example-app";
@@ -25,7 +25,7 @@ if (ClcDeploymentValidator.TryRun(args, validationOptions, Console.Out, out var 
 }
 ```
 
-Place this block before `WebApplication.CreateBuilder`, logging setup, and hosted-service registration. The callback receives only the three parsed values and returns the application's validated configuration revision (1–64 characters). The application-supplied `keyStoreCompatibilityId` keeps its existing version-1 grammar and 1–128-character bound. Use `DeploymentValidationException` with a version-1 error code for known safe failures; unexpected exception messages are discarded by the package.
+Place this block before `WebApplication.CreateBuilder`, logging setup, and hosted-service registration. Both path arguments must contain a non-whitespace character and fit within 4096 characters. The callback receives only the three parsed values and returns the application's validated configuration revision (1–64 characters). The application-supplied `keyStoreCompatibilityId` keeps its existing version-1 grammar and 1–128-character bound. Use `DeploymentValidationException` with a version-1 error code for known safe failures; unexpected exception messages are discarded by the package.
 
 For readiness, create a `DeploymentReadinessGate`, register `UseClcDeploymentReadiness` before HTTPS redirection and authentication, and call `MarkReady()` only after the app's required startup checks complete. ASP.NET Core host-start and host-stopping state also gate the response. The middleware emits the seven-field version-1 JSON response with `application/json`, `Cache-Control: no-store`, and status 200 or 503. It short-circuits before later authentication, redirect, and cookie middleware.
 
