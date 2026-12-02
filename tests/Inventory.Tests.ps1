@@ -50,4 +50,62 @@ Describe 'Ordinal streamed inventory identity' {
             } finally { $stream.Dispose() }
         }
     }
+    It 'hashes <Size> binary bytes in reads of up to <Chunk> bytes' -ForEach @(
+        # CRC-32 values from zlib.crc32 over the repeating byte sequence 0..255.
+        @{Size=0; Chunk=65536; Crc='00000000'}, @{Size=1; Chunk=65536; Crc='d202ef8d'},
+        @{Size=256; Chunk=65536; Crc='29058c73'}, @{Size=65536; Chunk=65536; Crc='b11de6a1'},
+        @{Size=131089; Chunk=65536; Crc='95c0f45c'}, @{Size=131089; Chunk=997; Crc='95c0f45c'}
+    ) {
+        if ($null -eq ('Clc.Test.ShortReadStream' -as [type])) {
+            Add-Type -TypeDefinition @'
+namespace Clc.Test {
+    public sealed class ShortReadStream : System.IO.MemoryStream {
+        private readonly int chunk;
+        public ShortReadStream(byte[] bytes, int chunk) : base(bytes) { this.chunk = chunk; }
+        public override int Read(byte[] buffer, int offset, int count) =>
+            base.Read(buffer, offset, System.Math.Min(count, chunk));
+    }
+}
+'@
+        }
+        $bytes = [byte[]]::new($Size)
+        $pattern = [byte[]](0..255)
+        for ($i = 0; $i -lt $Size; $i += $pattern.Length) {
+            [Array]::Copy($pattern,0,$bytes,$i,[Math]::Min($pattern.Length,$Size-$i))
+        }
+        $stream = [Clc.Test.ShortReadStream]::new($bytes,$Chunk)
+        try {
+            foreach ($capture in @($false,$true)) {
+                $stream.Position = 0
+                $digest = & (Get-Module Clc.Deployment) {
+                    param($Source,$Capture)
+                    Read-ClcZipPayload $Source $Source.Length ([Diagnostics.Stopwatch]::StartNew()) -Capture:$Capture
+                } $stream $capture
+                $digest.crc | Should -BeOfType ([uint32])
+                $digest.crc.ToString('x8') | Should -BeExactly $Crc
+                $digest.length | Should -Be $Size
+                $digest.sha256 | Should -BeExactly ([Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes)))
+                if ($capture) {
+                    ($digest.bytes -is [byte[]]) | Should -BeTrue
+                    [Linq.Enumerable]::SequenceEqual[byte]($bytes,$digest.bytes) | Should -BeTrue
+                } else {
+                    ($null -eq $digest.bytes) | Should -BeTrue
+                }
+            }
+        } finally { $stream.Dispose() }
+    }
+    It 'rejects a ZIP payload when its deadline has expired, including at EOF' {
+        & (Get-Module Clc.Deployment) {
+            $seconds = $script:ClcLimits.Seconds
+            try {
+                $script:ClcLimits.Seconds = 0
+                foreach ($size in @(0,1)) {
+                    $stream = [IO.MemoryStream]::new([byte[]]::new($size))
+                    try {
+                        { Read-ClcZipPayload $stream $size ([Diagnostics.Stopwatch]::StartNew()) } | Should -Throw -ErrorId 'Clc.UnsafeArchive*'
+                    } finally { $stream.Dispose() }
+                }
+            } finally { $script:ClcLimits.Seconds = $seconds }
+        }
+    }
 }

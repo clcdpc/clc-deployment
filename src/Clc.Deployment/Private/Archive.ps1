@@ -33,13 +33,31 @@ namespace Clc.Foundation {
 }
 '@
 }
-$script:ClcCrcTable = [uint32[]]::new(256)
-for ($i = 0; $i -lt 256; $i++) {
-    $crc = [uint32] $i
-    for ($bit = 0; $bit -lt 8; $bit++) {
-        if ($crc -band 1) { $crc = ($crc -shr 1) -bxor [uint32]3988292384 } else { $crc = $crc -shr 1 }
+if ($null -eq ('Clc.Foundation.ZipCrc32' -as [type])) {
+    Add-Type -TypeDefinition @'
+namespace Clc.Foundation {
+    public static class ZipCrc32 {
+        private static readonly uint[] Table = BuildTable();
+
+        private static uint[] BuildTable() {
+            var table = new uint[256];
+            for (uint i = 0; i < table.Length; i++) {
+                uint crc = i;
+                for (int bit = 0; bit < 8; bit++)
+                    crc = (crc & 1) == 0 ? crc >> 1 : (crc >> 1) ^ 0xEDB88320u;
+                table[i] = crc;
+            }
+            return table;
+        }
+
+        public static uint Update(uint crc, byte[] buffer, int count) {
+            for (int i = 0; i < count; i++)
+                crc = (crc >> 8) ^ Table[(crc ^ buffer[i]) & 0xFF];
+            return crc;
+        }
     }
-    $script:ClcCrcTable[$i] = $crc
+}
+'@
 }
 
 function Read-ClcExactBytes {
@@ -190,7 +208,7 @@ function Read-ClcZipPayload {
             $length += $read
             if ($length -gt $Limit) { Stop-ClcError Clc.UnsafeArchive }
             $hash.AppendData($buffer,0,$read)
-            for ($i = 0; $i -lt $read; $i++) { $crc = ($crc -shr 8) -bxor $script:ClcCrcTable[($crc -bxor $buffer[$i]) -band 255] }
+            $crc = [Clc.Foundation.ZipCrc32]::Update($crc,$buffer,$read)
             if ($Capture) { $memory.Write($buffer,0,$read) }
         }
         Assert-ClcDeadline $Clock
