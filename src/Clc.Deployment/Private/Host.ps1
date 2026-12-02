@@ -167,8 +167,41 @@ function Assert-ClcApplicationAcl {
     if ($rules.Count -eq 0) { Stop-ClcError Clc.RuntimeAccess 'Grant the service account inherited Read and Execute on Application.' }
 }
 
+function Assert-ClcKeyAccess {
+    param([string] $Path,[string] $RuntimeSid,[ValidateSet('Root','Directory','File')][string] $Kind,$Cache,[string[]] $WorkerGroups=@())
+    try {
+        $security=Get-ClcSecurityObservation $Path
+        $cacheKey="$Kind/$($security.sha256)"
+        if ($Cache.Contains($cacheKey)) { return }
+        # NTFS grants READ_ATTRIBUTES through LIST_DIRECTORY on the already checked parent.
+        $fileRead=0x120009 # FILE_GENERIC_READ without READ_ATTRIBUTES.
+        $required=switch ($Kind) {
+            Root      { 0x1301bf } # Modify, as provisioned.
+            Directory { 0x100023 } # Synchronize, traverse, list and add file.
+            File      { $fileRead }
+        }
+        $owners=$script:ClcAdministrators+@($RuntimeSid)
+        $null=Assert-ClcAccess $Path $owners ($owners+@('S-1-3-0')) @() -Security $security
+        $access=Get-ClcEffectiveAccess $security.bytes $RuntimeSid $WorkerGroups
+        if (($access -band $required) -ne $required) { Stop-ClcError Clc.RuntimeAccess }
+        if ($Kind -ne 'File') {
+            # The writer writes through its create handle. Later opens need rename and read access.
+            $child=[Clc.Host.Native]::InheritedFileDescriptor($security.bytes,$RuntimeSid)
+            $fileAccess=Get-ClcEffectiveAccess $child $RuntimeSid $WorkerGroups
+            if (($fileAccess -band $fileRead) -ne $fileRead -or
+                (($fileAccess -band 0x10000) -eq 0 -and ($access -band 0x40) -eq 0)) {
+                Stop-ClcError Clc.RuntimeAccess
+            }
+        }
+        $null=$Cache.Add($cacheKey)
+    } catch {
+        $location=if ($Kind -eq 'File') { 'file read access' } else { 'directory access and file inheritance for key creation and rename' }
+        Stop-ClcError Clc.KeyStoreAccess "Verify the owner, approved writers and runtime $location at '$Path'."
+    }
+}
+
 function Assert-ClcSafeDescendants {
-    param([string] $Root,[string] $ConfigRuntimeSid,[Diagnostics.Stopwatch] $Clock=$null)
+    param([string] $Root,[string] $ConfigRuntimeSid,[Diagnostics.Stopwatch] $Clock=$null,[string] $KeyRuntimeSid,[string[]] $WorkerGroups=@())
     if ($null -eq $Clock) { $Clock=[Diagnostics.Stopwatch]::StartNew() }
     $directoryHandles=[Collections.Generic.List[IDisposable]]::new()
     try {
@@ -176,6 +209,7 @@ function Assert-ClcSafeDescendants {
         $queue=[Collections.Generic.Queue[object]]::new(); $queue.Enqueue($rootFacts)
         $count=0
         $aclCache=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        if ($KeyRuntimeSid) { Assert-ClcKeyAccess $Root $KeyRuntimeSid Root $aclCache $WorkerGroups }
         while ($queue.Count -gt 0) {
             $parent=$queue.Dequeue()
             foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($parent.CanonicalPath)) {
@@ -187,6 +221,10 @@ function Assert-ClcSafeDescendants {
                     if ($ConfigRuntimeSid) {
                         $null=Assert-ClcAccess $path $script:ClcAdministrators $script:ClcAdministrators @() @($ConfigRuntimeSid) -Cache $aclCache
                     }
+                    if ($KeyRuntimeSid) {
+                        $kind=if ($directory) { 'Directory' } else { 'File' }
+                        Assert-ClcKeyAccess $path $KeyRuntimeSid $kind $aclCache $WorkerGroups
+                    }
                     if ($directory) { $queue.Enqueue($facts); foreach ($handle in $handles) { $directoryHandles.Add($handle) }; $handles.Clear() }
                 } finally { foreach ($handle in $handles) { $handle.Dispose() } }
             }
@@ -196,7 +234,7 @@ function Assert-ClcSafeDescendants {
 }
 
 function Assert-ClcHostDirectoryAccess {
-    param($Layout,[string] $RuntimeSid)
+    param($Layout,[string] $RuntimeSid,[string[]] $WorkerGroups)
     foreach ($path in @($Layout.root,$Layout.deployment,$Layout.inbox)) {
         Assert-ClcRuntimeAccess $path $RuntimeSid Protected
     }
@@ -204,9 +242,9 @@ function Assert-ClcHostDirectoryAccess {
     foreach ($path in @((Join-Path $Layout.root 'Config'),$Layout.config)) {
         Assert-ClcRuntimeAccess $path $RuntimeSid Read
     }
-    foreach ($path in @($Layout.keys,$Layout.logs)) { Assert-ClcRuntimeAccess $path $RuntimeSid Write }
+    Assert-ClcRuntimeAccess $Layout.logs $RuntimeSid Write
     Assert-ClcSafeDescendants (Join-Path $Layout.root 'Config') -ConfigRuntimeSid $RuntimeSid
-    Assert-ClcSafeDescendants $Layout.keys
+    Assert-ClcSafeDescendants $Layout.keys -KeyRuntimeSid $RuntimeSid -WorkerGroups $WorkerGroups
     $cursor=$Layout.programData
     while ($cursor) {
         $acl=Get-ClcSecurityObservation $cursor
@@ -247,11 +285,13 @@ function Open-ClcHostContext {
         $runtime=Get-ClcHostingRuntime $manager
         $findings=[Collections.Generic.List[object]]::new()
         $sid=$null
+        $workerGroups=@()
         try {
             if ($resources.pool.ProcessModel.IdentityType.ToString() -cne 'SpecificUser') { Stop-ClcError Clc.RuntimeIdentity 'Configure the expected service account on the dedicated pool in IIS Manager.' }
             $sid=Resolve-ClcRuntimeSid $ExpectedRuntimeAccount
             if ((Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne $sid) { Stop-ClcError Clc.RuntimeIdentity 'The pool identity must resolve to the expected service account.' }
             Assert-ClcRuntimeIdentity $sid
+            $workerGroups=@(Get-ClcIisWorkerGroups $resources.pool)
         } catch { $findings.Add(@{code='Clc.RuntimeIdentity';message='Configure the expected distinct nonadministrator service account in IIS Manager and verify account resolution.'}); $sid=$null }
         $bindings=Get-ClcIisBindingSnapshot $manager $resources.site
         foreach ($finding in $bindings.findings) { $findings.Add($finding) }
@@ -265,8 +305,12 @@ function Open-ClcHostContext {
                 $findings.Add(@{code='Clc.ConfigurationInvalid';message='Provision a nonempty external configuration file of at most 4 MiB.'})
             }
             if ($null -ne $sid) {
-                try { Assert-ClcHostDirectoryAccess $layout $sid }
-                catch { $findings.Add(@{code='Clc.RuntimeAccess';message='Verify inherited runtime Read and Execute on Application and Config, Modify on Keys and Logs, and write isolation for the remaining directories.'}) }
+                try { Assert-ClcHostDirectoryAccess $layout $sid $workerGroups }
+                catch {
+                    $finding=Get-ClcSafeFinding $_
+                    if ($finding.code -ceq 'Clc.KeyStoreAccess') { $findings.Add($finding) }
+                    else { $findings.Add(@{code='Clc.RuntimeAccess';message='Verify inherited runtime Read and Execute on Application and Config, Modify on Keys and Logs, and write isolation for the remaining directories.'}) }
+                }
             }
         }
 
@@ -274,7 +318,7 @@ function Open-ClcHostContext {
             $findings.Add(@{code='Clc.IisEnvironment';message='Set the expected ASP.NET Core environment on the dedicated pool. Remove conflicting .NET environment overrides.'})
         }
         $iis=Get-ClcIisState $manager $resources
-        $context=@{bindings=$bindings;readiness=$null;target=$target;layout=$layout;siteId=$target.siteId;runtimeSid=$sid;dotnet=$runtime;environment=$RuntimeEnvironment;
+        $context=@{bindings=$bindings;readiness=$null;target=$target;layout=$layout;siteId=$target.siteId;runtimeSid=$sid;workerGroups=$workerGroups;dotnet=$runtime;environment=$RuntimeEnvironment;
             ignoreLiveWebConfig=[bool]$Recovery;iis=$iis;state=$state;findings=$findings.ToArray()}
         Assert-ClcHostState $context -Recovery:$Recovery
         return $context
