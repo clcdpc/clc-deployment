@@ -724,7 +724,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $next=New-LifecycleRelease $fixture 2 -ExtraPath 'static/new/two.txt'
         $fixture.operations.Clear()
         Mock Assert-ClcInheritedAccess -ModuleName Clc.Deployment -ParameterFilter { $Role -eq 'NewDirectory' -and $Path -like '*\Application\static' } {
-            Stop-ClcError Clc.RuntimeAccess
+            throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new('Synthetic inherited access denial.'),'Clc.RuntimeAccess','InvalidData',$null)
         }
         { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'
         (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
