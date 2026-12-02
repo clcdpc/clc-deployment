@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <UseAppHost>false</UseAppHost>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="Clc.ApplicationId" Value="$(ClcApplicationId)" />
+    <AssemblyMetadata Include="Clc.ReleaseId" Value="$(ClcReleaseId)" />
+    <AssemblyMetadata Include="Clc.SourceCommit" Value="$(ClcSourceCommit)" />
+    <AssemblyMetadata Include="Clc.IdentityKind" Value="Release" />
+  </ItemGroup>
+</Project>

@@ -5,6 +5,7 @@ using System;
 using System.IO;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
@@ -69,11 +70,50 @@ namespace Clc.Host {
         private static extern bool AuthzInitializeContextFromSid(uint flags, byte[] sid, IntPtr rm, IntPtr expires, Luid id, IntPtr args, out IntPtr context);
         [DllImport("authz.dll", SetLastError=true)]
         private static extern bool AuthzInitializeContextFromToken(uint flags, IntPtr token, IntPtr rm, IntPtr expires, Luid id, IntPtr args, out IntPtr context);
+        [StructLayout(LayoutKind.Sequential)] private struct SingleTokenGroup { public uint Count; public IntPtr Sid; public uint Attributes; }
+        [DllImport("authz.dll", SetLastError=true)]
+        private static extern bool AuthzModifySids(IntPtr context, uint sidClass, ref uint operation, ref SingleTokenGroup group);
         [DllImport("authz.dll", SetLastError=true)]
         private static extern bool AuthzAccessCheck(uint flags, IntPtr context, ref Request request, IntPtr audit, byte[] sd, IntPtr optional, uint count, ref Reply reply, IntPtr results);
         [DllImport("authz.dll")] private static extern bool AuthzFreeContext(IntPtr context);
         [DllImport("authz.dll")] private static extern bool AuthzFreeResourceManager(IntPtr rm);
-        private static uint Access(byte[] sd, string sid, bool current) {
+        [StructLayout(LayoutKind.Sequential)] private struct GenericMapping { public uint Read, Write, Execute, All; }
+        [DllImport("advapi32.dll", SetLastError=true)]
+        private static extern bool CreatePrivateObjectSecurityEx(byte[] parent, byte[] creator, out IntPtr child,
+            IntPtr type, bool container, uint flags, IntPtr token, ref GenericMapping mapping);
+        [DllImport("advapi32.dll")] private static extern bool DestroyPrivateObjectSecurity(ref IntPtr descriptor);
+        [DllImport("advapi32.dll")] private static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
+
+        public static byte[] InheritedFileDescriptor(byte[] parent, string runtimeSid) {
+            // The creator and its primary group both match the runtime identity for this access check.
+            // An empty explicit DACL requires the parent to supply the grants, even on an empty key ring.
+            var sid=new SecurityIdentifier(runtimeSid);
+            var creator=new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent, sid, sid, null, new RawAcl(2,0));
+            var bytes=new byte[creator.BinaryLength];
+            creator.GetBinaryForm(bytes,0);
+            var mapping=new GenericMapping { Read=0x120089, Write=0x120116, Execute=0x1200a0, All=0x1f01ff };
+            // SEF_DACL_AUTO_INHERIT | SEF_AVOID_PRIVILEGE_CHECK | SEF_AVOID_OWNER_CHECK (in-memory only).
+            if (!CreatePrivateObjectSecurityEx(parent,bytes,out var child,IntPtr.Zero,false,0x19,IntPtr.Zero,ref mapping)) throw Failure();
+            try {
+                var descriptor=new byte[GetSecurityDescriptorLength(child)];
+                Marshal.Copy(child,descriptor,0,descriptor.Length);
+                return descriptor;
+            } finally { DestroyPrivateObjectSecurity(ref child); }
+        }
+
+        private static void SetContextGroup(IntPtr context, string group, bool enabled) {
+            var groupSid=new SecurityIdentifier(group);
+            var bytes=new byte[groupSid.BinaryLength];
+            groupSid.GetBinaryForm(bytes,0);
+            var pinned=GCHandle.Alloc(bytes,GCHandleType.Pinned);
+            try {
+                var entry=new SingleTokenGroup { Count=1, Sid=pinned.AddrOfPinnedObject(), Attributes=enabled ? 4u : 0u }; // SE_GROUP_ENABLED
+                uint replace=4; // AUTHZ_SID_OPERATION_REPLACE also adds a missing SID.
+                if (!AuthzModifySids(context,2,ref replace,ref entry)) throw Failure(); // AuthzContextInfoGroupsSids
+            } finally { pinned.Free(); }
+        }
+
+        private static uint Access(byte[] sd, string sid, bool current, string[] workerGroups) {
             IntPtr rm=IntPtr.Zero, context=IntPtr.Zero, granted=IntPtr.Zero, error=IntPtr.Zero;
             using (var identity=WindowsIdentity.GetCurrent()) {
                 try {
@@ -84,6 +124,13 @@ namespace Clc.Host {
                         var user=new SecurityIdentifier(sid); byte[] data=new byte[user.BinaryLength]; user.GetBinaryForm(data,0);
                         // Require S4U group evidence. Never silently omit groups or downgrade to SID-only.
                         if (!AuthzInitializeContextFromSid(4,data,rm,IntPtr.Zero,new Luid(),IntPtr.Zero,out context)) throw Failure();
+                    }
+                    if (workerGroups.Length != 0) {
+                        // Discard membership specific to the observation logon. IIS uses Batch or Service.
+                        foreach (string logon in new[] { "S-1-5-2", "S-1-5-3", "S-1-5-4", "S-1-5-6", "S-1-5-14" }) {
+                            if (Array.IndexOf(workerGroups,logon)<0) SetContextGroup(context,logon,false);
+                        }
+                        foreach (string group in workerGroups) SetContextGroup(context,group,true);
                     }
                     granted=Marshal.AllocHGlobal(4); error=Marshal.AllocHGlobal(4);
                     Marshal.WriteInt32(granted,0); Marshal.WriteInt32(error,0);
@@ -101,8 +148,8 @@ namespace Clc.Host {
                 }
             }
         }
-        public static uint AccessBounded(byte[] sd, string sid, bool current) {
-            var task=Task.Run(()=>Access(sd,sid,current));
+        public static uint AccessBounded(byte[] sd, string sid, bool current, params string[] workerGroups) {
+            var task=Task.Run(()=>Access(sd,sid,current,workerGroups));
             if (!task.Wait(10000)) throw Failure();
             return task.GetAwaiter().GetResult();
         }

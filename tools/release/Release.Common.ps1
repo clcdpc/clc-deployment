@@ -9,8 +9,13 @@ $ErrorActionPreference='Stop'
 
 function Assert-ClcCompiledApplicationIdentity {
     param($Metadata,[string] $ApplicationId,[string] $ReleaseId,[string] $SourceCommit)
-    if ($Metadata['Clc.ApplicationId'] -cne $ApplicationId -or $Metadata['Clc.ReleaseId'] -cne $ReleaseId -or
-        $Metadata['Clc.SourceCommit'] -cne $SourceCommit -or $Metadata['Clc.IdentityKind'] -cne 'Release') { throw 'Compiled application identity differs from the tagged release.' }
+    if (-not [string]::Equals($Metadata['Clc.ApplicationId'], $ApplicationId, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($Metadata['Clc.ReleaseId'], $ReleaseId, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($Metadata['Clc.SourceCommit'], $SourceCommit, [StringComparison]::Ordinal) -or
+        $SourceCommit -ceq ('0' * 40) -or
+        -not [string]::Equals($Metadata['Clc.IdentityKind'], 'Release', [StringComparison]::Ordinal)) {
+        throw 'Compiled application identity differs from the tagged release.'
+    }
 }
 
 function Read-ClcConsumerConfiguration {
