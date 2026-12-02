@@ -15,7 +15,7 @@ function Restore-ClcIisDeployment {
     Assert-ClcPlatform
     $layout=Get-ClcHostLayout $ApplicationId
     $handles=[Collections.Generic.List[IDisposable]]::new()
-    $lock=$null; $recovering=$false; $iisEffects=$false
+    $lock=$null; $preparing=$false; $recovering=$false; $iisEffects=$false
     try {
         $target=Read-ClcLocalRecord $layout.hostRecord host
         if ($target.targetId -cne $TargetId -or $target.applicationId -cne $ApplicationId) { Stop-ClcError Clc.TargetMismatch 'Select the initialized application and deployment target.' }
@@ -27,7 +27,8 @@ function Restore-ClcIisDeployment {
             Stop-ClcError Clc.RecoveryUnavailable 'Select the unresolved attempt. Completed and already recovered attempts cannot be replayed.'
         }
         $paths=Get-ClcAttemptPaths $layout $AttemptId
-        $attempt=Read-ClcLocalRecord $paths.journal attempt
+        $journal=Read-ClcLocalRecord $paths.journal attempt
+        $attempt=if ($journal.phase -ceq 'PreparingRecovery') { $journal.deployment } else { $journal }
         $priorReference=if ($null -ne $context.state.current) {$context.state.current.release}
         if ($attempt.applicationId -cne $ApplicationId -or $attempt.targetId -cne $TargetId -or
             -not (Test-ClcSameReference $attempt.release $reference) -or
@@ -37,6 +38,17 @@ function Restore-ClcIisDeployment {
             Stop-ClcError Clc.RecoveryUnavailable 'The attempt and current state disagree or recovery already began. Preserve the evidence and reconcile manually.'
         }
         Assert-ClcHelperExited $attempt.helper
+        if ($journal.phase -ceq 'PreparingRecovery') { Assert-ClcHelperExited $journal.helper }
+        # Preparation itself needs durable journal space, even on a completely full deployment volume.
+        Assert-ClcFreeSpace (Get-ClcVolumeCapacity $layout.deployment) 0
+        if ($journal.phase -ceq 'PreparingRecovery') {
+            # Keep the previous request, including its last durable helper identity, before replacing it.
+            Write-ClcLocalRecord (Join-Path $paths.root ('prep-'+[guid]::NewGuid().ToString('N')+'.json')) $journal
+        }
+        $preparation=[ordered]@{schemaVersion=2;recordKind='attempt';phase='PreparingRecovery';deployment=$attempt;
+            helper=$null;startedUtc=(Get-ClcUtc);reason=$Reason;errorCode=$null}
+        Write-ClcLocalRecord $paths.journal $preparation -Replace
+        $preparing=$true
         $iis=$context.iis
         if ($iis.siteState -cnotin @('Started','Stopped') -or $iis.poolState -cnotin @('Started','Stopped') -or
             $iis.workerCount -gt 1 -or ($iis.poolState -ceq 'Stopped' -and $iis.workerCount -ne 0)) {
@@ -57,19 +69,24 @@ function Restore-ClcIisDeployment {
         } elseif ($mayHaveReplaced) {
             Stop-ClcError Clc.BackupInvalid 'Replacement may have begun and no verified backup is recorded. Preserve the attempt for manual reconciliation.'
         }
-        Assert-ClcEffectContext $context
-        Write-ClcLocalRecord $paths.beforeRecovery $attempt
-        $attempt.phase='Recovering'
-        $attempt.reason=$Reason
-        Write-ClcLocalRecord $paths.journal $attempt -Replace
-        $recovering=$true
         if ($null -ne $context.previous) {
             $source=if ($attempt.backupVerified) {$paths.backup} else {$layout.application}
-            $configuration=Invoke-ClcApplicationValidation $context $attempt $paths $context.previous $source
+            $configuration=Invoke-ClcApplicationValidation $context $preparation $paths $context.previous $source
             if ($configuration.keyStoreCompatibilityId -cne $context.state.current.keyStoreCompatibilityId) {
                 Stop-ClcError Clc.ConfigurationInvalid 'The previous release did not validate with the recorded persistent key compatibility identity.'
             }
         }
+        $restoreFiles=@(if ($mayHaveReplaced) { $priorFiles })
+        Assert-ClcReplacementCapacity $layout $restoreFiles -Recovery
+        Assert-ClcEffectContext $context
+        # Publishing this create-only record commits execution, even if the following journal write fails.
+        Write-ClcLocalRecord $paths.beforeRecovery $attempt
+        $preparing=$false
+        $attempt.phase='Recovering'
+        $attempt.reason=$Reason
+        $attempt.helper=$preparation.helper
+        Write-ClcLocalRecord $paths.journal $attempt -Replace
+        $recovering=$true
         $iisEffects=$true
         Stop-ClcApplication $context
         if ($mayHaveReplaced) {
@@ -99,6 +116,14 @@ function Restore-ClcIisDeployment {
             Stop-ClcFailedAttempt $_ $context $attempt $paths $iisEffects -PreserveJournal:$unknownState
         }
         $finding=Get-ClcSafeFinding $_
+        if ($preparing) {
+            try {
+                # A helper write can report an error on either side of its atomic rename.
+                $durable=Read-ClcLocalRecord $paths.journal attempt
+                $durable.errorCode=$finding.code
+                Write-ClcLocalRecord $paths.journal $durable -Replace
+            } catch { $finding.message+=' Could not record the preparation error. Preserve the journal and inspect the retained evidence.' }
+        }
         Stop-ClcError $finding.code $finding.message
     } finally {
         foreach ($handle in $handles) { $handle.Dispose() }

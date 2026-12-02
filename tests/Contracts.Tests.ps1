@@ -46,4 +46,26 @@ Describe 'Strict versioned host record contracts' {
         }
         { Invoke-TestRecord ([Text.Encoding]::UTF8.GetBytes(($record | ConvertTo-Json))) host } | Should -Throw
     }
+
+    It 'rejects recovery preparation containing <Case>' -ForEach @(
+        @{Case='committed deployment'},@{Case='restored deployment'},@{Case='nested preparation'},
+        @{Case='wrong outer phase'},@{Case='ambiguous intent fields'}
+    ) {
+        $reference=@{attemptId=[guid]::NewGuid().ToString('D');tag='v1.0.0-dev.1';archiveSha256='a'*64;manifestSha256='b'*64}
+        $deployment=@{schemaVersion=1;recordKind='attempt';phase='Checking';release=$reference;previous=$null;applicationId='probe';
+            targetId='probe-dev';backupVerified=$true;helper=$null;startedUtc='2026-01-01T00:00:00.0000000Z';
+            toolkitVersion='1.0.0';reason=$null;errorCode='Clc.ReadinessFailed'}
+        $prep=@{schemaVersion=2;recordKind='attempt';phase='PreparingRecovery';deployment=$deployment;helper=$null;
+            startedUtc=$deployment.startedUtc;reason='test';errorCode=$null}
+        $read={ Invoke-TestRecord ([Text.Encoding]::UTF8.GetBytes(($prep | ConvertTo-Json -Depth 8))) attempt }
+        { & $read } | Should -Not -Throw
+        switch ($Case) {
+            'committed deployment' { $deployment.phase='Recovering' }
+            'restored deployment' { $deployment.phase='Restored' }
+            'nested preparation' { $prep.deployment=$prep.Clone() }
+            'wrong outer phase' { $prep.phase='Checking' }
+            'ambiguous intent fields' { $prep.helper=@{status='Intent';processId=1234;creationUtc=$null} }
+        }
+        { & $read } | Should -Throw -ErrorId 'Clc.*'
+    }
 }
