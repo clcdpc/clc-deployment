@@ -26,7 +26,7 @@ Older tags and changed bytes under an already recorded tag are rejected. An exac
 ## Operator procedure
 
 1. Inspect the failed attempt ID, local attempt directory, and reported site, pool, worker, and startup state. Preserve the state, logs, staged files, and backup. Avoid competing IIS, filesystem, or deployment changes while investigating.
-2. Check application configuration, persistent keys and external systems with the application owner. The application validator checks configuration and key compatibility. Database and external-state recovery require their own procedure.
+2. Check application configuration, persistent keys and external systems with the application owner. Deployment and recovery check key-store ACLs for the pool account before application validation. For a rejected key path, follow the [provisioning instructions](setup-guide.md#3-configure-the-stopped-site-and-pool). The application validator checks configuration and key compatibility. Database and external-state recovery require their own procedure.
 3. Use the exact unresolved attempt and a nonsecret reason when the retained evidence supports file recovery.
 
 ```powershell

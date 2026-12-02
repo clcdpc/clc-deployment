@@ -27,37 +27,61 @@ if ($PSCmdlet.ParameterSetName -ceq 'Prequalified') {
     $qualified=Get-ClcQualifiedPublishInputs $c $SourceRoot $QualifiedPublishRoot $SdkVersion $ValidationEntryPoint
     $publish=$qualified.publishRoot; $sdk=@{sdkVersion=$qualified.sdkVersion}
     $assembly=[IO.Path]::GetFileNameWithoutExtension($qualified.entryPoint)
-    $lockPath=$qualified.dependencyLockPath
+    $lockHash=if ($null -ne $qualified.dependencyLockPath) {
+        (Get-FileHash -LiteralPath $qualified.dependencyLockPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    } else { $null }
 } else {
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE='false'; $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'; $env:DOTNET_NOLOGO='1'
+$project=Join-Path $SourceRoot $c.project
 $sdk=& (Join-Path $PSScriptRoot '../Initialize-PinnedSdk.ps1') -DestinationRoot (Join-Path $OutputDirectory 'sdk')
 $dotnet=$sdk.dotnetPath
-$project=Join-Path $SourceRoot $c.project
-$properties=@(('-p:ClcApplicationId='+$c.applicationId),('-p:ClcReleaseId='+$source.identity.releaseId),('-p:ClcSourceCommit='+$SourceCommit))
+$sdkDirectory=Join-Path (Split-Path $dotnet) 'sdk' $sdk.sdkVersion
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $sdkDirectory 'NuGet.ProjectModel.dll'))
+$properties=@('-p:RuntimeIdentifier=win-x64','-p:SelfContained=false','-p:Configuration=Release',
+    ('-p:ClcApplicationId='+$c.applicationId),('-p:ClcReleaseId='+$source.identity.releaseId),('-p:ClcSourceCommit='+$SourceCommit))
+$restoreProperties=@('-p:RestoreLockedMode=true','-p:RestoreForce=true') + $properties
+# Evaluate the restore graph with the pinned SDK so NuGet resolves its own lock filename.
+function Get-RequiredProjectLock([string] $ProjectPath,[string] $Label) {
+    $graphPath=Join-Path $OutputDirectory ($Label+'.dg.json')
+    & $dotnet msbuild $ProjectPath -nologo -t:GenerateRestoreGraphFile "-p:RestoreGraphOutputPath=$graphPath" @restoreProperties | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Cannot evaluate the $Label restore graph." }
+    $graph=[NuGet.ProjectModel.DependencyGraphSpec]::Load($graphPath)
+    $spec=$graph.GetProjectSpec([IO.Path]::GetFullPath($ProjectPath))
+    $lockPath=[NuGet.ProjectModel.PackagesLockFileUtilities]::GetNuGetLockFilePath($spec)
+    if (-not [IO.File]::Exists($lockPath)) { throw "$Label dependency lock is required." }
+    return $lockPath
+}
 Push-Location $SourceRoot
 try {
-    & $dotnet restore $project --locked-mode --runtime win-x64
-    if ($LASTEXITCODE -ne 0) { throw 'Locked application restore failed.' }
-    & $dotnet build $project --configuration Release --no-restore @properties
-    if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
+    $lockPath=Get-RequiredProjectLock $project 'Application'
     if ($c.Contains('testProject')) {
         $test=Join-Path $SourceRoot $c.testProject
-        & $dotnet restore $test --locked-mode
+        $null=Get-RequiredProjectLock $test 'Test project'
+    }
+    $lockHash=(Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    & $dotnet restore $project @restoreProperties
+    if ($LASTEXITCODE -ne 0) { throw 'Locked application restore failed.' }
+    & $dotnet build $project --no-restore @properties
+    if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
+    if ($c.Contains('testProject')) {
+        & $dotnet restore $test @restoreProperties
         if ($LASTEXITCODE -ne 0) { throw 'Locked test restore failed.' }
-        & $dotnet test $test --configuration Release --no-restore @properties
+        $results=[IO.Directory]::CreateDirectory((Join-Path $OutputDirectory 'test-results'))
+        & $dotnet test $test --no-restore --logger trx --results-directory $results.FullName @properties
         if ($LASTEXITCODE -ne 0) { throw 'Application qualification failed.' }
+        $passed = Get-ChildItem -LiteralPath $results.FullName -Filter '*.trx' -File | ForEach-Object {
+            Select-Xml -LiteralPath $_.FullName -Namespace @{t='http://microsoft.com/schemas/VisualStudio/TeamTest/2010'} `
+                -XPath '/t:TestRun/t:ResultSummary/t:Counters[number(@passed) > 0]'
+        }
+        if (-not $passed) { throw 'No application tests passed.' }
     }
     $publish=Join-Path $OutputDirectory 'publish'
-    & $dotnet publish $project --configuration Release --no-restore --runtime win-x64 --self-contained false --output $publish @properties
+    & $dotnet publish $project --no-restore --output $publish @properties
     if ($LASTEXITCODE -ne 0) { throw 'Application publish failed.' }
-    $assembly=(& $dotnet msbuild $project -nologo -getProperty:AssemblyName).Trim()
+    $assembly=(& $dotnet msbuild $project -nologo -getProperty:AssemblyName @properties).Trim()
     if ($LASTEXITCODE -ne 0 -or $assembly -cnotmatch '^[A-Za-z0-9_-][A-Za-z0-9_.-]*$') { throw 'Application assembly identity is invalid.' }
 } finally { Pop-Location }
-$lockDirectory=if ($c.Contains('project')) {[IO.Path]::GetDirectoryName((Join-Path $SourceRoot $c.project))} else {$SourceRoot}
-$lockPath=Join-Path $lockDirectory 'packages.lock.json'
-if (-not [IO.File]::Exists($lockPath)) { throw 'Application dependency lock is required.' }
 }
-$lockHash=if ($null -ne $lockPath) { (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
 $embedded=Get-ClcEmbeddedMetadata (Join-Path $publish ($assembly+'.dll'))
 Assert-ClcCompiledApplicationIdentity $embedded $c.applicationId $source.identity.releaseId $SourceCommit
 $sharedRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))

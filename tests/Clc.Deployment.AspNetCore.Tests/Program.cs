@@ -14,13 +14,15 @@ internal static class Program
     private const string KeyStoreCompatibilityId = "companion-key-v1";
     private static int assertions;
 
-    private static async Task Main()
+    private static async Task Main(string[] args)
     {
         IdentityComesFromConsumerAssembly();
+        if (args.Length == 1) { IdentityFixtures.Verify(args[0]); }
         ValidatorRecognizesOnlyValidationInvocations();
         ValidatorWritesExactSuccessContract();
         ValidatorPreservesV1CompatibilityAndRevisionBounds();
         ValidatorRejectsMalformedArgumentsWithoutEchoingThem();
+        ValidatorChecksPathsBeforeCallingApplication();
         ValidatorMapsApplicationExceptionsToSafeErrors();
         await ReadinessGatesStartupShutdownAndAuthentication();
         await ReadinessAcceptsUnavailableAsAValidRevision();
@@ -149,6 +151,47 @@ internal static class Program
         Equal(0, callbackCount, "unsupported environment must not invoke app validation");
         Check(unsupported.ToString().Contains("UnsupportedEnvironment", StringComparison.Ordinal), "unsupported environment should use the stable error code");
         Check(!unsupported.ToString().Contains("Development", StringComparison.Ordinal), "unsupported value must not be reflected");
+    }
+
+    private static void ValidatorChecksPathsBeforeCallingApplication()
+    {
+        var callbacks = 0;
+        var options = Options(_ => { callbacks++; return "config-r1"; });
+        void AssertInvalid(string[] args)
+        {
+            var response = ClcDeploymentValidator.Validate(args, options);
+            Check(!response.Valid && response.ErrorCodes.SequenceEqual(["InvalidArguments"]), "invalid path arguments");
+            Equal(0, callbacks, "invalid paths must not invoke the callback");
+        }
+
+        foreach (var index in new[] { 2, 4 })
+        {
+            foreach (var value in new[] { null, "", " \t ", new string('p', 4097) })
+            {
+                var args = ValidArguments();
+                args[index] = value!;
+                AssertInvalid(args);
+            }
+            var missing = ValidArguments().ToList();
+            missing.RemoveRange(index - 1, 2);
+            AssertInvalid(missing.ToArray());
+        }
+        var both = ValidArguments();
+        both[2] = both[4] = "";
+        AssertInvalid(both);
+
+        foreach (var path in new[] { "folder with spaces", new string('p', 4096) })
+        {
+            var args = ValidArguments();
+            args[2] = args[4] = path;
+            var response = ClcDeploymentValidator.Validate(args, Options(request =>
+            {
+                Equal(path, request.ConfigurationPath, "configuration path passed verbatim");
+                Equal(path, request.DataProtectionRoot, "key root passed verbatim");
+                return "config-r1";
+            }));
+            Check(response.Valid, "valid paths reach application validation");
+        }
     }
 
     private static void ValidatorMapsApplicationExceptionsToSafeErrors()

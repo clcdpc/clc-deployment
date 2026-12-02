@@ -218,6 +218,8 @@ public static class ClcDeploymentValidator
         if (values.Count != 3 ||
             values["--configuration-path"]?.Length > MaximumPathLength ||
             values["--data-protection-root"]?.Length > MaximumPathLength ||
+            string.IsNullOrWhiteSpace(values["--configuration-path"]) ||
+            string.IsNullOrWhiteSpace(values["--data-protection-root"]) ||
             values["--environment"]?.Length > 32)
         {
             errors.Add(DeploymentValidationErrorCode.InvalidArguments);
