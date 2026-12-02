@@ -129,6 +129,11 @@ function Write-ClcLocalRecord {
     $null=Read-ClcJson $bytes $Record.recordKind
     Write-ClcLocalBytes $Path $bytes -Replace:$Replace
 }
+function Sync-ClcLocalRecordVolume {
+    param([string] $Path)
+    # The record writer validates the parent on a native volume with no mount-point reparses.
+    [Clc.Foundation.NativePaths]::FlushVolume([IO.Path]::GetPathRoot($Path).TrimEnd('\'))
+}
 # Under the target lock, null means publication could not be resolved from disk.
 function Write-ClcAttemptState {
     param($Context,$Reference,[ref] $Pending)

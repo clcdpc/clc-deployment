@@ -79,8 +79,12 @@ function Restore-ClcIisDeployment {
         $restoreFiles=@(if ($mayHaveReplaced) { $priorFiles })
         Assert-ClcReplacementCapacity $layout $restoreFiles -Recovery
         Assert-ClcEffectContext $context
-        # Publishing this create-only record commits execution, even if the following journal write fails.
+        # Flush the rename metadata before allowing IIS effects. A visible marker still blocks retry.
         Write-ClcLocalRecord $paths.beforeRecovery $attempt
+        try { Sync-ClcLocalRecordVolume $paths.beforeRecovery }
+        catch {
+            Stop-ClcError Clc.RecoveryCommitUnconfirmed 'Could not flush the recovery commit marker to disk. Preserve the marker and check the deployment volume before reconciling the pending attempt.'
+        }
         $preparing=$false
         $attempt.phase='Recovering'
         $attempt.reason=$Reason
