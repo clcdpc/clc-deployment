@@ -2,10 +2,8 @@
 # keep the existing frontend/browser/.NET/SQL qualification before packaging.
 # Use producer.job=package and omit jobName (or set its exact REST display name).
 # Application release identity must match Get-ClcVerifiedSource.identity.releaseId.
-# packages.lock.json is optional here: record its actual digest when present,
-# otherwise contract-3 metadata/manifest record dependencyLockSha256: null. Existing CI
-# owns qualification and its restore convention; the shared conventional builder
-# separately retains its required locked restore.
+# Adapt the restore step to the application's qualifying build. If that build
+# has no lock evidence, omit -DependencyLockSha256 from the package step.
 name: Application release
 on:
   push:
@@ -23,7 +21,11 @@ jobs:
       producer-run-attempt: ${{ steps.package.outputs.producer_run_attempt }}
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      # Check out the application source and set up its pinned toolchain here.
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # Set up the application's pinned toolchain here.
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: clcdpc/clc-deployment
@@ -35,7 +37,16 @@ jobs:
         run: |
           . machinery/tools/HostedScratch.ps1
           "CLC_HOSTED_SCRATCH=$(New-ClcHostedScratchDirectory)" >> $env:GITHUB_ENV
-      # Run consumer qualification and publish to CLC_HOSTED_SCRATCH/qualified-publish here.
+      - name: Restore the application with its release lock
+        id: restore
+        shell: pwsh
+        run: |
+          $lock = 'src/Example/release.lock.json'
+          $digest = & ./machinery/tools/release/Get-ClcDependencyLockSha256.ps1 -SourceRoot $PWD.Path -RelativePath $lock
+          dotnet restore src/Example/Example.csproj --locked-mode --lock-file-path (Join-Path $PWD $lock) --runtime win-x64 -p:Configuration=Release -p:SelfContained=false
+          if ($LASTEXITCODE -ne 0) { throw 'Locked application restore failed.' }
+          "lock_sha256=$digest" >> $env:GITHUB_OUTPUT
+      # Build, qualify and publish that restore with --no-restore to CLC_HOSTED_SCRATCH/qualified-publish.
       - name: Package already qualified application files
         id: package
         shell: pwsh
@@ -43,10 +54,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CLC_REFERENCE: ${{ github.ref_name }}
           CLC_SOURCE: ${{ github.sha }}
+          CLC_LOCK_SHA256: ${{ steps.restore.outputs.lock_sha256 }}
         run: |
           $sdkVersion = (& dotnet --version).Trim() # Same pinned SDK used by this producer's own CI.
           if ($LASTEXITCODE -ne 0) { throw 'Producer SDK identity is unavailable.' }
-          & machinery/tools/release/New-ClcApplicationPackage.ps1 -ConfigurationPath (Join-Path $PWD '.clc/release.json') -SourceRoot $PWD.Path -Reference $env:CLC_REFERENCE -SourceCommit $env:CLC_SOURCE -SharedSourceCommit 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' -RunId ([long]$env:GITHUB_RUN_ID) -RunAttempt ([long]$env:GITHUB_RUN_ATTEMPT) -QualifiedPublishRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'qualified-publish') -SdkVersion $sdkVersion -ValidationEntryPoint Example.dll -OutputDirectory (Join-Path $env:CLC_HOSTED_SCRATCH 'shared-package')
+          & machinery/tools/release/New-ClcApplicationPackage.ps1 -ConfigurationPath (Join-Path $PWD '.clc/release.json') -SourceRoot $PWD.Path -Reference $env:CLC_REFERENCE -SourceCommit $env:CLC_SOURCE -SharedSourceCommit 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' -RunId ([long]$env:GITHUB_RUN_ID) -RunAttempt ([long]$env:GITHUB_RUN_ATTEMPT) -QualifiedPublishRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'qualified-publish') -SdkVersion $sdkVersion -ValidationEntryPoint Example.dll -DependencyLockSha256 $env:CLC_LOCK_SHA256 -OutputDirectory (Join-Path $env:CLC_HOSTED_SCRATCH 'shared-package')
       - id: upload
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:

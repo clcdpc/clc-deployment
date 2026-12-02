@@ -10,6 +10,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='Prequalified')][string] $QualifiedPublishRoot,
     [Parameter(Mandatory,ParameterSetName='Prequalified')][string] $SdkVersion,
     [Parameter(ParameterSetName='Prequalified')][string] $ValidationEntryPoint,
+    [Parameter(ParameterSetName='Prequalified')][string] $DependencyLockSha256,
     [Parameter(Mandatory)][string] $OutputDirectory
 )
 Set-StrictMode -Version Latest
@@ -27,9 +28,10 @@ if ($PSCmdlet.ParameterSetName -ceq 'Prequalified') {
     $qualified=Get-ClcQualifiedPublishInputs $c $SourceRoot $QualifiedPublishRoot $SdkVersion $ValidationEntryPoint
     $publish=$qualified.publishRoot; $sdk=@{sdkVersion=$qualified.sdkVersion}
     $assembly=[IO.Path]::GetFileNameWithoutExtension($qualified.entryPoint)
-    $lockHash=if ($null -ne $qualified.dependencyLockPath) {
-        (Get-FileHash -LiteralPath $qualified.dependencyLockPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    } else { $null }
+    $lockHash=if ($PSBoundParameters.ContainsKey('DependencyLockSha256')) {
+        Assert-ClcHash $DependencyLockSha256
+        $DependencyLockSha256
+    }
 } else {
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE='false'; $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'; $env:DOTNET_NOLOGO='1'
 $project=Join-Path $SourceRoot $c.project

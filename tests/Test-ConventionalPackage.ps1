@@ -10,6 +10,7 @@ $env:GITHUB_OUTPUT = Join-Path $Work 'outputs.txt'
 $toolkit = Join-Path $Work 'toolkit'
 $revision = & "$PSScriptRoot/Fixtures/New-ReleaseTestCheckout.ps1" $repository $toolkit -UsePinnedSdk
 . "$PSScriptRoot/Fixtures/ReleaseHttp.ps1"
+. "$toolkit/tools/Distribution.Common.ps1"
 $global:ClcReleaseFixtureHttp = [ClcReleaseTests.RecordingHandler]::new()
 
 $source = Join-Path $Work 'consumer'
@@ -27,7 +28,7 @@ $config = @{
 }
 $configPath = Join-Path $source 'release.json'
 $sourceCommit = 'a' * 40
-function Invoke-FixturePackage([string] $Name) {
+function Invoke-FixturePackage([string] $Name, [hashtable] $QualifiedInputs=@{}) {
     [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json))
     foreach ($body in @(@{protected=$true;commit=@{sha=('b'*40)}}, @{object=@{type='commit';sha=$sourceCommit}})) {
         $global:ClcReleaseFixtureHttp.Enqueue(200, $null, [Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json)))
@@ -35,15 +36,24 @@ function Invoke-FixturePackage([string] $Name) {
     $global:ClcReleaseFixtureHttp.Enqueue(404, $null, [byte[]]::new(0))
     & "$toolkit/tools/release/New-ClcApplicationPackage.ps1" -ConfigurationPath $configPath -SourceRoot $source `
         -Reference 'v1.2.3-dev.1' -SourceCommit $sourceCommit -SharedSourceCommit $revision -RunId 123 -RunAttempt 1 `
-        -OutputDirectory (Join-Path $Work $Name) | Out-Host
+        -OutputDirectory (Join-Path $Work $Name) @QualifiedInputs | Out-Host
 }
-function Assert-FixtureFailure([string] $Name, [string] $Message) {
-    try { Invoke-FixturePackage $Name } catch {
+function Assert-FixtureFailure([string] $Name, [string] $Message, [hashtable] $QualifiedInputs=@{}) {
+    try { Invoke-FixturePackage $Name $QualifiedInputs } catch {
         if ($_.Exception.Message -cne $Message) { throw }
         if (Test-Path -LiteralPath (Join-Path $Work "$Name/qualified/release.zip")) { throw 'A failed build produced a package.' }
         return
     }
     throw "Packaging should have failed at $Name."
+}
+function Assert-FixtureLock([string] $Name, $ExpectedHash) {
+    $metadata = Get-Content -LiteralPath (Join-Path $Work "$Name/metadata.json") -Raw | ConvertFrom-Json
+    $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $Work "$Name/qualified/release.zip"))
+    try { $manifest = Read-DistJson (Read-DistEntry $zip.GetEntry('manifest.json')) }
+    finally { $zip.Dispose() }
+    if ($metadata.build.dependencyLockSha256 -cne $ExpectedHash -or $manifest.build.dependencyLockSha256 -cne $ExpectedHash) {
+        throw "Incorrect application lock evidence in $Name."
+    }
 }
 
 try {
@@ -76,14 +86,25 @@ try {
         $default = Join-Path $fixture "$project/packages.lock.json"
         [IO.File]::WriteAllText($selected, [IO.File]::ReadAllText($default) + [Environment]::NewLine)
     }
-    $selectedHash = (Get-FileHash -LiteralPath (Join-Path $source 'App/release.lock.json')).Hash.ToLowerInvariant()
+    $captureLock = Join-Path $toolkit 'tools/release/Get-ClcDependencyLockSha256.ps1'
+    $defaultHash = & $captureLock -SourceRoot $source -RelativePath 'App/packages.lock.json'
+    $selectedHash = & $captureLock -SourceRoot $source -RelativePath 'App/release.lock.json'
+    if ($defaultHash -ceq $selectedHash) { throw 'The custom and default lock fixtures must have different bytes.' }
     Invoke-FixturePackage 'selected-locks'
-    $metadata = Get-Content -LiteralPath (Join-Path $Work 'selected-locks/metadata.json') -Raw | ConvertFrom-Json
-    if ($metadata.build.dependencyLockSha256 -cne $selectedHash) { throw 'Expected the selected application lock digest.' }
+    Assert-FixtureLock 'selected-locks' $selectedHash
+    $qualified = @{QualifiedPublishRoot=(Join-Path $Work 'selected-locks/publish'); SdkVersion='10.0.403'}
+    Invoke-FixturePackage 'prequalified-custom' ($qualified + @{DependencyLockSha256=$selectedHash})
+    Assert-FixtureLock 'prequalified-custom' $selectedHash
     [IO.File]::Delete($props)
 
     Invoke-FixturePackage 'passing'
-    if (-not (Test-Path -LiteralPath (Join-Path $Work 'passing/qualified/release.zip'))) { throw 'Missing qualified release.' }
+    Assert-FixtureLock 'passing' $defaultHash
+    $qualified.QualifiedPublishRoot = Join-Path $Work 'passing/publish'
+    Invoke-FixturePackage 'prequalified-default' ($qualified + @{DependencyLockSha256=$defaultHash})
+    Assert-FixtureLock 'prequalified-default' $defaultHash
+    Invoke-FixturePackage 'prequalified-no-evidence' $qualified
+    Assert-FixtureLock 'prequalified-no-evidence' $null
+    Assert-FixtureFailure 'invalid-evidence' 'Input rejected by the deployment contract.' ($qualified + @{DependencyLockSha256='App/packages.lock.json'})
     foreach ($project in @('App','Tests')) {
         $lock = "$project/packages.lock.json"
         if ((Get-FileHash (Join-Path $source $lock)).Hash -cne (Get-FileHash (Join-Path $fixture $lock)).Hash) {
@@ -109,10 +130,18 @@ try {
     $config.Remove('testProject')
     $namedLock = Join-Path $source 'App/packages.Probe.lock.json'
     Copy-Item -LiteralPath (Join-Path $source 'App/release.lock.json') -Destination $namedLock
+    $namedHash = & $captureLock -SourceRoot $source -RelativePath 'App/packages.Probe.lock.json'
     Invoke-FixturePackage 'app-only'
-    if (-not (Test-Path -LiteralPath (Join-Path $Work 'app-only/qualified/release.zip'))) { throw 'Missing app-only release.' }
-    $metadata = Get-Content -LiteralPath (Join-Path $Work 'app-only/metadata.json') -Raw | ConvertFrom-Json
-    if ($metadata.build.dependencyLockSha256 -cne $selectedHash) { throw 'Expected the project-named application lock digest.' }
+    Assert-FixtureLock 'app-only' $namedHash
+    $qualified.QualifiedPublishRoot = Join-Path $Work 'app-only/publish'
+    # Packaging can run after the producer's restore inputs are gone.
+    foreach ($name in @('packages.lock.json','packages.Probe.lock.json','release.lock.json')) {
+        [IO.File]::Delete((Join-Path $source "App/$name"))
+    }
+    Invoke-FixturePackage 'prequalified-retained' ($qualified + @{DependencyLockSha256=$namedHash})
+    Assert-FixtureLock 'prequalified-retained' $namedHash
+    Invoke-FixturePackage 'prequalified-no-lock' $qualified
+    Assert-FixtureLock 'prequalified-no-lock' $null
 } finally {
     $global:ClcReleaseFixtureHttp.Dispose()
 }
