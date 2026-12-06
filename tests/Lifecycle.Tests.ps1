@@ -1,6 +1,17 @@
 
 BeforeAll {
     . "$PSScriptRoot/Support.ps1"
+    if ($null -eq ('Clc.Test.LifecycleApplications' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Collections;
+using System.Collections.Generic;
+namespace Clc.Test {
+    public sealed class LifecycleApplications : List<Hashtable> {
+        public Hashtable this[string path] => Find(app => (string)app["Path"] == path);
+    }
+}
+'@
+    }
 
     function New-LifecycleFixture {
         param([string] $TargetId='probe-dev')
@@ -13,17 +24,20 @@ BeforeAll {
             lock=(Join-Path $deployment 'deployment.lock')}
         $init=@{ApplicationId='probe';TargetId=$TargetId;SiteName='Probe Dev';ApplicationPoolName='Probe.Dev'}
         $identity=@{ApplicationId='probe';TargetId=$TargetId;ExpectedRuntimeAccount='example\probe-service';RuntimeEnvironment='Staging'}
-        $pool=@{Name=$init.ApplicationPoolName;AutoStart=$false;State='Stopped';ManagedRuntimeVersion='';
+        $pool=[pscustomobject]@{Name=$init.ApplicationPoolName;AutoStart=$false;State='Stopped';ManagedRuntimeVersion='';
             ManagedPipelineMode='Integrated';Enable32BitAppOnWin64=$false;
             ProcessModel=@{IdentityType='ApplicationPoolIdentity';UserName='';MaxProcesses=1;LoadUserProfile=$true;manualGroupMembership=$false;LogonType='LogonBatch'};
             Recycling=@{DisallowOverlappingRotation=$true}}
         $directory=@{Path='/';PhysicalPath=$layout.application}
         $app=@{Path='/';ApplicationPoolName=$pool.Name;VirtualDirectories=@{'/'=$directory}}
-        $site=@{Name=$init.SiteName;Id=42;Applications=@{'/'=$app};State='Stopped';ServerAutoStart=$false;Bindings=@()}
-        $iis=@{siteState='Stopped';poolState='Stopped';workerCount=0;siteAutoStart=$false;poolAutoStart=$false}
-        $manager=[pscustomobject]@{Sites=@($site)}
+        $applications=[Clc.Test.LifecycleApplications]::new()
+        $applications.Add($app)
+        $site=[pscustomobject]@{Name=$init.SiteName;Id=42;Applications=$applications;State='Stopped';ServerAutoStart=$false;Bindings=@()}
+        $site | Add-Member ScriptMethod get_State { $this.State }
+        $pool | Add-Member ScriptMethod get_State { $this.State }
+        $manager=[pscustomobject]@{Sites=@($site);WorkerProcesses=@()}
         $manager | Add-Member ScriptMethod Dispose {}
-        $global:ClcTestLifecycle=@{parent=$parent;layout=$layout;init=$init;identity=$identity;iis=$iis;manager=$manager;site=$site;pool=$pool;
+        $global:ClcTestLifecycle=@{parent=$parent;layout=$layout;init=$init;identity=$identity;manager=$manager;site=$site;pool=$pool;
             responses=@{};aliasHealthy=$false;created=$false;conflict=$false;stoppedScaffold=$true;environment=$false;unusableWebConfig=$false;acl=$true;health=$true;operations=[Collections.Generic.List[string]]::new()}
         $manager | Add-Member ScriptMethod CommitChanges { $global:ClcTestLifecycle.created=$true }
         return $global:ClcTestLifecycle
@@ -46,9 +60,7 @@ BeforeAll {
             return @{site=$null;pool=$null}
         }
         Mock Add-ClcIisResources -ModuleName Clc.Deployment {}
-        Mock Assert-ClcIisOwnership -ModuleName Clc.Deployment {}
         Mock Assert-ClcIisPhysicalIsolation -ModuleName Clc.Deployment {}
-        Mock Get-ClcIisState -ModuleName Clc.Deployment { $global:ClcTestLifecycle.iis.Clone() }
         Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment {
             if ($Account -ieq 'example\probe-service') { return 'S-1-5-21-1-2-3-42' }
             if ($Account -ieq 'IIS APPPOOL\Probe.Dev') { return 'S-1-5-82-1-2-3-4-5' }
@@ -82,12 +94,12 @@ BeforeAll {
             $fixture=$global:ClcTestLifecycle
             $fixture.operations.Add($Operation)
             switch ($Operation) {
-                DisableStartup { $fixture.iis.siteAutoStart=$false; $fixture.iis.poolAutoStart=$false }
-                EnableStartup { $fixture.iis.siteAutoStart=$true; $fixture.iis.poolAutoStart=$true }
-                StopSite { $fixture.iis.siteState='Stopped' }
-                StopPool { $fixture.iis.poolState='Stopped'; $fixture.iis.workerCount=0 }
-                StartPool { $fixture.iis.poolState='Started' }
-                StartSite { $fixture.iis.siteState='Started'; $fixture.iis.workerCount=1 }
+                DisableStartup { $fixture.site.ServerAutoStart=$false; $fixture.pool.AutoStart=$false }
+                EnableStartup { $fixture.site.ServerAutoStart=$true; $fixture.pool.AutoStart=$true }
+                StopSite { $fixture.site.State='Stopped' }
+                StopPool { $fixture.pool.State='Stopped'; $fixture.manager.WorkerProcesses=@() }
+                StartPool { $fixture.pool.State='Started' }
+                StartSite { $fixture.site.State='Started'; $fixture.manager.WorkerProcesses=@(@{AppPoolName=$fixture.pool.Name}) }
             }
         }
         Mock Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -ParameterFilter {
@@ -206,20 +218,34 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         { Initialize-ClcDeploymentHost -Operation Preview -ApplicationId probe -TargetId probe-dev -ApplicationPoolName 'bad/pool' } | Should -Throw
     }
 
-    It 'creates only the scaffold and returns already initialized on the same request' {
+    It 'writes both records and repeats idempotently with an unbound <ObservedSiteState> site' -ForEach @(
+        @{SiteState='Stopped';ObservedSiteState='Stopped'},
+        @{SiteState='Unknown';ObservedSiteState='Unknown'},
+        @{SiteState=$null;ObservedSiteState='Unavailable'}
+    ) {
         $sentinel=Join-Path $fixture.parent 'other-site.txt'
         [IO.File]::WriteAllText($sentinel,'preserve')
+        $fixture.site.State=$SiteState
         $results=@(Initialize-ClcDeploymentHost -Operation Initialize @initialize)
         $results.Count | Should -Be 1
         $first=$results[0]
         $first.status | Should -Be 'InitializedNeedsConfiguration'
         $first.created.Count | Should -Be 11
-        ($fixture.iis.siteState,$fixture.iis.poolState) | Should -Be @('Stopped','Stopped')
+        $first.iis.siteState | Should -BeExactly $ObservedSiteState
+        $first.iis.poolState | Should -BeExactly 'Stopped'
         (Get-ChildItem -LiteralPath $fixture.layout.root -Directory).Name | Sort-Object | Should -Be @('Application','Config','Deployment','Inbox','Keys','Logs')
         [IO.File]::Exists($fixture.layout.config) | Should -BeFalse
-        $record=Get-Content $fixture.layout.hostRecord -Raw | ConvertFrom-Json -AsHashtable
+        $record=Invoke-TestPrivate Read-ClcLocalRecord @($fixture.layout.hostRecord,'host')
         $record.schemaVersion | Should -Be 2
+        $record.siteId | Should -Be $fixture.site.Id
+        $record.applicationId | Should -BeExactly $initialize.ApplicationId
+        $record.targetId | Should -BeExactly $initialize.TargetId
         $record.Contains('readinessUri') | Should -BeFalse
+        $state=Invoke-TestPrivate Read-ClcLocalRecord @($fixture.layout.state,'state')
+        $state.schemaVersion | Should -Be 1
+        $state.applicationId | Should -BeExactly $initialize.ApplicationId
+        $state.targetId | Should -BeExactly $initialize.TargetId
+        foreach ($key in 'current','highWater','pending') { ($null -eq $state[$key]) | Should -BeTrue }
         $before=Get-TestTreeHashes $fixture.layout.root
         $initialize.Remove('SiteName')
         $initialize.Remove('ApplicationPoolName')
@@ -228,10 +254,70 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         $existing[0].status | Should -BeExactly 'AlreadyInitialized'
         $existing[0].site | Should -BeExactly 'Probe Dev'
         (Initialize-ClcDeploymentHost -Operation Preview @initialize -SiteName Other).status | Should -Be 'Blocked'
-        (Initialize-ClcDeploymentHost -Operation Initialize @initialize).status | Should -Be 'AlreadyInitialized'
+        $repeated=@(Initialize-ClcDeploymentHost -Operation Initialize @initialize)
+        $repeated.Count | Should -Be 1
+        $repeated[0].status | Should -BeExactly 'AlreadyInitialized'
         (Get-TestTreeHashes $fixture.layout.root) | Should -BeExactly $before
         [IO.File]::ReadAllText($sentinel) | Should -BeExactly 'preserve'
         Should -Invoke Invoke-ClcIisChange -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
+
+    It 'rejects <Case> during post-commit initialization and preserves the partial scaffold' -ForEach @(
+        @{Case='a bound unknown site';Code='Clc.IisInitializationFailed';Message='*zero bindings*'},
+        @{Case='unknown pool';Code='Clc.IisStateUnknown';Message='*pool is stopped*'},
+        @{Case='unavailable pool';Code='Clc.IisStateUnknown';Message='*pool is stopped*'},
+        @{Case='started site';Code='Clc.IisStateUnknown';Message='*unexpected runtime state*'},
+        @{Case='transitional site';Code='Clc.IisStateUnknown';Message='*unexpected runtime state*'},
+        @{Case='started pool';Code='Clc.IisStateUnknown';Message='*pool is stopped*'},
+        @{Case='transitional pool';Code='Clc.IisStateUnknown';Message='*pool is stopped*'},
+        @{Case='site autostart';Code='Clc.IisInitializationFailed';Message='*Automatic startup*'},
+        @{Case='pool autostart';Code='Clc.IisInitializationFailed';Message='*Automatic startup*'},
+        @{Case='unknown autostart';Code='Clc.IisStateUnknown';Message='*automatic-start settings*'},
+        @{Case='unexpected worker';Code='Clc.IisInitializationFailed';Message='*unexpected worker*'},
+        @{Case='wrong physical path';Code='Clc.IisConflict';Message='*canonical Application directory*'},
+        @{Case='unexpected virtual directory';Code='Clc.IisConflict';Message='*canonical Application directory*'},
+        @{Case='wrong identity';Code='Clc.IisSettings';Message='*ApplicationPoolIdentity*'},
+        @{Case='wrong pool settings';Code='Clc.IisSettings';Message='*dedicated IIS pool settings*'},
+        @{Case='unknown pool settings';Code='Clc.IisSettings';Message='*dedicated IIS pool settings*'},
+        @{Case='failed configuration observation';Code='Clc.IisInitializationFailed';Message='*verify the committed IIS configuration*'}
+    ) {
+        $fixture.site.State='Unknown'
+        switch ($Case) {
+            'a bound unknown site' { Set-TestBindings $fixture }
+            'unknown pool' { $fixture.pool.State='Unknown' }
+            'unavailable pool' { $fixture.pool.State=$null }
+            'started site' { $fixture.site.State='Started' }
+            'transitional site' { $fixture.site.State='Starting' }
+            'started pool' { $fixture.pool.State='Started' }
+            'transitional pool' { $fixture.pool.State='Stopping' }
+            'site autostart' { $fixture.site.ServerAutoStart=$true }
+            'pool autostart' { $fixture.pool.AutoStart=$true }
+            'unknown autostart' { $fixture.pool.AutoStart=$null }
+            'unexpected worker' { $fixture.manager.WorkerProcesses=@(@{AppPoolName=$fixture.pool.Name}) }
+            'wrong physical path' { $fixture.site.Applications['/'].VirtualDirectories['/'].PhysicalPath=$fixture.layout.root }
+            'unexpected virtual directory' { $fixture.site.Applications['/'].VirtualDirectories['/other']=@{} }
+            'wrong identity' { $fixture.pool.ProcessModel.IdentityType='SpecificUser' }
+            'wrong pool settings' { $fixture.pool.ProcessModel.MaxProcesses=2 }
+            'unknown pool settings' { $fixture.pool.Enable32BitAppOnWin64=$null }
+            'failed configuration observation' {
+                Mock Open-ClcIis -ModuleName Clc.Deployment -ParameterFilter { $global:ClcTestLifecycle.created } { throw 'private IIS configuration sentinel' }
+            }
+        }
+        { Initialize-ClcDeploymentHost -Operation Initialize @initialize } |
+            Should -Throw -ErrorId "$Code*" -ExpectedMessage "$Message*Preserve and inspect the partial scaffold*"
+        $fixture.created | Should -BeTrue
+        [IO.Directory]::Exists($fixture.layout.application) | Should -BeTrue
+        [IO.File]::Exists($fixture.layout.hostRecord) | Should -BeFalse
+        [IO.File]::Exists($fixture.layout.state) | Should -BeFalse
+    }
+
+    It 'reports an initialization record write failure without adopting the incomplete scaffold' {
+        Mock Write-ClcLocalRecord -ModuleName Clc.Deployment -ParameterFilter { $Record.recordKind -ceq 'host' } { throw 'private write sentinel' }
+        { Initialize-ClcDeploymentHost -Operation Initialize @initialize } |
+            Should -Throw -ErrorId 'Clc.IisInitializationFailed*' -ExpectedMessage 'Could not write the required initialization records.*Preserve and inspect the partial scaffold*'
+        [IO.File]::Exists($fixture.layout.state) | Should -BeTrue
+        [IO.File]::Exists($fixture.layout.hostRecord) | Should -BeFalse
+        (Initialize-ClcDeploymentHost -Operation Preview @initialize).findings.code | Should -BeExactly 'Clc.ExistingResources'
     }
 
     It 'refuses a partial scaffold or a competing IIS name' -ForEach @(@{Case='Directory'},@{Case='IIS'}) {
@@ -278,6 +364,59 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         ($ready | ConvertTo-Json -Depth 6) | Should -Not -Match 'private fixture sentinel|example'
         (Get-TestTreeHashes $fixture.layout.root) | Should -BeExactly $before
         Should -Invoke Invoke-ClcIisChange -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
+
+    It 'blocks ordinary host validation and deployment with an indeterminate <Kind> state' -ForEach @(
+        @{Kind='site';Observation='Unknown'},@{Kind='pool';Observation=$null}
+    ) {
+        Initialize-TestTarget $fixture
+        $fixture[$Kind].State=$Observation
+        $result=Test-ClcDeploymentHost @identity
+        $result.ready | Should -BeFalse
+        $result.findings.code | Should -BeExactly 'Clc.IisStateUnknown'
+        $before=(Get-FileHash -LiteralPath $fixture.layout.state).Hash
+        $deploy=New-LifecycleRelease $fixture 1
+        { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.IisStateUnknown*'
+        (Get-FileHash -LiteralPath $fixture.layout.state).Hash | Should -BeExactly $before
+        @(Get-ChildItem -LiteralPath $fixture.layout.deployment -Directory).Count | Should -Be 0
+        Should -Invoke Invoke-ClcIisChange -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
+
+    It 'waits for a positively stopped site and then for its pool to drain' {
+        Initialize-TestTarget $fixture
+        $context=@{target=@{siteName=$initialize.SiteName;applicationPoolName=$initialize.ApplicationPoolName;applicationRoot=$fixture.layout.application};siteId=$fixture.site.Id}
+        $fixture.site.State='Unknown'
+        $fixture.manager.WorkerProcesses=@(@{AppPoolName=$fixture.pool.Name})
+        { Invoke-TestPrivate Assert-ClcQuiescent @($context) } | Should -Throw -ErrorId 'Clc.IisStateUnknown*'
+        Mock Start-Sleep -ModuleName Clc.Deployment {
+            $probe=$global:ClcTestLifecycle
+            if ($probe.site.State -ceq 'Unknown') { $probe.site.State='Stopped' }
+            else { $probe.manager.WorkerProcesses=@() }
+        }
+        $observed=Invoke-TestPrivate Wait-ClcIisState @($context,'Stopped')
+        $observed.siteState | Should -BeExactly 'Stopped'
+        $observed.workerCount | Should -Be 0
+        Should -Invoke Start-Sleep -ModuleName Clc.Deployment -Times 2 -Exactly -ParameterFilter { $Milliseconds -eq 500 }
+    }
+
+    It 'waits for a positively started pool even after an exact readiness response' {
+        Initialize-TestTarget $fixture
+        $context=Invoke-TestPrivate Open-ClcHostContext @($identity.ApplicationId,$identity.TargetId,$identity.ExpectedRuntimeAccount,$identity.RuntimeEnvironment)
+        $ready=Get-Content -LiteralPath (Join-Path $script:FixtureRoot 'readiness.json') -Raw | ConvertFrom-Json -AsHashtable
+        $manifest=@{applicationId=$ready.applicationId;releaseId=$ready.releaseId;source=@{commit=$ready.sourceCommit}}
+        $configuration=@{runtimeEnvironment=$ready.runtimeEnvironment;revision=$ready.configurationRevision}
+        $fixture.readinessBytes=[Text.Encoding]::UTF8.GetBytes(($ready | ConvertTo-Json -Compress))
+        $fixture.site.State='Started'
+        $fixture.pool.State=$null
+        $fixture.manager.WorkerProcesses=@(@{AppPoolName=$fixture.pool.Name})
+        Mock Invoke-ClcReadinessRequests -ModuleName Clc.Deployment {
+            foreach ($uri in $Endpoints.Keys) { @{Accepted=$true;Bytes=$global:ClcTestLifecycle.readinessBytes;Status=''} }
+        }
+        Mock Start-Sleep -ModuleName Clc.Deployment { $global:ClcTestLifecycle.pool.State='Started' }
+        $observed=Invoke-TestPrivate Wait-ClcApplicationReady @($context,$manifest,$configuration,(Join-Path $fixture.layout.deployment 'readiness.json'))
+        $observed.poolState | Should -BeExactly 'Started'
+        Should -Invoke Start-Sleep -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter { $Milliseconds -eq 2000 }
+        Should -Invoke Invoke-ClcReadinessRequests -ModuleName Clc.Deployment -Times 2 -Exactly
     }
 
     It 'rejects mismatched identity, TLS, runtime access, environment, or application path' -ForEach @(
@@ -510,9 +649,9 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $state=Get-LifecycleState $fixture
         $state.pending | Should -BeNullOrEmpty
         $state.current.release.tag | Should -BeExactly $expected
-        $fixture.iis.siteState | Should -Be 'Started'
-        $fixture.iis.poolAutoStart | Should -BeTrue
-        $fixture.iis.siteAutoStart | Should -BeTrue
+        $fixture.site.State | Should -Be 'Started'
+        $fixture.pool.AutoStart | Should -BeTrue
+        $fixture.site.ServerAutoStart | Should -BeTrue
     }
 
     It 'stops IIS and preserves the journal when final <Operation> state is unreadable after a <Boundary> failure' -Tag Transaction -ForEach @(
@@ -556,11 +695,11 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $state=Get-LifecycleState $fixture
         if ($fixture.publish) { $state.pending | Should -BeNullOrEmpty }
         else { $state.pending.tag | Should -BeExactly $upgrade.ReleaseTag }
-        $fixture.iis.siteState | Should -Be 'Stopped'
-        $fixture.iis.poolState | Should -Be 'Stopped'
-        $fixture.iis.workerCount | Should -Be 0
-        $fixture.iis.siteAutoStart | Should -BeFalse
-        $fixture.iis.poolAutoStart | Should -BeFalse
+        $fixture.site.State | Should -Be 'Stopped'
+        $fixture.pool.State | Should -Be 'Stopped'
+        $fixture.manager.WorkerProcesses.Count | Should -Be 0
+        $fixture.site.ServerAutoStart | Should -BeFalse
+        $fixture.pool.AutoStart | Should -BeFalse
     }
 
     It 'admits first-install payloads through exactly the future backup boundary' -Tag Transaction {
@@ -598,8 +737,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         }
         { Invoke-ClcIisDeployment @second } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
         $fixture.operations.Count | Should -Be 0
-        $fixture.iis.siteState | Should -Be 'Started'
-        $fixture.iis.siteAutoStart | Should -BeTrue
+        $fixture.site.State | Should -Be 'Started'
+        $fixture.site.ServerAutoStart | Should -BeTrue
         if ($Phase -eq 'staging') {
             (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $original
         } else {
@@ -800,7 +939,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $deploy=New-LifecycleRelease $fixture 1
         { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.IisSettings*'
         (Get-LifecycleState $fixture).pending | Should -Not -BeNullOrEmpty
-        $fixture.iis.siteAutoStart | Should -BeFalse
+        $fixture.site.ServerAutoStart | Should -BeFalse
     }
 
     It 'holds the real exclusive lock and refuses a competing deployment' {
@@ -835,8 +974,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.RecoveryRequired*'
         Test-Path -LiteralPath (Join-Path $failed.root 'stage\Probe.dll') | Should -BeTrue
         $fixture.unusableWebConfig=$true
-        $fixture.iis.siteState | Should -Be 'Stopped'
-        $fixture.iis.poolState | Should -Be 'Stopped'
+        $fixture.site.State | Should -Be 'Stopped'
+        $fixture.pool.State | Should -Be 'Stopped'
         Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment -ParameterFilter { $Kind -eq 'File' -and -not $global:ClcTestLifecycle.health } {
             throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new("Verify runtime read at '$Path'."),'Clc.KeyStoreAccess','InvalidData',$null)
         }
@@ -960,6 +1099,19 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             Mock Get-ClcNativeProcessObservation -ModuleName Clc.Deployment -ParameterFilter {
                 $ProcessId -eq 1234 -and $CreationUtc -ceq '2026-01-01T00:00:00.1234567Z'
             } { $global:ClcTestLifecycle.observation }
+        }
+
+        It 'holds recovery before IIS and file changes when the <Kind> state is indeterminate' -ForEach @(
+            @{Kind='site';Observation='Unknown'},@{Kind='pool';Observation=$null}
+        ) {
+            $fixture[$Kind].State=$Observation
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.IisStateUnknown*'
+            (Get-Content -LiteralPath $fixture.journal -Raw | ConvertFrom-Json).phase | Should -BeExactly 'PreparingRecovery'
+            [IO.File]::Exists($commitment) | Should -BeFalse
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+            $fixture.operations.Count | Should -Be 0
+            $fixture.launches | Should -Be 0
         }
 
         It 'retains <Failure> with a confirmed exit and restores the previous release on correction' -ForEach @(

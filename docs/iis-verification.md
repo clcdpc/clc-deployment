@@ -5,7 +5,7 @@ Actual Windows Server 2022/IIS commissioning and SSRS Web integration and accept
 | Check | Required observation |
 | --- | --- |
 | Initialization Preview | Exact canonical root and IIS settings, with no filesystem or IIS changes |
-| Initialize | One dedicated site and pool, stopped with zero workers, zero bindings, and both auto-start flags disabled |
+| Initialize | One dedicated unbound site reporting Stopped, Unknown or Unavailable. The pool reports Stopped, with zero workers and both auto-start flags disabled. Both deployment records exist. |
 | Manual configuration | Correct expected account, HTTPS certificate, runtime access, external configuration and the configured DEV runtime or fixed Production runtime for the target |
 | Read-only validation | ReadyForFirstDeployment with the configured site and pool still stopped |
 | First tagged release | Correct source/target, readiness matching release and configuration, Started site and pool, one worker, both auto-start flags enabled |

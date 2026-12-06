@@ -88,7 +88,7 @@ jobs:
         run: |
           & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tests/Test-ConventionalPackage.ps1 -DotnetPath $env:CLC_PINNED_DOTNET -Work (Join-Path $env:CLC_HOSTED_SCRATCH 'conventional')
           if ($LASTEXITCODE -ne 0) { throw 'Application package qualification failed' }
-      - name: Install the verified .NET 10 Hosting Bundle for native Preview
+      - name: Install the verified .NET 10 Hosting Bundle for native IIS qualification
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -121,6 +121,7 @@ jobs:
         shell: pwsh
         env:
           CLC_REQUIRE_NATIVE_PREVIEW: '1'
+          CLC_REQUIRE_NATIVE_INITIALIZE: '1'
         run: |
           $env:TEMP = $env:CLC_HOSTED_SCRATCH
           $env:TMP = $env:CLC_HOSTED_SCRATCH

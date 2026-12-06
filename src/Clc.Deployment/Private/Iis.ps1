@@ -127,8 +127,9 @@ function Assert-ClcIisOwnership {
 
 function Test-ClcIisPoolSettings {
     param($Pool)
+    $enable32Bit=$Pool.Enable32BitAppOnWin64
     return $Pool.ManagedRuntimeVersion -ceq '' -and $Pool.ManagedPipelineMode.ToString() -ceq 'Integrated' -and
-        -not $Pool.Enable32BitAppOnWin64 -and $Pool.ProcessModel.MaxProcesses -eq 1 -and
+        $enable32Bit -is [bool] -and -not $enable32Bit -and $Pool.ProcessModel.MaxProcesses -eq 1 -and
         $Pool.ProcessModel.LoadUserProfile -and $Pool.Recycling.DisallowOverlappingRotation
 }
 
@@ -190,15 +191,44 @@ function Add-ClcIisResources {
     $null=$apps.Add($app)
     $null=$sites.Add($site)
 }
-function Get-ClcIisState {
-    param($Manager,$Resources)
-    $workers=0; $observed=0
-    foreach ($worker in $Manager.WorkerProcesses) {
-        if (++$observed -gt 4096) { Stop-ClcError Clc.IisStateUnknown 'IIS worker inventory exceeded the inspection bound.' }
-        if ($worker.AppPoolName -ieq $Resources.pool.Name) { $workers++ }
+function Get-ClcIisRuntimeState {
+    param($Resource,[ValidateSet('site','pool')][string] $Kind,[switch] $UnboundInitialization)
+    # PowerShell property access can turn a throwing native getter into $null.
+    try { $state=$Resource.get_State() }
+    catch {
+        $cause=$_.Exception.GetBaseException()
+        # ERROR_OBJECT_NOT_FOUND means the freshly committed unbound site lacks a runtime object.
+        if ($Kind -ceq 'site' -and $UnboundInitialization -and $cause -is [Runtime.InteropServices.COMException] -and
+            $cause.HResult -eq 0x800710D8) { return 'Unavailable' }
+        Stop-ClcError Clc.IisStateUnknown "Could not inspect the IIS $Kind runtime state. Check local IIS diagnostics."
     }
-    return @{siteState=$Resources.site.State.ToString();poolState=$Resources.pool.State.ToString();workerCount=$workers;
-        siteAutoStart=[bool]$Resources.site.ServerAutoStart;poolAutoStart=[bool]$Resources.pool.AutoStart}
+    if ($null -eq $state) { return 'Unavailable' }
+    return $state.ToString()
+}
+function Get-ClcIisState {
+    param($Manager,$Resources,[switch] $UnboundInitialization)
+    $workers=0; $observed=0
+    try {
+        $inventory=$Manager.WorkerProcesses
+        $poolName=$Resources.pool.Name
+        if ($null -eq $inventory -or -not $poolName) { Stop-ClcError Clc.IisStateUnknown 'Could not inspect the IIS worker inventory.' }
+        foreach ($worker in $inventory) {
+            if (++$observed -gt 4096) { Stop-ClcError Clc.IisStateUnknown 'IIS worker inventory exceeded the inspection bound.' }
+            $workerPool=$worker.AppPoolName
+            if (-not $workerPool) { Stop-ClcError Clc.IisStateUnknown 'Could not identify the pool for an observed IIS worker.' }
+            if ($workerPool -ieq $poolName) { $workers++ }
+        }
+    } catch {
+        if ($_.FullyQualifiedErrorId -ceq 'Clc.IisStateUnknown,Stop-ClcError') { throw }
+        Stop-ClcError Clc.IisStateUnknown 'Could not inspect the IIS worker inventory.'
+    }
+    $siteState=Get-ClcIisRuntimeState $Resources.site site -UnboundInitialization:$UnboundInitialization
+    $poolState=Get-ClcIisRuntimeState $Resources.pool pool
+    $siteAutoStart=$Resources.site.ServerAutoStart; $poolAutoStart=$Resources.pool.AutoStart
+    if ($siteAutoStart -isnot [bool] -or $poolAutoStart -isnot [bool]) {
+        Stop-ClcError Clc.IisStateUnknown 'Could not inspect the IIS automatic-start settings.'
+    }
+    return @{siteState=$siteState;poolState=$poolState;workerCount=$workers;siteAutoStart=$siteAutoStart;poolAutoStart=$poolAutoStart}
 }
 
 function ConvertTo-ClcBindingHostname {
@@ -370,10 +400,10 @@ function Invoke-ClcIisChange {
                 $resources.pool.AutoStart=$true
                 $manager.CommitChanges()
             }
-            StopSite { if ($resources.site.State.ToString() -ne 'Stopped') { $null=$resources.site.Stop() } }
-            StopPool { if ($resources.pool.State.ToString() -ne 'Stopped') { $null=$resources.pool.Stop() } }
-            StartPool { if ($resources.pool.State.ToString() -ne 'Started') { $null=$resources.pool.Start() } }
-            StartSite { if ($resources.site.State.ToString() -ne 'Started') { $null=$resources.site.Start() } }
+            StopSite { if ((Get-ClcIisRuntimeState $resources.site site) -cne 'Stopped') { $null=$resources.site.Stop() } }
+            StopPool { if ((Get-ClcIisRuntimeState $resources.pool pool) -cne 'Stopped') { $null=$resources.pool.Stop() } }
+            StartPool { if ((Get-ClcIisRuntimeState $resources.pool pool) -cne 'Started') { $null=$resources.pool.Start() } }
+            StartSite { if ((Get-ClcIisRuntimeState $resources.site site) -cne 'Started') { $null=$resources.site.Start() } }
         }
         Assert-ClcDeadline $clock 60
     } finally { $manager.Dispose() }
