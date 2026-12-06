@@ -71,6 +71,8 @@ function Open-ClcIis {
         try {
             $exists = Test-ClcStorageEntry $path
             if ($exists) { $null = Get-ClcPathObservation $path $handles -SystemFile }
+        } catch [NotSupportedException] {
+            Stop-ClcError Clc.IisUnavailable 'Could not validate the native IIS management assembly. The path must use a native local NTFS volume.'
         } catch {
             $detail = if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { $_.Exception.Message }
                 else { 'Check the native IIS directory and administrator read access.' }

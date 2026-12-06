@@ -28,6 +28,16 @@ Describe 'Sanitized host preflight findings' {
         ($result | ConvertTo-Json -Depth 5) | Should -Not -Match 'private exception sentinel'
     }
 
+    It 'reports a sanitized native I/O finding for a missing IIS configuration file' {
+        $finding = & (Get-Module Clc.Deployment) {
+            param($Path)
+            try { Assert-ClcStoragePath $Path -SystemPath -Resource 'IIS configuration file' }
+            catch { Get-ClcSafeFinding $_ }
+        } (Join-Path $TestDrive 'private-config-sentinel.config')
+        $finding.code | Should -BeExactly 'Clc.UnsafePath'
+        $finding.message | Should -BeExactly 'IIS configuration file. Could not open or inspect the native path. Check that it exists and is readable.'
+    }
+
     It 'names the ACL check and keeps administrator failures distinct' -ForEach @(
         @{ AclFailure=$true; Code='Clc.HostPreflightFailed'; Message='*verify administrator access to native ProgramData*' }
         @{ AclFailure=$false; Code='Clc.InsufficientAccess'; Message='*needs write access to local IIS configuration*' }

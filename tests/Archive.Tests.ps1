@@ -7,6 +7,28 @@ BeforeAll {
     $seedBytes = [IO.File]::ReadAllBytes($seed.archivePath)
 }
 AfterAll { Remove-TestWorkspace $seedWorkspace }
+Describe 'Release inspection path error codes' {
+    It 'reports an archive error for a missing ZIP at <RelativePath>' -ForEach @(
+        @{RelativePath='missing.zip'},@{RelativePath='missing-directory\missing.zip'}
+    ) {
+        $path = Join-Path $TestDrive $RelativePath
+        Test-TestRejection { Test-ClcRelease -ArchivePath $path } 'Clc.UnsafeArchive,Test-ClcRelease'
+    }
+
+    It 'reports an archive error when a valid ZIP cannot be opened for reading' {
+        $path = Join-Path $TestDrive 'busy.zip'
+        [IO.File]::WriteAllBytes($path,$seedBytes)
+        $stream = [IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
+        try { Test-TestRejection { Test-ClcRelease -ArchivePath $path } 'Clc.UnsafeArchive,Test-ClcRelease' }
+        finally { $stream.Dispose() }
+    }
+
+    It 'keeps the path error for a stream-qualified archive path' {
+        $path = (Join-Path $TestDrive 'release.zip') + ':stream'
+        Test-TestRejection { Test-ClcRelease -ArchivePath $path } 'Clc.UnsafePath,Test-ClcRelease'
+    }
+}
+
 Describe 'Complete raw ZIP validation without extraction' {
     BeforeEach {
         $workspace = New-TestWorkspace

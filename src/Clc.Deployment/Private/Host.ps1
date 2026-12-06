@@ -48,6 +48,8 @@ function Get-ClcFileX64 {
         $pe=[byte[]]::new(6)
         $stream.ReadExactly($pe)
         return [BitConverter]::ToUInt32($pe,0) -eq 0x00004550 -and [BitConverter]::ToUInt16($pe,4) -eq 0x8664
+    } catch [NotSupportedException] {
+        Stop-ClcError Clc.HostingUnavailable "Could not validate the $Resource. The file must use a native local NTFS volume."
     } catch {
         $detail=if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { $_.Exception.Message }
             else { 'Check local read access and the x64 .NET 10 Hosting Bundle installation.' }
@@ -113,9 +115,10 @@ function Assert-ClcStoragePath {
     param([string] $Path,[switch] $Directory,[switch] $SystemPath,[string] $Resource='Managed application storage')
     $handles=[Collections.Generic.List[IDisposable]]::new()
     try { $null=Get-ClcPathObservation $Path $handles -Directory:$Directory -AllowVolumeRoot:($SystemPath -and $Directory) -SystemFile:($SystemPath -and -not $Directory) }
+    catch [NotSupportedException] { Stop-ClcError Clc.UnsafePath "$Resource. The path must use a native local NTFS volume." }
     catch {
         if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { Stop-ClcError Clc.UnsafePath "$Resource. $($_.Exception.Message)" }
-        Stop-ClcError Clc.UnsafePath "$Resource. Could not inspect the native path. Check local read access."
+        Stop-ClcError Clc.UnsafePath "$Resource. Could not open or inspect the native path. Check that it exists and is readable."
     }
     finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }

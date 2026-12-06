@@ -276,8 +276,7 @@ function Assert-ClcPathSpelling {
             Assert-ClcPathComponent $components[$i] -AllowTemporary:$ownedLeaf
         }
     }
-    try { $driveTarget = [Clc.Foundation.NativePaths]::DriveTarget($Path.Substring(0,2)) }
-    catch { Stop-ClcError Clc.UnsafePath 'Could not resolve the local drive mapping.' }
+    $driveTarget = [Clc.Foundation.NativePaths]::DriveTarget($Path.Substring(0,2))
     if ($driveTarget -cnotmatch '^\\Device\\HarddiskVolume[0-9]+$') {
         Stop-ClcError Clc.UnsafePath 'The drive must map directly to a local NTFS volume.'
     }
@@ -328,7 +327,7 @@ function Get-ClcProgramDataRoot {
     try { Assert-ClcPathSpelling $path }
     catch {
         if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { Stop-ClcError Clc.UnsafePath "Native ProgramData. $($_.Exception.Message)" }
-        Stop-ClcError Clc.UnsafePath 'Could not validate the native ProgramData path.'
+        Stop-ClcError Clc.UnsafePath 'Could not validate the native ProgramData path. Check its local drive mapping.'
     }
     if ($env:ProgramData -and -not $env:ProgramData.Equals($path,[StringComparison]::OrdinalIgnoreCase)) {
         Stop-ClcError Clc.UnsafePath 'The ProgramData environment setting differs from the native Windows known folder.'
@@ -364,16 +363,13 @@ function Get-ClcPathObservation {
     }
     $facts = $null
     foreach ($part in $parts) {
-        try {
-            $handle = if ($PinnedDirectory -and $part -ceq $Path) { [Clc.Foundation.NativePaths]::OpenPinnedDirectory($part) }
-                else { [Clc.Foundation.NativePaths]::Open($part) }
-            $Handles.Add($handle)
-            $facts = [Clc.Foundation.NativePaths]::Observe($handle)
-        } catch [NotSupportedException] { Stop-ClcError Clc.UnsafePath 'The path must use a native local NTFS volume.' }
-        catch { Stop-ClcError Clc.UnsafePath 'Could not open or inspect the native path. Check that it exists and is readable.' }
+        # Let the caller classify native I/O failures.
+        $handle = if ($PinnedDirectory -and $part -ceq $Path) { [Clc.Foundation.NativePaths]::OpenPinnedDirectory($part) }
+            else { [Clc.Foundation.NativePaths]::Open($part) }
+        $Handles.Add($handle)
+        $facts = [Clc.Foundation.NativePaths]::Observe($handle)
         if (($facts.Attributes -band 0x400) -ne 0) { Stop-ClcError Clc.UnsafePath 'Reparse points are not allowed in the path.' }
-        try { $longPath = [Clc.Foundation.NativePaths]::LongPath($part) }
-        catch { Stop-ClcError Clc.UnsafePath 'Could not resolve the long name of the native path.' }
+        $longPath = [Clc.Foundation.NativePaths]::LongPath($part)
         if (-not $facts.CanonicalPath.Equals($part,[StringComparison]::OrdinalIgnoreCase) -or
             -not $longPath.Equals($part,[StringComparison]::OrdinalIgnoreCase)) {
             Stop-ClcError Clc.UnsafePath 'The path does not match its canonical native name.'
@@ -434,12 +430,9 @@ function Get-ClcChildPathObservation {
 
 function Open-ClcReadFile {
     param([string] $Path, $Facts, [Collections.Generic.List[IDisposable]] $Handles, [switch] $SystemFile)
-    try {
-        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-        $Handles.Add($stream)
-        $opened = [Clc.Foundation.NativePaths]::Observe($stream.SafeFileHandle)
-    } catch [NotSupportedException] { Stop-ClcError Clc.UnsafePath 'The file must use a native local NTFS volume.' }
-    catch { Stop-ClcError Clc.UnsafePath 'Could not open or inspect the native file for reading.' }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $Handles.Add($stream)
+    $opened = [Clc.Foundation.NativePaths]::Observe($stream.SafeFileHandle)
     if (($opened.Attributes -band 0x410) -ne 0) { Stop-ClcError Clc.UnsafePath 'The opened path must be a regular file without a reparse point.' }
     if ($opened.VolumeId -cne $Facts.VolumeId -or $opened.FileId -cne $Facts.FileId -or
         -not $opened.PhysicalPath.Equals($Facts.PhysicalPath,[StringComparison]::OrdinalIgnoreCase)) {
