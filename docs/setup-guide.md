@@ -19,6 +19,19 @@ Review Preview's planned paths and IIS settings. For a blocked Preview, inspect 
 
 The new site has zero bindings and the pool uses an inert ApplicationPoolIdentity. Both remain stopped and have automatic startup disabled. The initializer sets Integrated pipeline, No Managed Code, x64, one worker, Load User Profile, and disabled overlapping recycling.
 
+### Investigate a blocked Preview
+
+Preview reports the `Clc.*` finding code and a short diagnostic. Workflow summaries can include those fields. Run local inspection from a fresh, elevated x64 PowerShell 7 process. Use the [unpublished candidate procedure](installation.md#preview-an-unpublished-candidate) when qualifying a reviewed commit on a pilot host.
+
+| Finding | Local inspection |
+| --- | --- |
+| Native ProgramData or IIS configuration | Compare the `ProgramData` environment value with `[Environment]::GetFolderPath('CommonApplicationData')`. Use Advanced Security Settings in Explorer to check effective access for the elevated operator on ProgramData and the native `System32\inetsrv\config\applicationHost.config`. Initialization preflight checks create-directory and IIS configuration write access even during Preview. |
+| Native IIS management | Check that `System32\inetsrv\Microsoft.Web.Administration.dll` exists under Windows. Run `fsutil.exe hardlink list (Join-Path ([Environment]::SystemDirectory) 'inetsrv\Microsoft.Web.Administration.dll')` to inspect its links locally. For a loader or ServerManager error, use a fresh elevated x64 process and check IIS Management Scripts and Tools and local IIS events. |
+| Hosting runtime | In IIS Manager, inspect the `AspNetCoreModuleV2` global module registration. It must resolve to `IIS\Asp.Net Core Module\V2\aspnetcorev2.dll` under native Program Files. Check its file version and run `& (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'dotnet\dotnet.exe') --list-runtimes` locally for stable `Microsoft.NETCore.App` and `Microsoft.AspNetCore.App` 10.0 versions. |
+| Unsafe path or file identity | Check the named resource for an unexpected path spelling, volume mapping, reparse point, file type, link count, or named stream. `Get-Item -LiteralPath $path -Stream *` lists stream names for a file. If the reported identity changed between observation and opening, check for concurrent maintenance and retry after it finishes. Preserve deployment records and existing files. |
+
+Windows can maintain multiple NTFS hard links to one system file, such as a System32 installation path and its WinSxS component-store path. The toolkit accepts those links during private read-only checks of the native IIS configuration and assembly, the native .NET executable, and the registered Hosting Bundle DLL at its standard x64 path. Those checks still verify local NTFS storage, canonical identity, file type, reparse points, and named streams. Managed application files, deployment records, archives, backups, and temporary files require one hard link so a change by one name cannot also affect another path. Keep system link listings, IIS events, and configuration inspection on the server. [Microsoft Hosting Bundle documentation](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/iis/hosting-bundle?view=aspnetcore-10.0)
+
 ## 3. Configure the stopped site and pool
 
 In IIS Manager, configure the pool with the expected specific, distinct nonadministrator service account. Add one or more HTTPS bindings with explicit DNS hostnames and ports. Select a current hostname-matching certificate with a private key in a local machine store for each. Install the server-authentication chain so local machine trust can validate it offline. Use SNI for distinct names sharing an address and port. Each binding needs a reachable HTTPS listener on an address assigned to this server. Readiness connects directly to that address with the binding hostname for HTTP and TLS, even while public DNS points elsewhere.

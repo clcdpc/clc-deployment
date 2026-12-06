@@ -2,6 +2,15 @@
 
 The repository uses one version for the PowerShell toolkit and `Clc.Deployment.AspNetCore`. See [Releases](https://github.com/clcdpc/clc-deployment/releases) for versions actually published from this clean-history repository. The release tag is authoritative: for example, `v0.1.0-beta.3` builds both artifacts as `0.1.0-beta.3`, and `v0.1.0` builds both as `0.1.0`. Do not edit `VERSION` or the source module manifest to release; they retain the untagged development fallback.
 
+## Planned v0.1.0-beta.12
+
+- Accept legitimate NTFS hard links when inspecting trusted native Windows and Hosting Bundle files read-only. Keep the single-link requirement for managed deployment files.
+- Report specific path, IIS management, administrator access and hosting runtime failures during host initialization.
+- Cover native Windows hard links and the IIS management boundary in Windows tests, with public Preview coverage when the hosted image has the required Hosting Bundle.
+- Keep existing consumer contracts, provisioning and deployment records compatible. The update requires zero migration steps.
+
+The planned companion version is `Clc.Deployment.AspNetCore 0.1.0-beta.12`. The release awaits [unpublished DEVWEB Preview acceptance](installation.md#preview-an-unpublished-candidate) and explicit authorization for merge and publication.
+
 ## Version identity
 
 The accepted format is a bounded SemVer subset: three numeric core components that fit PowerShell's `System.Version`, optionally followed by dot-separated prerelease identifiers. Numeric components and numeric prerelease identifiers cannot have leading zeroes. Build metadata (`+...`) is not supported. A stable module manifest omits `PrivateData.PSData.Prerelease`; the module reports its core version without a trailing hyphen. A prerelease manifest stores only the prerelease portion in that field.

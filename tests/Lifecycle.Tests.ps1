@@ -237,6 +237,16 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 0 -Exactly
     }
 
+    It 'reports a sanitized hard-link finding for an ordinary deployment record' {
+        $null=Initialize-ClcDeploymentHost -Operation Initialize @initialize
+        $null=New-Item -ItemType HardLink -Path (Join-Path $fixture.parent 'private-record-alias.json') -Target $fixture.layout.hostRecord
+        $result=Initialize-ClcDeploymentHost -Operation Preview @initialize
+        $result.status | Should -BeExactly 'Blocked'
+        @($result.findings[0].Keys | Sort-Object) | Should -Be @('code','message') -Because 'existing workflow summaries read those two fields'
+        $result.findings[0].code | Should -BeExactly 'Clc.UnsafePath'
+        $result.findings[0].message | Should -BeExactly 'Deployment record. A managed file must have exactly one hard link.'
+    }
+
     It 'reports a missing host, missing manual settings and ready stopped host without exposing secrets' {
         (Test-ClcDeploymentHost @identity).status | Should -Be 'NotInitialized'
         $null=Initialize-ClcDeploymentHost -Operation Initialize @initialize

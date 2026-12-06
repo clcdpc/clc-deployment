@@ -67,7 +67,7 @@ function Read-ClcHeldFile {
         [Diagnostics.Stopwatch] $Clock=$null, [int] $Seconds=300)
     if ($null -eq $Clock) { $Clock=[Diagnostics.Stopwatch]::StartNew() }
     $facts = Get-ClcPathObservation $Path $Handles -SystemFile:$SystemFile -Temporary:$Temporary
-    $stream = Open-ClcReadFile $Path $facts $Handles
+    $stream = Open-ClcReadFile $Path $facts $Handles -SystemFile:$SystemFile
     $digest = Read-ClcStream $stream $Limit $Clock -Capture:(-not $NoCapture) -Seconds $Seconds
     $stream.Position = 0
     return @{ path=$Path; facts=$facts; stream=$stream; bytes=$digest.bytes; sha256=$digest.sha256 }

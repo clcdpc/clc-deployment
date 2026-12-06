@@ -64,21 +64,32 @@ function Assert-ClcIisPhysicalIsolation {
 
 
 function Open-ClcIis {
-    $path = Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32\inetsrv\Microsoft.Web.Administration.dll'
+    try { $path = Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32\inetsrv\Microsoft.Web.Administration.dll' }
+    catch { Stop-ClcError Clc.IisUnavailable 'Could not resolve the native Windows directory for IIS management.' }
     $handles = [Collections.Generic.List[IDisposable]]::new()
     try {
-        $null = Get-ClcPathObservation $path $handles -SystemFile
+        try {
+            $exists = Test-ClcStorageEntry $path
+            if ($exists) { $null = Get-ClcPathObservation $path $handles -SystemFile }
+        } catch {
+            $detail = if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { $_.Exception.Message }
+                else { 'Check the native IIS directory and administrator read access.' }
+            Stop-ClcError Clc.IisUnavailable "Could not validate the native IIS management assembly. $detail"
+        }
+        if (-not $exists) { Stop-ClcError Clc.IisUnavailable 'The native IIS management assembly is missing. Check IIS Management Scripts and Tools.' }
         $type = 'Microsoft.Web.Administration.ServerManager' -as [type]
         if ($null -eq $type) {
-            Add-Type -LiteralPath $path
+            try { Add-Type -LiteralPath $path -ErrorAction Stop }
+            catch { Stop-ClcError Clc.IisUnavailable 'Could not load the native IIS management assembly. Check local IIS servicing and PowerShell architecture.' }
             $type = 'Microsoft.Web.Administration.ServerManager' -as [type]
         }
-        if ($null -eq $type -or $type.Assembly.IsDynamic -or $type.Assembly.Location -ine $path) {
-            Stop-ClcError Clc.IisUnavailable 'Load IIS management components from the native Windows IIS installation.'
+        if ($null -eq $type -or $type.Assembly.IsDynamic -or $type.Assembly.GetName().Name -cne 'Microsoft.Web.Administration' -or
+            -not $type.Assembly.Location.Equals($path,[StringComparison]::OrdinalIgnoreCase)) {
+            Stop-ClcError Clc.IisUnavailable 'The IIS ServerManager type has an unexpected assembly identity or location. Use a fresh x64 PowerShell process.'
         }
-        return [Activator]::CreateInstance($type)
-    } catch { Stop-ClcError Clc.IisUnavailable 'Install IIS and its management components and use an elevated x64 PowerShell session.' }
-    finally { foreach ($handle in $handles) { $handle.Dispose() } }
+        try { return [Activator]::CreateInstance($type) }
+        catch { Stop-ClcError Clc.IisUnavailable 'Could not initialize IIS ServerManager. Check local IIS configuration access and IIS diagnostics.' }
+    } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 
 function Get-ClcIisResources {

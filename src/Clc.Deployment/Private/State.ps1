@@ -97,7 +97,11 @@ function Read-ClcLocalRecord {
     param([string] $Path,[string] $Kind,[string] $RuntimeSid,[string[]] $WorkerGroups)
     $handles=[Collections.Generic.List[IDisposable]]::new()
     try {
-        $file=Read-ClcHeldFile $Path $handles
+        try { $file=Read-ClcHeldFile $Path $handles }
+        catch {
+            if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { Stop-ClcError Clc.UnsafePath "Deployment record. $($_.Exception.Message)" }
+            throw
+        }
         $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups
         $record=Read-ClcJson $file.bytes $Kind
         if ($Kind -ceq 'host') { $record.Remove('readinessUri') }

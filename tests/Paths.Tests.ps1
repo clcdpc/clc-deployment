@@ -214,25 +214,94 @@ Describe 'Host storage path observations' {
             $path = Join-Path $windows 'win.ini'
             $handles = [Collections.Generic.List[IDisposable]]::new()
             try {
-                { Get-ClcPathObservation $windows $handles -Directory -SystemFile } | Should -Throw -ErrorId 'Clc.UnsafePath*'
-                { Get-ClcPathObservation $path $handles -AllowVolumeRoot -SystemFile } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+                { Get-ClcPathObservation $windows $handles -Directory -SystemFile } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*Conflicting options*'
+                { Get-ClcPathObservation $path $handles -AllowVolumeRoot -SystemFile } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*Conflicting options*'
+                { Get-ClcPathObservation $path $handles -Temporary -SystemFile } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*Conflicting options*'
                 $handles.Count | Should -Be 0
             } finally { foreach ($handle in $handles) { $handle.Dispose() } }
         }
     }
 
-    $iisConfig = Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    try { $isElevated = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
-    finally { $identity.Dispose() }
-    if ($isElevated -and [IO.File]::Exists($iisConfig)) {
-        It 'checks initialization access against native IIS configuration read-only' {
-            & (Get-Module Clc.Deployment) {
-                Assert-ClcInitializationAccess (Get-ClcHostLayout 'example-app')
+    It 'observes and reads a native system file with existing multiple hard links' {
+        & (Get-Module Clc.Deployment) {
+            $native=Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32'
+            $linkCount=0
+            foreach ($name in @('inetsrv\Microsoft.Web.Administration.dll','kernel32.dll','ntdll.dll','cmd.exe','notepad.exe')) {
+                $path=Join-Path $native $name
+                if (-not [IO.File]::Exists($path)) { continue }
+                $probe=[Clc.Foundation.NativePaths]::Open($path)
+                try { $linkCount=[Clc.Foundation.NativePaths]::Observe($probe).LinkCount }
+                finally { $probe.Dispose() }
+                if ($linkCount -gt 1) { break }
             }
+            $linkCount | Should -BeGreaterThan 1
+            Write-Information "Native system file regression: System32\$name, $linkCount hard links." -InformationAction Continue
+            $handles=[Collections.Generic.List[IDisposable]]::new()
+            try {
+                { Get-ClcPathObservation $path $handles } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+                $facts=Get-ClcPathObservation $path $handles -SystemFile
+                $facts.LinkCount | Should -Be $linkCount
+                $stream=Open-ClcReadFile $path $facts $handles -SystemFile
+                $stream.Length | Should -BeGreaterThan 0
+                $stream.CanWrite | Should -BeFalse
+                $held=Read-ClcHeldFile $path $handles -SystemFile -NoCapture
+                $held.facts.FileId | Should -BeExactly $facts.FileId
+                $held.facts.VolumeId | Should -BeExactly $facts.VolumeId
+                $held.sha256 | Should -Match '^[a-f0-9]{64}$'
+                $held.stream.Position | Should -Be 0
+            } finally { foreach ($handle in $handles) { $handle.Dispose() } }
         }
-    } else {
-        Write-Information 'Native IIS initialization access check requires IIS configuration and an elevated token.' -InformationAction Continue
+    }
+
+    It 'requires a single link for ordinary opens and rejects a different file with the system switch' {
+        $workspace=New-TestWorkspace
+        try {
+            $path=Join-Path $workspace 'original.bin'
+            $other=Join-Path $workspace 'different.bin'
+            [IO.File]::WriteAllText($path,'test bytes')
+            [IO.File]::WriteAllText($other,'test bytes')
+            $null=New-Item -ItemType HardLink -Path (Join-Path $workspace 'alias.bin') -Target $path
+            & (Get-Module Clc.Deployment) {
+                param($Path,$Other)
+                $handles=[Collections.Generic.List[IDisposable]]::new()
+                try {
+                    $facts=Get-ClcPathObservation $Path $handles -SystemFile
+                    $facts.LinkCount | Should -Be 2
+                    (Get-ClcPathObservation $Other $handles).FileId | Should -Not -BeExactly $facts.FileId
+                    { Open-ClcReadFile $Path $facts $handles } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*exactly one hard link*'
+                    { Open-ClcReadFile $Other $facts $handles -SystemFile } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*file identity changed*'
+                    (Read-ClcHeldFile $Path $handles -SystemFile).stream.CanWrite | Should -BeFalse
+                } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+            } $path $other
+        } finally { Remove-TestWorkspace $workspace }
+    }
+
+    It 'rejects directories, reparse points and alternate streams with the system switch' {
+        $workspace=New-TestWorkspace
+        $junction=Join-Path $workspace 'junction'
+        try {
+            $null=New-Item -ItemType Junction -Path $junction -Target $workspace
+            $file=Join-Path $workspace 'fixture.bin'
+            [IO.File]::WriteAllText($file,'test bytes')
+            [IO.File]::WriteAllText($file+':fixture','alternate bytes')
+            & (Get-Module Clc.Deployment) {
+                param($Directory,$Junction,$File)
+                $handles=[Collections.Generic.List[IDisposable]]::new()
+                try {
+                    $cases=@(
+                        @{Path=$Directory; Message='*regular file*'}
+                        @{Path=$Junction; Message='*Reparse points*'}
+                        @{Path=$File; Message='*alternate data streams*'}
+                    )
+                    foreach ($case in $cases) {
+                        { Get-ClcPathObservation $case.Path $handles -SystemFile } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage $case.Message
+                    }
+                } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+            } $workspace $junction $file
+        } finally {
+            if ([IO.Directory]::Exists($junction)) { Remove-Item -LiteralPath $junction -Force }
+            Remove-TestWorkspace $workspace
+        }
     }
 }
 

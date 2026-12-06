@@ -201,25 +201,27 @@ namespace Clc.Foundation {
             if (!GetFileInformationByHandle(handle, out info)) throw Failure();
             var fs = new StringBuilder(32);
             uint serial, max, flags;
-            if (!GetVolumeInformationByHandleW(handle, null, 0, out serial, out max, out flags, fs, 32) || fs.ToString() != "NTFS") throw Failure();
+            if (!GetVolumeInformationByHandleW(handle, null, 0, out serial, out max, out flags, fs, 32)) throw Failure();
+            if (fs.ToString() != "NTFS") throw new NotSupportedException();
             string dos = FinalPath(handle, 0);
             string volume = FinalPath(handle, 1);
-            if (!dos.StartsWith(@"\\?\") || !volume.StartsWith(@"\\?\Volume{")) throw Failure();
+            if (!dos.StartsWith(@"\\?\") || !volume.StartsWith(@"\\?\Volume{")) throw new NotSupportedException();
             int end = volume.IndexOf('}');
             return new PathFacts { CanonicalPath=dos.Substring(4), VolumeId=volume.Substring(0,end+2).ToLowerInvariant(),
                 PhysicalPath=volume.Substring(0,end+2).ToLowerInvariant()+volume.Substring(end+2),
                 FileId=(((ulong)info.IndexHigh << 32) | info.IndexLow).ToString("x16"), Attributes=info.Attributes, LinkCount=info.Links };
         }
-        public static void CheckStreams(string path) {
+        public static bool HasNamedStreams(string path) {
             StreamInfo info;
             IntPtr handle = FindFirstStreamW(path, 0, out info, 0);
             if (handle == new IntPtr(-1)) {
-                if (Marshal.GetLastWin32Error() == 38) return; // empty stream enumeration
+                if (Marshal.GetLastWin32Error() == 38) return false; // empty stream enumeration
                 throw Failure();
             }
             try {
-                do { if (info.Name != "::$DATA") throw Failure(); } while (FindNextStreamW(handle, out info));
+                do { if (info.Name != "::$DATA") return true; } while (FindNextStreamW(handle, out info));
                 if (Marshal.GetLastWin32Error() != 38) throw Failure();
+                return false;
             } finally { FindClose(handle); }
         }
     }
@@ -232,7 +234,7 @@ function Assert-ClcPathComponent {
     if ($Name -isnot [string] -or -not $Name -or $Name -in @('.','..') -or $Name -match '[\x00-\x1f\x7f\\/:*?"<>|]' -or $Name -match '[. ]$' -or
         ($Ascii -and $Name -cnotmatch '^[A-Za-z0-9_.-]+$') -or
         (-not $AllowTemporary -and $Name.StartsWith('.clc-', [StringComparison]::OrdinalIgnoreCase)) -or
-        $Name -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])($|\.)') { Stop-ClcError $Code }
+        $Name -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])($|\.)') { Stop-ClcError $Code 'Invalid path component spelling.' }
 }
 
 function Assert-ClcArchiveName {
@@ -263,7 +265,10 @@ function Test-ClcPathAncestry {
 
 function Assert-ClcPathSpelling {
     param([string] $Path, [switch] $Temporary)
-    if (-not $IsWindows -or $Path.Length -gt 240 -or $Path -cnotmatch '^[A-Za-z]:\\' -or $Path.Substring(2).Contains(':')) { Stop-ClcError Clc.UnsafePath }
+    if (-not $IsWindows) { Stop-ClcError Clc.UnsafePath 'Use native local Windows NTFS storage.' }
+    if ($Path.Length -gt 240 -or $Path -cnotmatch '^[A-Za-z]:\\' -or $Path.Substring(2).Contains(':')) {
+        Stop-ClcError Clc.UnsafePath 'Use a full local drive path of at most 240 characters without a stream name.'
+    }
     if ($Path.Length -gt 3) {
         $components=$Path.Substring(3).Split('\')
         for ($i=0;$i -lt $components.Count;$i++) {
@@ -271,7 +276,11 @@ function Assert-ClcPathSpelling {
             Assert-ClcPathComponent $components[$i] -AllowTemporary:$ownedLeaf
         }
     }
-    if ([Clc.Foundation.NativePaths]::DriveTarget($Path.Substring(0,2)) -cnotmatch '^\\Device\\HarddiskVolume[0-9]+$') { Stop-ClcError Clc.UnsafePath }
+    try { $driveTarget = [Clc.Foundation.NativePaths]::DriveTarget($Path.Substring(0,2)) }
+    catch { Stop-ClcError Clc.UnsafePath 'Could not resolve the local drive mapping.' }
+    if ($driveTarget -cnotmatch '^\\Device\\HarddiskVolume[0-9]+$') {
+        Stop-ClcError Clc.UnsafePath 'The drive must map directly to a local NTFS volume.'
+    }
 }
 
 function Assert-ClcProtectedPath {
@@ -314,32 +323,39 @@ function Assert-ClcProtectedPath {
 }
 
 function Get-ClcProgramDataRoot {
-    try {
-        $path=[Clc.Foundation.NativePaths]::ProgramData()
-        Assert-ClcPathSpelling $path
-        if ($env:ProgramData -and -not $env:ProgramData.Equals($path,[StringComparison]::OrdinalIgnoreCase)) { Stop-ClcError Clc.UnsafePath }
-        return $path
-    } catch { Stop-ClcError Clc.UnsafePath }
+    try { $path=[Clc.Foundation.NativePaths]::ProgramData() }
+    catch { Stop-ClcError Clc.UnsafePath 'Could not resolve native ProgramData. Check the Windows known folder and SystemDrive environment setting.' }
+    try { Assert-ClcPathSpelling $path }
+    catch {
+        if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { Stop-ClcError Clc.UnsafePath "Native ProgramData. $($_.Exception.Message)" }
+        Stop-ClcError Clc.UnsafePath 'Could not validate the native ProgramData path.'
+    }
+    if ($env:ProgramData -and -not $env:ProgramData.Equals($path,[StringComparison]::OrdinalIgnoreCase)) {
+        Stop-ClcError Clc.UnsafePath 'The ProgramData environment setting differs from the native Windows known folder.'
+    }
+    return $path
 }
 
 function Get-ClcDirectoryCaseFlags {
     param([Microsoft.Win32.SafeHandles.SafeFileHandle] $Handle)
     try { return [Clc.Foundation.NativePaths]::DirectoryCaseFlags($Handle) }
-    catch { Stop-ClcError Clc.UnsafePath }
+    catch { Stop-ClcError Clc.UnsafePath 'Could not inspect native directory case sensitivity.' }
 }
 
 function Assert-ClcNoNamedStreams {
     param([string] $Path)
-    try { [Clc.Foundation.NativePaths]::CheckStreams($Path) }
-    catch { Stop-ClcError Clc.UnsafePath }
+    try { $hasNamedStreams = [Clc.Foundation.NativePaths]::HasNamedStreams($Path) }
+    catch { Stop-ClcError Clc.UnsafePath 'Could not inspect native NTFS data streams.' }
+    if ($hasNamedStreams) { Stop-ClcError Clc.UnsafePath 'Named NTFS alternate data streams are not allowed.' }
 }
 
 function Get-ClcPathObservation {
     param([string] $Path, [Collections.Generic.List[IDisposable]] $Handles, [switch] $Directory, [switch] $AllowVolumeRoot, [switch] $SystemFile, [switch] $Temporary, [switch] $PinnedDirectory)
-    if ($PinnedDirectory -and -not $Directory) { Stop-ClcError Clc.UnsafePath }
-    if ($Temporary -and ($Directory -or $AllowVolumeRoot -or $SystemFile)) { Stop-ClcError Clc.UnsafePath }
+    if (($PinnedDirectory -and -not $Directory) -or ($Temporary -and ($Directory -or $AllowVolumeRoot -or $SystemFile)) -or
+        ($SystemFile -and ($Directory -or $AllowVolumeRoot))) {
+        Stop-ClcError Clc.UnsafePath 'Conflicting options for native path observation.'
+    }
     Assert-ClcPathSpelling $Path -Temporary:$Temporary
-    if ($SystemFile -and ($Directory -or $AllowVolumeRoot)) { Stop-ClcError Clc.UnsafePath }
     if (-not $AllowVolumeRoot -and -not $SystemFile) { Assert-ClcProtectedPath $Path }
     $parts = @($Path.Substring(0,3))
     if ($Path.Length -gt 3) {
@@ -348,22 +364,34 @@ function Get-ClcPathObservation {
     }
     $facts = $null
     foreach ($part in $parts) {
-        $handle = if ($PinnedDirectory -and $part -ceq $Path) { [Clc.Foundation.NativePaths]::OpenPinnedDirectory($part) }
-            else { [Clc.Foundation.NativePaths]::Open($part) }
-        $Handles.Add($handle)
-        $facts = [Clc.Foundation.NativePaths]::Observe($handle)
-        if (($facts.Attributes -band 0x10) -ne 0 -and (Get-ClcDirectoryCaseFlags $handle) -ne 0) { Stop-ClcError Clc.UnsafePath }
-        if (($facts.Attributes -band 0x400) -ne 0 -or -not $facts.CanonicalPath.Equals($part, [StringComparison]::OrdinalIgnoreCase) -or
-            -not [Clc.Foundation.NativePaths]::LongPath($part).Equals($part, [StringComparison]::OrdinalIgnoreCase)) { Stop-ClcError Clc.UnsafePath }
-        if (($facts.Attributes -band 0x10) -eq 0) {
-            if ($part -ne $Path -or $Directory -or $facts.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath }
+        try {
+            $handle = if ($PinnedDirectory -and $part -ceq $Path) { [Clc.Foundation.NativePaths]::OpenPinnedDirectory($part) }
+                else { [Clc.Foundation.NativePaths]::Open($part) }
+            $Handles.Add($handle)
+            $facts = [Clc.Foundation.NativePaths]::Observe($handle)
+        } catch [NotSupportedException] { Stop-ClcError Clc.UnsafePath 'The path must use a native local NTFS volume.' }
+        catch { Stop-ClcError Clc.UnsafePath 'Could not open or inspect the native path. Check that it exists and is readable.' }
+        if (($facts.Attributes -band 0x400) -ne 0) { Stop-ClcError Clc.UnsafePath 'Reparse points are not allowed in the path.' }
+        try { $longPath = [Clc.Foundation.NativePaths]::LongPath($part) }
+        catch { Stop-ClcError Clc.UnsafePath 'Could not resolve the long name of the native path.' }
+        if (-not $facts.CanonicalPath.Equals($part,[StringComparison]::OrdinalIgnoreCase) -or
+            -not $longPath.Equals($part,[StringComparison]::OrdinalIgnoreCase)) {
+            Stop-ClcError Clc.UnsafePath 'The path does not match its canonical native name.'
+        }
+        if (($facts.Attributes -band 0x10) -ne 0) {
+            if ((Get-ClcDirectoryCaseFlags $handle) -ne 0) { Stop-ClcError Clc.UnsafePath 'Case-sensitive directories are not allowed.' }
+        } else {
+            if ($part -ne $Path -or $Directory) { Stop-ClcError Clc.UnsafePath 'Expected a directory at this path component.' }
+            if ($facts.LinkCount -eq 0) { Stop-ClcError Clc.UnsafePath 'The native file has no active hard link.' }
+            if (-not $SystemFile -and $facts.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath 'A managed file must have exactly one hard link.' }
         }
         # Directories can have named $DATA streams too; those bytes are absent
         # from ordinary child enumeration and must never become cleanup material.
         Assert-ClcNoNamedStreams $part
     }
-    if ($Directory -and ($facts.Attributes -band 0x10) -eq 0) { Stop-ClcError Clc.UnsafePath }
-    if (-not $Directory -and ($facts.Attributes -band 0x10) -ne 0 -and -not $AllowVolumeRoot) { Stop-ClcError Clc.UnsafePath }
+    if (-not $Directory -and ($facts.Attributes -band 0x10) -ne 0 -and -not $AllowVolumeRoot) {
+        Stop-ClcError Clc.UnsafePath 'Expected a regular file at the path.'
+    }
     if (-not $AllowVolumeRoot -and -not $SystemFile) { Assert-ClcProtectedPath $Path $facts }
     return $facts
 }
@@ -395,17 +423,29 @@ function Get-ClcChildPathObservation {
         -not [Clc.Foundation.NativePaths]::LongPath($Path).Equals($Path,[StringComparison]::OrdinalIgnoreCase) -or
         ((($facts.Attributes -band 0x10) -ne 0) -ne [bool]$Directory)) { Stop-ClcError Clc.UnsafePath }
     if ($Directory) { if ((Get-ClcDirectoryCaseFlags $handle) -ne 0) { Stop-ClcError Clc.UnsafePath } }
-    else { if ($facts.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath } }
+    elseif ($facts.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath 'A managed file must have exactly one hard link.' }
     Assert-ClcNoNamedStreams $Path
     return $facts
-    } catch { Stop-ClcError Clc.UnsafePath }
+    } catch {
+        if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { throw }
+        Stop-ClcError Clc.UnsafePath 'Could not open or inspect the native child path.'
+    }
 }
 
 function Open-ClcReadFile {
-    param([string] $Path, $Facts, [Collections.Generic.List[IDisposable]] $Handles)
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    $Handles.Add($stream)
-    $opened = [Clc.Foundation.NativePaths]::Observe($stream.SafeFileHandle)
-    if ($opened.VolumeId -cne $Facts.VolumeId -or $opened.FileId -cne $Facts.FileId -or $opened.LinkCount -ne 1 -or ($opened.Attributes -band 0x410) -ne 0) { Stop-ClcError Clc.UnsafePath }
+    param([string] $Path, $Facts, [Collections.Generic.List[IDisposable]] $Handles, [switch] $SystemFile)
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $Handles.Add($stream)
+        $opened = [Clc.Foundation.NativePaths]::Observe($stream.SafeFileHandle)
+    } catch [NotSupportedException] { Stop-ClcError Clc.UnsafePath 'The file must use a native local NTFS volume.' }
+    catch { Stop-ClcError Clc.UnsafePath 'Could not open or inspect the native file for reading.' }
+    if (($opened.Attributes -band 0x410) -ne 0) { Stop-ClcError Clc.UnsafePath 'The opened path must be a regular file without a reparse point.' }
+    if ($opened.VolumeId -cne $Facts.VolumeId -or $opened.FileId -cne $Facts.FileId -or
+        -not $opened.PhysicalPath.Equals($Facts.PhysicalPath,[StringComparison]::OrdinalIgnoreCase)) {
+        Stop-ClcError Clc.UnsafePath 'The file identity changed between observation and opening.'
+    }
+    if ($opened.LinkCount -eq 0) { Stop-ClcError Clc.UnsafePath 'The opened file has no active hard link.' }
+    if (-not $SystemFile -and $opened.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath 'A managed file must have exactly one hard link.' }
     return $stream
 }
