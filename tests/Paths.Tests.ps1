@@ -178,61 +178,205 @@ Describe 'Actual Windows NTFS path scope and identity' {
 }
 
 Describe 'Host storage path observations' {
-    It 'forwards the expected <Kind> observation switches' -ForEach @(
-        @{ Kind='ordinary file'; IsDirectory=$false; IsSystemPath=$false; AllowRoot=$false; IsSystemFile=$false }
-        @{ Kind='ordinary directory'; IsDirectory=$true; IsSystemPath=$false; AllowRoot=$false; IsSystemFile=$false }
-        @{ Kind='system file'; IsDirectory=$false; IsSystemPath=$true; AllowRoot=$false; IsSystemFile=$true }
-        @{ Kind='system directory'; IsDirectory=$true; IsSystemPath=$true; AllowRoot=$true; IsSystemFile=$false }
+    It 'forwards the <Kind> type and policy independently' -ForEach @(
+        @{ Kind='ordinary file'; IsDirectory=$false; PolicyName='ManagedStorage' }
+        @{ Kind='ordinary directory'; IsDirectory=$true; PolicyName='ManagedStorage' }
+        @{ Kind='system file'; IsDirectory=$false; PolicyName='TrustedSystemDependency' }
+        @{ Kind='system directory'; IsDirectory=$true; PolicyName='TrustedSystemDependency' }
     ) {
         Mock Get-ClcPathObservation -ModuleName Clc.Deployment {}
         & (Get-Module Clc.Deployment) {
-            param($Directory,$SystemPath)
-            Assert-ClcStoragePath 'C:\clc-observation-fixture' -Directory:$Directory -SystemPath:$SystemPath
-        } $IsDirectory $IsSystemPath
+            param($Directory,$PolicyName)
+            Assert-ClcStoragePath 'C:\clc-observation-fixture' -Directory:$Directory -Policy $PolicyName
+        } $IsDirectory $PolicyName
         Should -Invoke Get-ClcPathObservation -ModuleName Clc.Deployment -Exactly -Times 1 -ParameterFilter {
-            [bool]$Directory -eq $IsDirectory -and [bool]$AllowVolumeRoot -eq $AllowRoot -and [bool]$SystemFile -eq $IsSystemFile
+            [bool]$Directory -eq $IsDirectory -and $Policy -ceq $PolicyName
         }
     }
     It 'observes a native Windows file only as a system file' {
         & (Get-Module Clc.Deployment) {
             $path = Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'win.ini'
             { Assert-ClcStoragePath $path } | Should -Throw -ErrorId 'Clc.UnsafePath*'
-            Assert-ClcStoragePath $path -SystemPath
+            Assert-ClcStoragePath $path -Policy TrustedSystemDependency
         }
     }
     It 'observes native ProgramData and the volume root as system directories' {
         & (Get-Module Clc.Deployment) {
             $programData = Get-ClcProgramDataRoot
             { Assert-ClcStoragePath $programData -Directory } | Should -Throw -ErrorId 'Clc.UnsafePath*'
-            Assert-ClcStoragePath $programData -Directory -SystemPath
-            Assert-ClcStoragePath ([IO.Path]::GetPathRoot($programData)) -Directory -SystemPath
+            Assert-ClcStoragePath $programData -Directory -Policy TrustedSystemDependency
+            Assert-ClcStoragePath ([IO.Path]::GetPathRoot($programData)) -Directory -Policy TrustedSystemDependency
         }
     }
-    It 'rejects combining the system file switch with either directory or root allowance' {
+    It 'reserves temporary files and pinned directories for managed storage' {
         & (Get-Module Clc.Deployment) {
             $windows = [Clc.Foundation.NativePaths]::WindowsDirectory()
             $path = Join-Path $windows 'win.ini'
             $handles = [Collections.Generic.List[IDisposable]]::new()
             try {
-                { Get-ClcPathObservation $windows $handles -Directory -SystemFile } | Should -Throw -ErrorId 'Clc.UnsafePath*'
-                { Get-ClcPathObservation $path $handles -AllowVolumeRoot -SystemFile } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+                { Get-ClcPathObservation $path $handles -Policy ExternalReference } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*Conflicting options*'
+                { Get-ClcPathObservation $windows $handles -Directory -PinnedDirectory -Policy ExternalReference } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*Conflicting options*'
+                { Get-ClcPathObservation $path $handles -Temporary -Policy TrustedSystemDependency } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*Conflicting options*'
                 $handles.Count | Should -Be 0
             } finally { foreach ($handle in $handles) { $handle.Dispose() } }
         }
     }
 
-    $iisConfig = Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    try { $isElevated = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
-    finally { $identity.Dispose() }
-    if ($isElevated -and [IO.File]::Exists($iisConfig)) {
-        It 'checks initialization access against native IIS configuration read-only' {
-            & (Get-Module Clc.Deployment) {
-                Assert-ClcInitializationAccess (Get-ClcHostLayout 'example-app')
+    It 'observes and reads a native system file with existing multiple hard links' {
+        & (Get-Module Clc.Deployment) {
+            $native=Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32'
+            $linkCount=0
+            foreach ($name in @('inetsrv\Microsoft.Web.Administration.dll','kernel32.dll','ntdll.dll','cmd.exe','notepad.exe')) {
+                $path=Join-Path $native $name
+                if (-not [IO.File]::Exists($path)) { continue }
+                $probe=[Clc.Foundation.NativePaths]::Open($path)
+                try { $linkCount=[Clc.Foundation.NativePaths]::Observe($probe).LinkCount }
+                finally { $probe.Dispose() }
+                if ($linkCount -gt 1) { break }
             }
+            $linkCount | Should -BeGreaterThan 1
+            Write-Information "Native system file regression: System32\$name, $linkCount hard links." -InformationAction Continue
+            $handles=[Collections.Generic.List[IDisposable]]::new()
+            try {
+                { Get-ClcPathObservation $path $handles } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+                $facts=Get-ClcPathObservation $path $handles -Policy TrustedSystemDependency
+                $facts.LinkCount | Should -Be $linkCount
+                $stream=Open-ClcReadFile $path $facts $handles -Policy TrustedSystemDependency
+                $stream.Length | Should -BeGreaterThan 0
+                $stream.CanWrite | Should -BeFalse
+                $held=Read-ClcHeldFile $path $handles -Policy TrustedSystemDependency -NoCapture
+                $held.facts.FileId | Should -BeExactly $facts.FileId
+                $held.facts.VolumeId | Should -BeExactly $facts.VolumeId
+                $held.sha256 | Should -Match '^[a-f0-9]{64}$'
+                $held.stream.Position | Should -Be 0
+            } finally { foreach ($handle in $handles) { $handle.Dispose() } }
         }
-    } else {
-        Write-Information 'Native IIS initialization access check requires IIS configuration and an elevated token.' -InformationAction Continue
+    }
+
+    It 'requires a single link for managed files and a matching policy for reads' {
+        $workspace=New-TestWorkspace
+        try {
+            $path=Join-Path $workspace 'original.bin'
+            [IO.File]::WriteAllText($path,'test bytes')
+            $null=New-Item -ItemType HardLink -Path (Join-Path $workspace 'alias.bin') -Target $path
+            & (Get-Module Clc.Deployment) {
+                param($Path)
+                $handles=[Collections.Generic.List[IDisposable]]::new()
+                try {
+                    { Get-ClcPathObservation $Path $handles } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*exactly one hard link*'
+                    $facts=Get-ClcPathObservation $Path $handles -Policy TrustedSystemDependency
+                    $facts.LinkCount | Should -Be 2
+                    { Open-ClcReadFile $Path $facts $handles } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*matching native path and validation policy*'
+                } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+            } $path
+        } finally { Remove-TestWorkspace $workspace }
+    }
+
+    It 'verifies opened file identity under <PolicyName>' -ForEach @(
+        @{ PolicyName='ManagedStorage' }, @{ PolicyName='TrustedSystemDependency' }
+    ) {
+        $workspace=New-TestWorkspace
+        try {
+            $original=Join-Path $workspace 'original.bin'
+            $other=Join-Path $workspace 'different.bin'
+            [IO.File]::WriteAllText($original,'test bytes')
+            [IO.File]::WriteAllText($other,'test bytes')
+            & (Get-Module Clc.Deployment) {
+                param($Path,$Other,$PolicyName)
+                $handles=[Collections.Generic.List[IDisposable]]::new()
+                try {
+                    $facts=Get-ClcPathObservation $Path $handles -Policy $PolicyName
+                    $otherFacts=Get-ClcPathObservation $Other $handles -Policy $PolicyName
+                    $facts.FileId | Should -Not -BeExactly $otherFacts.FileId
+                    $facts.FileId=$otherFacts.FileId
+                    { Open-ClcReadFile $Path $facts $handles -Policy $PolicyName } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*file identity changed*'
+                } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+            } $original $other $PolicyName
+        } finally { Remove-TestWorkspace $workspace }
+    }
+
+    It 'reads the default stream of a trusted file beneath a directory with streams' {
+        $workspace=New-TestWorkspace
+        $junction=Join-Path $workspace 'junction'
+        try {
+            $file=Join-Path $workspace 'fixture.bin'
+            [IO.File]::WriteAllText($file,'test bytes')
+            [IO.File]::WriteAllText($file+':fixture','alternate bytes')
+            Set-Content -LiteralPath $workspace -Stream fixture -Value 'external directory metadata'
+            $null=New-Item -ItemType Junction -Path $junction -Target $workspace
+            & (Get-Module Clc.Deployment) {
+                param($Directory,$Junction,$File)
+                $handles=[Collections.Generic.List[IDisposable]]::new()
+                try {
+                    $cases=@(
+                        @{Path=$Directory; Message='*regular file*'}
+                        @{Path=(Join-Path $Junction 'fixture.bin'); Message='*Reparse points*'}
+                        @{Path=($File+':fixture'); Message='*without a stream name*'}
+                    )
+                    foreach ($case in $cases) {
+                        { Get-ClcPathObservation $case.Path $handles -Policy TrustedSystemDependency } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage $case.Message
+                    }
+                    { Read-ClcHeldFile $File $handles } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*alternate data streams*'
+                    $read=Read-ClcHeldFile $File $handles -Policy TrustedSystemDependency
+                    [Text.Encoding]::UTF8.GetString($read.bytes) | Should -BeExactly 'test bytes'
+                    $read.stream.CanWrite | Should -BeFalse
+                    { Open-ClcReadFile ($File+':fixture') $read.facts $handles -Policy TrustedSystemDependency } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+                } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+            } $workspace $junction $file
+        } finally {
+            if ([IO.Directory]::Exists($junction)) { Remove-Item -LiteralPath $junction -Force }
+            Remove-TestWorkspace $workspace
+        }
+    }
+}
+
+Describe 'Managed ProgramData ancestry' {
+    BeforeEach {
+        $workspace=New-TestWorkspace
+        $knownFolder=Join-Path $workspace 'NativeData'
+        $root=Join-Path $knownFolder 'clc-probe'
+        $child=Join-Path $root 'Application'
+        $null=[IO.Directory]::CreateDirectory($child)
+        Mock Get-ClcProgramDataRoot -ModuleName Clc.Deployment { $knownFolder }
+    }
+    AfterEach { Remove-TestWorkspace $workspace }
+
+    It 'allows metadata on the native container and its ancestors' {
+        Set-Content -LiteralPath $workspace -Stream fixture -Value 'external ancestor metadata'
+        Set-Content -LiteralPath $knownFolder -Stream fixture -Value 'external container metadata'
+        & (Get-Module Clc.Deployment) {
+            param($Root,$Child)
+            Assert-ClcStoragePath $Root -Directory
+            Assert-ClcStoragePath $Child -Directory
+        } $root $child
+    }
+
+    It 'rejects a stream on the managed <Location>' -ForEach @(@{Location='root'},@{Location='descendant'}) {
+        $directory=if ($Location -eq 'root') { $root } else { $child }
+        Set-Content -LiteralPath $directory -Stream fixture -Value 'managed directory stream'
+        { & (Get-Module Clc.Deployment) { param($Path) Assert-ClcStoragePath $Path -Directory } $child } |
+            Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*alternate data streams*'
+    }
+
+    It 'keeps a standalone archive strict beneath a directory spelled ProgramData' {
+        $imitation=Join-Path $workspace 'ProgramData'
+        $null=[IO.Directory]::CreateDirectory($imitation)
+        $inputs=New-TestPublish $workspace
+        $inputs.OutputPath=Join-Path $imitation 'fixture.zip'
+        $null=New-ClcRelease @inputs
+        Set-Content -LiteralPath $imitation -Stream fixture -Value 'standalone input ancestor stream'
+        { Test-ClcRelease $inputs.OutputPath } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+    }
+
+    It 'rejects an externally owned ancestor that redirects traversal' {
+        $junction=Join-Path $workspace 'redirected-container'
+        $null=New-Item -ItemType Junction -Path $junction -Target $knownFolder
+        Mock Get-ClcProgramDataRoot -ModuleName Clc.Deployment { $junction }
+        try {
+            $redirected=Join-Path $junction 'clc-probe\Application'
+            { & (Get-Module Clc.Deployment) { param($Path) Assert-ClcStoragePath $Path -Directory } $redirected } |
+                Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*Reparse points*'
+        } finally { Remove-Item -LiteralPath $junction -Force }
     }
 }
 

@@ -34,67 +34,112 @@ function Assert-ClcPlatform {
     }
 }
 function Get-ClcFileX64 {
-    param([string] $Path,$Handles)
-    $file=Read-ClcHeldFile $Path $Handles 268435456 -SystemFile -NoCapture
-    $stream=$file.stream; $header=[byte[]]::new(64); $stream.ReadExactly($header)
-    if ($header[0] -ne 0x4d -or $header[1] -ne 0x5a) { Stop-ClcError Clc.HostPreflightFailed }
-    $offset=[BitConverter]::ToInt32($header,60)
-    if ($offset -lt 64 -or $offset -gt $stream.Length-6) { Stop-ClcError Clc.HostPreflightFailed }
-    $stream.Position=$offset; $pe=[byte[]]::new(6); $stream.ReadExactly($pe)
-    return [BitConverter]::ToUInt32($pe,0) -eq 0x00004550 -and [BitConverter]::ToUInt16($pe,4) -eq 0x8664
+    param([string] $Path,$Handles,[string] $Resource)
+    try {
+        $file=Read-ClcHeldFile $Path $Handles 268435456 -Policy TrustedSystemDependency -NoCapture
+        $stream=$file.stream
+        $header=[byte[]]::new(64)
+        if ($stream.Length -lt $header.Length) { return $false }
+        $stream.ReadExactly($header)
+        if ($header[0] -ne 0x4d -or $header[1] -ne 0x5a) { return $false }
+        $offset=[BitConverter]::ToInt32($header,60)
+        if ($offset -lt 64 -or $offset -gt $stream.Length-6) { return $false }
+        $stream.Position=$offset
+        $pe=[byte[]]::new(6)
+        $stream.ReadExactly($pe)
+        return [BitConverter]::ToUInt32($pe,0) -eq 0x00004550 -and [BitConverter]::ToUInt16($pe,4) -eq 0x8664
+    } catch [NotSupportedException] {
+        Stop-ClcError Clc.HostingUnavailable "Could not validate the $Resource. The file must use a native local NTFS volume."
+    } catch {
+        $detail=if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { $_.Exception.Message }
+            else { 'Check local read access and the x64 .NET 10 Hosting Bundle installation.' }
+        Stop-ClcError Clc.HostingUnavailable "Could not validate the $Resource. $detail"
+    }
 }
-
 
 function Get-ClcHostingRuntime {
     param($Manager)
     $programFiles=[Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+    if (-not $programFiles) { Stop-ClcError Clc.HostingUnavailable 'Could not resolve native Program Files for the x64 .NET 10 Hosting Bundle.' }
     $dotnet=Join-Path $programFiles 'dotnet\dotnet.exe'
-    $handles=[Collections.Generic.List[IDisposable]]::new()
+    $ancm=Join-Path $programFiles 'IIS\Asp.Net Core Module\V2\aspnetcorev2.dll'
     try {
         $modules=@($Manager.GetApplicationHostConfiguration().GetSection('system.webServer/globalModules').GetCollection() |
             Where-Object { $_['name'] -ceq 'AspNetCoreModuleV2' })
-        if ($modules.Count -ne 1) { throw 'Missing ANCM.' }
-        $ancm=([string]$modules[0]['image']).Replace('%ProgramFiles%',$programFiles,[StringComparison]::OrdinalIgnoreCase).
-            Replace('%windir%',[Clc.Foundation.NativePaths]::WindowsDirectory(),[StringComparison]::OrdinalIgnoreCase)
-        if (-not (Get-ClcFileX64 $dotnet $handles) -or -not (Get-ClcFileX64 $ancm $handles)) { throw 'Non-x64 hosting runtime.' }
-        $aspnetVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($ancm)
+        $image=if ($modules.Count -eq 1) { [string]$modules[0]['image'] }
+    } catch { Stop-ClcError Clc.HostingUnavailable 'Could not read the IIS global module registration. Check local IIS configuration access.' }
+    if ($modules.Count -ne 1) {
+        Stop-ClcError Clc.HostingUnavailable 'IIS must register exactly one AspNetCoreModuleV2. Check the x64 .NET 10 Hosting Bundle installation.'
+    }
+    # The Hosting Bundle owns the x64 module path. An IIS image value alone cannot admit another system file.
+    if (-not $image.Replace('%ProgramFiles%',$programFiles,[StringComparison]::OrdinalIgnoreCase).Equals($ancm,[StringComparison]::OrdinalIgnoreCase)) {
+        Stop-ClcError Clc.HostingUnavailable 'AspNetCoreModuleV2 must point to the x64 Hosting Bundle DLL under native Program Files.'
+    }
+    $handles=[Collections.Generic.List[IDisposable]]::new()
+    try {
+        if (-not (Get-ClcFileX64 $dotnet $handles '.NET runtime executable')) {
+            Stop-ClcError Clc.HostingUnavailable 'The native .NET runtime executable is not a valid x64 binary.'
+        }
+        if (-not (Get-ClcFileX64 $ancm $handles 'ASP.NET Core hosting module')) {
+            Stop-ClcError Clc.HostingUnavailable 'The registered ASP.NET Core hosting module is not a valid x64 binary.'
+        }
+        try { $aspnetVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($ancm) }
+        catch { Stop-ClcError Clc.HostingUnavailable 'Could not read the file version of the ASP.NET Core hosting module.' }
         # The .NET 10 Hosting Bundle registers ANCM V2 file version 20.x.
-        if ($aspnetVersion.FileMajorPart -ne 20) { throw 'Unsupported ANCM.' }
-        $bytes=[Clc.Host.Native]::ListRuntimes($dotnet)
-        $list=[Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+        if ($aspnetVersion.FileMajorPart -ne 20) {
+            Stop-ClcError Clc.HostingUnavailable 'The registered ASP.NET Core hosting module must be ANCM V2 version 20.x from the .NET 10 Hosting Bundle.'
+        }
+        try {
+            $bytes=[Clc.Host.Native]::ListRuntimes($dotnet)
+            $list=[Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+        } catch { Stop-ClcError Clc.HostingUnavailable 'The native .NET runtime executable could not list installed runtimes. Check dotnet --list-runtimes locally.' }
         foreach ($framework in @('Microsoft.NETCore.App','Microsoft.AspNetCore.App')) {
-            if ($list -cnotmatch ('(?m)^'+[regex]::Escape($framework)+' 10\.0\.[0-9]+ \[')) { throw 'Missing stable runtime.' }
+            if ($list -cnotmatch ('(?m)^'+[regex]::Escape($framework)+' 10\.0\.[0-9]+ \[')) {
+                Stop-ClcError Clc.HostingUnavailable "The x64 .NET installation is missing a stable $framework 10.0 runtime."
+            }
         }
         return $dotnet
-    } catch { Stop-ClcError Clc.HostingUnavailable 'Install or repair the x64 .NET 10 Hosting Bundle, ASP.NET Core runtime and registered ANCM V2.' }
-    finally { foreach ($handle in $handles) { $handle.Dispose() } }
+    } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 
 function Test-ClcStorageEntry {
     param([string] $Path)
     Assert-ClcPathSpelling $Path
-    $handle=[Clc.Foundation.NativePaths]::OpenExistingOrNull($Path)
+    try { $handle=[Clc.Foundation.NativePaths]::OpenExistingOrNull($Path) }
+    catch { Stop-ClcError Clc.UnsafePath 'Could not inspect the native storage entry. Check its path and read access.' }
     if ($null -eq $handle) { return $false }
     $handle.Dispose()
     return $true
 }
 function Assert-ClcStoragePath {
-    param([string] $Path,[switch] $Directory,[switch] $SystemPath)
+    param([string] $Path,[switch] $Directory,
+        [ValidateSet('ManagedStorage','TrustedSystemDependency')][string] $Policy='ManagedStorage',[string] $Resource='Managed application storage')
     $handles=[Collections.Generic.List[IDisposable]]::new()
-    try { $null=Get-ClcPathObservation $Path $handles -Directory:$Directory -AllowVolumeRoot:($SystemPath -and $Directory) -SystemFile:($SystemPath -and -not $Directory) }
+    try { $null=Get-ClcPathObservation $Path $handles -Directory:$Directory -Policy $Policy }
+    catch [NotSupportedException] { Stop-ClcError Clc.UnsafePath "$Resource. The path must use a native local NTFS volume." }
+    catch {
+        if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { Stop-ClcError Clc.UnsafePath "$Resource. $($_.Exception.Message)" }
+        Stop-ClcError Clc.UnsafePath "$Resource. Could not open or inspect the native path. Check that it exists and is readable."
+    }
     finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 function Assert-ClcInitializationAccess {
     param($Layout)
-    Assert-ClcStoragePath $Layout.programData -Directory -SystemPath
-    $security=Get-ClcSecurityObservation $Layout.programData
-    if (((Get-ClcEffectiveAccess $security.bytes (Get-ClcCallerSid)) -band 4) -eq 0) {
+    Assert-ClcStoragePath $Layout.programData -Directory -Policy TrustedSystemDependency -Resource 'Native ProgramData'
+    try {
+        $security=Get-ClcSecurityObservation $Layout.programData
+        $access=Get-ClcEffectiveAccess $security.bytes (Get-ClcCallerSid)
+    } catch { Stop-ClcError Clc.HostPreflightFailed 'Could not verify administrator access to native ProgramData. Inspect its access control in Windows.' }
+    if (($access -band 4) -eq 0) {
         Stop-ClcError Clc.InsufficientAccess 'The deployment administrator needs permission to create a directory in native ProgramData.'
     }
     $iisConfig=Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32\inetsrv\config\applicationHost.config'
-    Assert-ClcStoragePath $iisConfig -SystemPath
-    $security=Get-ClcSecurityObservation $iisConfig
-    if (((Get-ClcEffectiveAccess $security.bytes (Get-ClcCallerSid)) -band 2) -eq 0) {
+    Assert-ClcStoragePath $iisConfig -Policy TrustedSystemDependency -Resource 'IIS configuration file'
+    try {
+        $security=Get-ClcSecurityObservation $iisConfig
+        $access=Get-ClcEffectiveAccess $security.bytes (Get-ClcCallerSid)
+    } catch { Stop-ClcError Clc.HostPreflightFailed 'Could not verify administrator access to the IIS configuration file. Inspect its access control in Windows.' }
+    if (($access -band 2) -eq 0) {
         Stop-ClcError Clc.InsufficientAccess 'The deployment administrator needs write access to local IIS configuration.'
     }
 }

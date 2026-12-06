@@ -88,8 +88,39 @@ jobs:
         run: |
           & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tests/Test-ConventionalPackage.ps1 -DotnetPath $env:CLC_PINNED_DOTNET -Work (Join-Path $env:CLC_HOSTED_SCRATCH 'conventional')
           if ($LASTEXITCODE -ne 0) { throw 'Application package qualification failed' }
+      - name: Install the verified .NET 10 Hosting Bundle for native Preview
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iisAssembly = Join-Path ([Environment]::SystemDirectory) 'inetsrv\Microsoft.Web.Administration.dll'
+          if (-not [IO.File]::Exists($iisAssembly)) { throw 'The Windows Server 2022 runner must have native IIS management installed before the Hosting Bundle.' }
+          $bundle = (Get-Content -LiteralPath tools/dependencies.lock.json -Raw | ConvertFrom-Json).hostingBundle
+          $installer = Join-Path $env:CLC_HOSTED_SCRATCH "dotnet-hosting-$($bundle.version).exe"
+          Invoke-WebRequest -Uri $bundle.url -OutFile $installer -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA512).Hash.ToLowerInvariant() -cne $bundle.sha512) {
+            throw 'Hosting Bundle installer digest mismatch.'
+          }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -cnotmatch '(?:^|, )O=Microsoft Corporation(?:,|$)') {
+            throw 'Hosting Bundle installer requires a valid Microsoft Corporation Authenticode signature.'
+          }
+          $setup = Start-Process -FilePath $installer -ArgumentList '/install','/quiet','/norestart','OPT_NO_X86=1' -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -notin 0,3010) { throw "Hosting Bundle installation failed with exit code $($setup.ExitCode)." }
+          Write-Host "Verified Hosting Bundle $($bundle.version) installer completed with exit code $($setup.ExitCode)."
+          $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+          $ancm = Join-Path $programFiles 'IIS\Asp.Net Core Module\V2\aspnetcorev2.dll'
+          if ([Diagnostics.FileVersionInfo]::GetVersionInfo($ancm).FileMajorPart -ne 20) { throw 'Expected native x64 ANCM V2 version 20.x.' }
+          $runtimes = & (Join-Path $programFiles 'dotnet\dotnet.exe') --list-runtimes
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list native installed runtimes.' }
+          foreach ($framework in 'Microsoft.NETCore.App','Microsoft.AspNetCore.App') {
+            $versions = @($runtimes -cmatch ('^'+[regex]::Escape($framework)+' 10\.0\.[0-9]+ \[') | ForEach-Object { ($_ -split ' ',3)[1] })
+            if ($versions.Count -eq 0) { throw "The runner lacks a stable $framework 10.0 runtime." }
+            Write-Host "Verified native $framework $($versions -join ', ')."
+          }
       - name: Run offline and Windows-native toolkit tests
         shell: pwsh
+        env:
+          CLC_REQUIRE_NATIVE_PREVIEW: '1'
         run: |
           $env:TEMP = $env:CLC_HOSTED_SCRATCH
           $env:TMP = $env:CLC_HOSTED_SCRATCH

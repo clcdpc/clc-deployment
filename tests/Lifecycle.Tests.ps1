@@ -175,7 +175,9 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
     AfterEach { Remove-TestWorkspace $fixture.parent }
 
     It 'previews the exact scaffold and stopped IIS settings without writing anything' {
-        $result=Initialize-ClcDeploymentHost -Operation Preview @initialize
+        $results=@(Initialize-ClcDeploymentHost -Operation Preview @initialize)
+        $results.Count | Should -Be 1
+        $result=$results[0]
         $result.status | Should -BeExactly 'Preview'
         $result.root | Should -BeExactly $fixture.layout.root
         $result.planned.Count | Should -Be 11
@@ -207,7 +209,9 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
     It 'creates only the scaffold and returns already initialized on the same request' {
         $sentinel=Join-Path $fixture.parent 'other-site.txt'
         [IO.File]::WriteAllText($sentinel,'preserve')
-        $first=Initialize-ClcDeploymentHost -Operation Initialize @initialize
+        $results=@(Initialize-ClcDeploymentHost -Operation Initialize @initialize)
+        $results.Count | Should -Be 1
+        $first=$results[0]
         $first.status | Should -Be 'InitializedNeedsConfiguration'
         $first.created.Count | Should -Be 11
         ($fixture.iis.siteState,$fixture.iis.poolState) | Should -Be @('Stopped','Stopped')
@@ -219,7 +223,10 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         $before=Get-TestTreeHashes $fixture.layout.root
         $initialize.Remove('SiteName')
         $initialize.Remove('ApplicationPoolName')
-        (Initialize-ClcDeploymentHost -Operation Preview @initialize).site | Should -BeExactly 'Probe Dev'
+        $existing=@(Initialize-ClcDeploymentHost -Operation Preview @initialize)
+        $existing.Count | Should -Be 1
+        $existing[0].status | Should -BeExactly 'AlreadyInitialized'
+        $existing[0].site | Should -BeExactly 'Probe Dev'
         (Initialize-ClcDeploymentHost -Operation Preview @initialize -SiteName Other).status | Should -Be 'Blocked'
         (Initialize-ClcDeploymentHost -Operation Initialize @initialize).status | Should -Be 'AlreadyInitialized'
         (Get-TestTreeHashes $fixture.layout.root) | Should -BeExactly $before
@@ -230,11 +237,24 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
     It 'refuses a partial scaffold or a competing IIS name' -ForEach @(@{Case='Directory'},@{Case='IIS'}) {
         if ($Case -ceq 'Directory') { $null=[IO.Directory]::CreateDirectory($fixture.layout.root) }
         else { $fixture.conflict=$true }
-        $preview=Initialize-ClcDeploymentHost -Operation Preview @initialize
+        $results=@(Initialize-ClcDeploymentHost -Operation Preview @initialize)
+        $results.Count | Should -Be 1
+        $preview=$results[0]
         $preview.status | Should -Be 'Blocked'
+        $preview.findings.code | Should -BeExactly 'Clc.ExistingResources'
         $preview.present.Count | Should -Be 1
         { Initialize-ClcDeploymentHost -Operation Initialize @initialize } | Should -Throw -ErrorId 'Clc.ExistingResources*'
         Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
+
+    It 'reports a sanitized hard-link finding for an ordinary deployment record' {
+        $null=Initialize-ClcDeploymentHost -Operation Initialize @initialize
+        $null=New-Item -ItemType HardLink -Path (Join-Path $fixture.parent 'private-record-alias.json') -Target $fixture.layout.hostRecord
+        $result=Initialize-ClcDeploymentHost -Operation Preview @initialize
+        $result.status | Should -BeExactly 'Blocked'
+        @($result.findings[0].Keys | Sort-Object) | Should -Be @('code','message') -Because 'existing workflow summaries read those two fields'
+        $result.findings[0].code | Should -BeExactly 'Clc.UnsafePath'
+        $result.findings[0].message | Should -BeExactly 'Deployment record. A managed file must have exactly one hard link.'
     }
 
     It 'reports a missing host, missing manual settings and ready stopped host without exposing secrets' {
