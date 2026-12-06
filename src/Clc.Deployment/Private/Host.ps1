@@ -81,7 +81,7 @@ function Test-ClcStorageEntry {
 function Assert-ClcStoragePath {
     param([string] $Path,[switch] $Directory,[switch] $SystemPath)
     $handles=[Collections.Generic.List[IDisposable]]::new()
-    try { $null=Get-ClcPathObservation $Path $handles -Directory:$Directory -AllowVolumeRoot:$SystemPath -SystemFile:($SystemPath -and -not $Directory) }
+    try { $null=Get-ClcPathObservation $Path $handles -Directory:$Directory -AllowVolumeRoot:($SystemPath -and $Directory) -SystemFile:($SystemPath -and -not $Directory) }
     finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 function Assert-ClcInitializationAccess {

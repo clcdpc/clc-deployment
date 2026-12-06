@@ -177,6 +177,65 @@ Describe 'Actual Windows NTFS path scope and identity' {
     }
 }
 
+Describe 'Host storage path observations' {
+    It 'forwards the expected <Kind> observation switches' -ForEach @(
+        @{ Kind='ordinary file'; IsDirectory=$false; IsSystemPath=$false; AllowRoot=$false; IsSystemFile=$false }
+        @{ Kind='ordinary directory'; IsDirectory=$true; IsSystemPath=$false; AllowRoot=$false; IsSystemFile=$false }
+        @{ Kind='system file'; IsDirectory=$false; IsSystemPath=$true; AllowRoot=$false; IsSystemFile=$true }
+        @{ Kind='system directory'; IsDirectory=$true; IsSystemPath=$true; AllowRoot=$true; IsSystemFile=$false }
+    ) {
+        Mock Get-ClcPathObservation -ModuleName Clc.Deployment {}
+        & (Get-Module Clc.Deployment) {
+            param($Directory,$SystemPath)
+            Assert-ClcStoragePath 'C:\clc-observation-fixture' -Directory:$Directory -SystemPath:$SystemPath
+        } $IsDirectory $IsSystemPath
+        Should -Invoke Get-ClcPathObservation -ModuleName Clc.Deployment -Exactly -Times 1 -ParameterFilter {
+            [bool]$Directory -eq $IsDirectory -and [bool]$AllowVolumeRoot -eq $AllowRoot -and [bool]$SystemFile -eq $IsSystemFile
+        }
+    }
+    It 'observes a native Windows file only as a system file' {
+        & (Get-Module Clc.Deployment) {
+            $path = Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'win.ini'
+            { Assert-ClcStoragePath $path } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+            Assert-ClcStoragePath $path -SystemPath
+        }
+    }
+    It 'observes native ProgramData and the volume root as system directories' {
+        & (Get-Module Clc.Deployment) {
+            $programData = Get-ClcProgramDataRoot
+            { Assert-ClcStoragePath $programData -Directory } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+            Assert-ClcStoragePath $programData -Directory -SystemPath
+            Assert-ClcStoragePath ([IO.Path]::GetPathRoot($programData)) -Directory -SystemPath
+        }
+    }
+    It 'rejects combining the system file switch with either directory or root allowance' {
+        & (Get-Module Clc.Deployment) {
+            $windows = [Clc.Foundation.NativePaths]::WindowsDirectory()
+            $path = Join-Path $windows 'win.ini'
+            $handles = [Collections.Generic.List[IDisposable]]::new()
+            try {
+                { Get-ClcPathObservation $windows $handles -Directory -SystemFile } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+                { Get-ClcPathObservation $path $handles -AllowVolumeRoot -SystemFile } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+                $handles.Count | Should -Be 0
+            } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+        }
+    }
+
+    $iisConfig = Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $isElevated = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+    finally { $identity.Dispose() }
+    if ($isElevated -and [IO.File]::Exists($iisConfig)) {
+        It 'checks initialization access against native IIS configuration read-only' {
+            & (Get-Module Clc.Deployment) {
+                Assert-ClcInitializationAccess (Get-ClcHostLayout 'example-app')
+            }
+        }
+    } else {
+        Write-Information 'Native IIS initialization access check requires IIS configuration and an elevated token.' -InformationAction Continue
+    }
+}
+
 Describe 'Canonical application namespaces from the native Windows known folder' {
     It 'rejects forged ProgramData and SystemDrive environment values without touching host resources' {
         $before=& (Get-Module Clc.Deployment) { Get-ClcProgramDataRoot }
