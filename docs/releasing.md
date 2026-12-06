@@ -4,12 +4,12 @@ The repository uses one version for the PowerShell toolkit and `Clc.Deployment.A
 
 ## Planned v0.1.0-beta.12
 
-- Accept legitimate NTFS hard links when inspecting trusted native Windows and Hosting Bundle files read-only. Keep the single-link requirement for managed deployment files.
-- Report specific path, IIS management, administrator access and hosting runtime failures during host initialization.
-- Cover native Windows hard links and the IIS management boundary in Windows tests, with public Preview coverage when the hosted image has the required Hosting Bundle.
-- Keep existing consumer contracts, provisioning and deployment records compatible. The update requires zero migration steps.
+- Separate managed storage, trusted system dependencies and external IIS identity checks. Accept legitimate system hard links and existing external streams while retaining strict validation of managed inputs, records and deployment files.
+- Report specific path, IIS management, administrator access and hosting runtime failures. Preserve public error codes for missing, inaccessible and unsafe release archives.
+- Return one structured initialization result and require complete native Preview qualification on hosted Windows Server 2022 with IIS and the verified .NET 10 Hosting Bundle.
+- Keep consumer contracts, provisioning and deployment records compatible without a migration.
 
-The planned companion version is `Clc.Deployment.AspNetCore 0.1.0-beta.12`. The release awaits [unpublished DEVWEB Preview acceptance](installation.md#preview-an-unpublished-candidate) and explicit authorization for merge and publication.
+The planned companion version is `Clc.Deployment.AspNetCore 0.1.0-beta.12`. The release requires successful hosted qualification, [unpublished DEVWEB Preview acceptance](installation.md#preview-an-unpublished-candidate) on the same commit, and explicit authorization for merge and publication.
 
 ## Version identity
 

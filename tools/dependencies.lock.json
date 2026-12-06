@@ -44,6 +44,12 @@
       "schemas/NUnit3/TestResult.xsd": "ce31e0cbd6be23c01a253570cef92c10a5689b8d184d3f3a74f2097703d3fc5b"
     }
   },
+  "hostingBundle": {
+    "version": "10.0.15",
+    "url": "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/10.0.15/dotnet-hosting-10.0.15-win.exe",
+    "sha512": "48dd82516cae1296fe8e6e6c0fbeb4a00033951966373bc1e8309ecd1e02f9f344db701dadb2344568d7ae86ef968439a4708fef5df3cf742d207cf585b5bf5e",
+    "authority": "https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json"
+  },
   "checkout": {
     "version": "v5.0.0",
     "repository": "actions/checkout",

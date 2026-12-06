@@ -13,6 +13,20 @@ Import the manifest from a trusted checkout or verified distribution. The module
 
 Use canonical lowercase application and target IDs, up to 64 characters, and explicit DNS hostnames on the managed HTTPS bindings. The expected runtime account is the administrator-selected account name. Set `RuntimeEnvironment` to the expected ASP.NET Core runtime environment on the selected target. `Invoke-ClcIisDeployment` accepts DEV tags with `Production` or `Staging` and stable tags with `Production`. Beta and RC tags are artifact-only. Recovery takes the unresolved attempt GUID and a short nonsecret reason or incident reference. Validation is read-only. Unsafe mutation requests terminate with a `Clc.*` error and an actionable diagnostic.
 
+`Initialize-ClcDeploymentHost` emits one structured result on success or blocked Preview. Existing resources require a matching completed initialization record. An unowned or incomplete installation reports `Clc.ExistingResources`.
+
+## Filesystem policies
+
+All observations require safe local NTFS paths, canonical native identity and the expected type. Explicit stream names, reparse points, unsafe aliases and case-sensitive directories fail closed.
+
+| Policy | Validation |
+| --- | --- |
+| Managed storage | Checks protected-path admission, one hard link per file, and absence of named streams. Application data within the target namespace, release inputs, locks, records, backups and temporary files follow these checks. Lifecycle operations also enforce the applicable ownership, access and integrity requirements. |
+| Trusted system dependencies | Checks the native Windows or Hosting Bundle location, identity, type, access, and architecture and version where required. Accepts multiple hard links and existing named streams without reading the streams. Initialization still verifies effective administrator access to create directories in ProgramData and write IIS configuration. |
+| External references | Resolves unrelated IIS physical paths through existing ancestors and checks native identity and overlap. Existing named streams are allowed. Unresolved or unsafe mappings block isolation. The selected application directory undergoes managed-storage validation at its lifecycle boundaries. |
+
+The native volume root is infrastructure. For resources admitted under the Windows ProgramData known folder, strict stream checks begin at the `clc-<application-id>` directory and apply to all its managed descendants. Traversal checks still cover every ancestor. Standalone release inputs and other managed paths outside native ProgramData retain strict stream checks on their named ancestors.
+
 ## Consumer release configuration contract 3
 
 The consumer's `.clc/release.json` requires `devRuntimeEnvironment` with the exact string `Production` or `Staging`. The shared workflow reads this value from the authenticated tagged revision for DEV deployments. Stable tags always use the `Production` runtime environment. The verified tag determines the deployment channel, target ID and GitHub environment. [Example configuration](examples/shared-release.json) · [Shared workflow routing](shared-release-orchestration.md)

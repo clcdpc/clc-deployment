@@ -31,7 +31,7 @@ Describe 'Sanitized host preflight findings' {
     It 'reports a sanitized native I/O finding for a missing IIS configuration file' {
         $finding = & (Get-Module Clc.Deployment) {
             param($Path)
-            try { Assert-ClcStoragePath $Path -SystemPath -Resource 'IIS configuration file' }
+            try { Assert-ClcStoragePath $Path -Policy TrustedSystemDependency -Resource 'IIS configuration file' }
             catch { Get-ClcSafeFinding $_ }
         } (Join-Path $TestDrive 'private-config-sentinel.config')
         $finding.code | Should -BeExactly 'Clc.UnsafePath'
@@ -77,22 +77,80 @@ Describe 'Sanitized host preflight findings' {
         $finding.message | Should -Not -Match 'private-registration-sentinel'
         Should -Invoke Read-ClcHeldFile -ModuleName Clc.Deployment -Times $Reads -Exactly
         Should -Invoke Read-ClcHeldFile -ModuleName Clc.Deployment -Times $Reads -Exactly -ParameterFilter {
-            $SystemFile -and $Path -like '*\dotnet\dotnet.exe'
+            $Policy -ceq 'TrustedSystemDependency' -and $Path -like '*\dotnet\dotnet.exe'
         }
     }
 }
 
 Describe 'Read-only native IIS preflight' {
+    $requireNativePreview=$env:CLC_REQUIRE_NATIVE_PREVIEW -ceq '1'
     $iisDirectory=Join-Path ([Environment]::SystemDirectory) 'inetsrv'
     $iisConfig=Join-Path $iisDirectory 'config\applicationHost.config'
     $iisAssembly=Join-Path $iisDirectory 'Microsoft.Web.Administration.dll'
     $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
     try { $elevated=[Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
     finally { $identity.Dispose() }
-    if (-not $elevated -or [Environment]::OSVersion.Version.Build -ne 20348 -or
-        -not [IO.File]::Exists($iisConfig) -or -not [IO.File]::Exists($iisAssembly)) {
+    if (-not $requireNativePreview -and (-not $elevated -or [Environment]::OSVersion.Version.Build -ne 20348 -or
+        -not [IO.File]::Exists($iisConfig) -or -not [IO.File]::Exists($iisAssembly))) {
         Write-Information 'Native IIS preflight and public Preview NOT RUN. Windows Server 2022, an elevated token and native IIS management are required.' -InformationAction Continue
         return
+    }
+
+    Context 'Public native Preview' {
+        $programFiles=[Environment]::GetFolderPath('ProgramFiles')
+        $ancm=Join-Path $programFiles 'IIS\Asp.Net Core Module\V2\aspnetcorev2.dll'
+        $dotnet=Join-Path $programFiles 'dotnet\dotnet.exe'
+        $stableFrameworks=@(foreach ($name in 'Microsoft.NETCore.App','Microsoft.AspNetCore.App') {
+            $shared=Join-Path $programFiles ('dotnet\shared\'+$name)
+            if (Get-ChildItem -LiteralPath $shared -Directory -ErrorAction SilentlyContinue | Where-Object Name -Match '^10\.0\.[0-9]+$') { $name }
+        })
+        if (-not $requireNativePreview -and (-not [IO.File]::Exists($ancm) -or [Diagnostics.FileVersionInfo]::GetVersionInfo($ancm).FileMajorPart -ne 20 -or
+            -not [IO.File]::Exists($dotnet) -or $stableFrameworks.Count -ne 2)) {
+            Write-Information 'Native hosting runtime inspection and public Preview NOT RUN. The runner lacks the supported x64 ANCM V2 20.x and .NET 10 shared runtimes.' -InformationAction Continue
+            return
+        }
+
+        It 'runs public Preview using actual IIS and the .NET 10 Hosting Bundle' -TestCases @{ ConfigPath=$iisConfig; AncmPath=$ancm } {
+            param($ConfigPath,$AncmPath)
+            $id='clc-ci-'+[guid]::NewGuid().ToString('N').Substring(0,12)
+            $layout=& (Get-Module Clc.Deployment) {
+                param($Id)
+                $layout=Get-ClcHostLayout $Id
+                (Test-ClcStorageEntry $layout.root) | Should -BeFalse
+                return $layout
+            } $id
+            $before=(Get-FileHash -LiteralPath $ConfigPath).Hash
+            $results=@(Initialize-ClcDeploymentHost -Operation Preview -ApplicationId $id -TargetId "$id-dev")
+            $results.Count | Should -Be 1
+            $result=$results[0]
+            $result | Should -BeOfType ([pscustomobject])
+            $findings=($result.findings | ForEach-Object { $_.message }) -join ' '
+            $result.status | Should -BeExactly 'Preview' -Because "this runner has the required IIS and runtime components. $findings"
+            $result.findings | Should -BeNullOrEmpty
+            $result.present | Should -BeNullOrEmpty
+            $result.created | Should -BeNullOrEmpty
+            $result.planned.Count | Should -Be 11
+            $result.root | Should -BeExactly $layout.root
+            $result.iis.physicalPath | Should -BeExactly $layout.application
+            foreach ($resource in @($layout.root,$layout.application,$layout.keys,$layout.logs,$layout.inbox,$layout.deployment,
+                [IO.Path]::GetDirectoryName($layout.config),$layout.hostRecord,$layout.state,"IIS site $id","IIS pool $id")) {
+                $result.planned | Should -Contain $resource
+            }
+            (ConvertTo-Json -InputObject $result -Depth 8 -Compress) | Should -Match '^\{"status":"Preview"'
+            (Get-FileHash -LiteralPath $ConfigPath).Hash | Should -BeExactly $before
+            & (Get-Module Clc.Deployment) {
+                param($Id)
+                $layout=Get-ClcHostLayout $Id
+                (Test-ClcStorageEntry $layout.root) | Should -BeFalse
+                $manager=Open-ClcIis
+                try {
+                    ($null -eq $manager.Sites[$Id]) | Should -BeTrue
+                    ($null -eq $manager.ApplicationPools[$Id]) | Should -BeTrue
+                } finally { $manager.Dispose() }
+            } $id
+            $version=[Diagnostics.FileVersionInfo]::GetVersionInfo($AncmPath)
+            Write-Information "Native public Preview returned one result and planned 11 resources with ANCM V2 $($version.FileMajorPart).$($version.FileMinorPart).$($version.FileBuildPart).$($version.FilePrivatePart) and both stable .NET 10 shared runtimes. IIS configuration and the unused application namespace stayed unchanged." -InformationAction Continue
+        }
     }
 
     It 'checks the native host, IIS configuration and ServerManager without changes' {
@@ -110,42 +168,5 @@ Describe 'Read-only native IIS preflight' {
                 $manager.Sites.Count | Should -BeGreaterOrEqual 0
             } finally { $manager.Dispose() }
         }
-    }
-
-    $programFiles=[Environment]::GetFolderPath('ProgramFiles')
-    $ancm=Join-Path $programFiles 'IIS\Asp.Net Core Module\V2\aspnetcorev2.dll'
-    $dotnet=Join-Path $programFiles 'dotnet\dotnet.exe'
-    $stableFrameworks=@(foreach ($name in 'Microsoft.NETCore.App','Microsoft.AspNetCore.App') {
-        $shared=Join-Path $programFiles ('dotnet\shared\'+$name)
-        if (Get-ChildItem -LiteralPath $shared -Directory -ErrorAction SilentlyContinue | Where-Object Name -Match '^10\.0\.[0-9]+$') { $name }
-    })
-    if (-not [IO.File]::Exists($ancm) -or [Diagnostics.FileVersionInfo]::GetVersionInfo($ancm).FileMajorPart -ne 20 -or
-        -not [IO.File]::Exists($dotnet) -or $stableFrameworks.Count -ne 2) {
-        Write-Information 'Native hosting runtime inspection and public Preview NOT RUN. The runner lacks the supported x64 ANCM V2 20.x and .NET 10 shared runtimes.' -InformationAction Continue
-        return
-    }
-
-    It 'runs public Preview using actual IIS and the .NET 10 Hosting Bundle' -TestCases @{ ConfigPath=$iisConfig } {
-        param($ConfigPath)
-        $id='clc-ci-'+[guid]::NewGuid().ToString('N').Substring(0,12)
-        $before=(Get-FileHash -LiteralPath $ConfigPath).Hash
-        $result=Initialize-ClcDeploymentHost -Operation Preview -ApplicationId $id -TargetId "$id-dev"
-        $findings=($result.findings | ForEach-Object { $_.message }) -join ' '
-        $result.status | Should -BeExactly 'Preview' -Because "this runner has the required IIS and runtime components. $findings"
-        $result.present | Should -BeNullOrEmpty
-        $result.created | Should -BeNullOrEmpty
-        $result.planned.Count | Should -Be 11
-        (Get-FileHash -LiteralPath $ConfigPath).Hash | Should -BeExactly $before
-        & (Get-Module Clc.Deployment) {
-            param($Id)
-            $layout=Get-ClcHostLayout $Id
-            (Test-ClcStorageEntry $layout.root) | Should -BeFalse
-            $manager=Open-ClcIis
-            try {
-                ($null -eq $manager.Sites[$Id]) | Should -BeTrue
-                ($null -eq $manager.ApplicationPools[$Id]) | Should -BeTrue
-            } finally { $manager.Dispose() }
-        } $id
-        Write-Information 'Native public Preview passed with IIS, ANCM V2 20.x and both stable .NET 10 shared runtimes. IIS configuration and the unused application namespace stayed clean.' -InformationAction Continue
     }
 }

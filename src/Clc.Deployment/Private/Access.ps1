@@ -63,11 +63,12 @@ function Assert-ClcAccess {
 }
 
 function Read-ClcHeldFile {
-    param([string] $Path, [Collections.Generic.List[IDisposable]] $Handles, [long] $Limit = 4194304, [switch] $SystemFile, [switch] $NoCapture, [switch] $Temporary,
+    param([string] $Path, [Collections.Generic.List[IDisposable]] $Handles, [long] $Limit = 4194304,
+        [ValidateSet('ManagedStorage','TrustedSystemDependency')][string] $Policy = 'ManagedStorage', [switch] $NoCapture, [switch] $Temporary,
         [Diagnostics.Stopwatch] $Clock=$null, [int] $Seconds=300)
     if ($null -eq $Clock) { $Clock=[Diagnostics.Stopwatch]::StartNew() }
-    $facts = Get-ClcPathObservation $Path $Handles -SystemFile:$SystemFile -Temporary:$Temporary
-    $stream = Open-ClcReadFile $Path $facts $Handles -SystemFile:$SystemFile
+    $facts = Get-ClcPathObservation $Path $Handles -Policy $Policy -Temporary:$Temporary
+    $stream = Open-ClcReadFile $Path $facts $Handles -Policy $Policy
     $digest = Read-ClcStream $stream $Limit $Clock -Capture:(-not $NoCapture) -Seconds $Seconds
     $stream.Position = 0
     return @{ path=$Path; facts=$facts; stream=$stream; bytes=$digest.bytes; sha256=$digest.sha256 }

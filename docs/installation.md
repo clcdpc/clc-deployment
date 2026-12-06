@@ -17,13 +17,23 @@ Use a fresh PowerShell process when switching pinned toolkit revisions. PowerShe
 
 ## Preview an unpublished candidate
 
-On the pilot host, open a fresh, elevated x64 PowerShell 7 session with `pwsh.exe -NoLogo -NoProfile`. Use the full reviewed commit SHA from the pull request. The source ZIP is fetched over HTTPS from the public repository and extracted under the administrator's private profile. For a redirected profile, use a private administrator-controlled scratch directory outside the runner workspace.
+On DEVWEB, open a fresh, elevated x64 PowerShell 7 session with `pwsh.exe -NoLogo -NoProfile`. Paste the script with the full reviewed commit SHA from the pull request. It downloads that revision over HTTPS and uses an unused application ID to exercise complete native Preview. It also checks that `ssrs-web` reports `Clc.ExistingResources` while the previous manual installation is present. For a redirected profile, set `$candidateRoot` to a unique path in administrator-controlled scratch storage outside the runner workspace.
 
 ```powershell
 $candidateCommit = 'REPLACE_WITH_REVIEWED_COMMIT_SHA'
+$ErrorActionPreference = 'Stop'
 if ($candidateCommit -cnotmatch '^[a-f0-9]{40}$') { throw 'Supply the full reviewed commit SHA.' }
-if ((Get-Module Clc.Deployment) -or ('Clc.Foundation.NativePaths' -as [type])) {
-    throw 'Start a fresh elevated x64 PowerShell 7 process.'
+$version = $PSVersionTable.PSVersion
+if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64' -or
+    $version.Major -ne 7 -or $version.PreReleaseLabel -or $version -lt [semver]'7.6.6') {
+    throw 'Use stable Windows x64 PowerShell 7.6.6 or later within 7.x.'
+}
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try { $elevated = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+finally { $identity.Dispose() }
+if (-not $elevated -or (Get-Module Clc.Deployment) -or ('Clc.Foundation.NativePaths' -as [type]) -or
+    ('Microsoft.Web.Administration.ServerManager' -as [type])) {
+    throw 'Open a fresh elevated x64 PowerShell session with pwsh.exe -NoLogo -NoProfile.'
 }
 
 $candidateRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) `
@@ -42,25 +52,49 @@ $expectedModule = Join-Path $moduleDir 'Clc.Deployment.psm1'
 if ($module.Path -cne $expectedModule) { throw 'The candidate module loaded from an unexpected path.' }
 Write-Host "Loaded $($module.Path)"
 
-$Error.Clear()
-$preview = Initialize-ClcDeploymentHost `
-    -ApplicationId 'ssrs-web' `
-    -TargetId 'ssrs-web-dev' `
-    -Operation Preview
-$preview | ConvertTo-Json -Depth 20
-if ($preview.status -eq 'Blocked') {
-    $Error | Select-Object -First 5 FullyQualifiedErrorId, @{
-        Name = 'ExceptionType'; Expression = { $_.Exception.GetType().FullName }
-    } | Format-Table -AutoSize | Out-Host
-    Write-Host 'Use the finding code and message with the blocked Preview checks in the setup guide.'
+function Get-CandidatePreview($ApplicationId, $TargetId) {
+    $results = @(Initialize-ClcDeploymentHost -Operation Preview -ApplicationId $ApplicationId -TargetId $TargetId)
+    if ($results.Count -ne 1 -or $results[0] -isnot [pscustomobject] -or -not $results[0].PSObject.Properties['status']) {
+        throw "Preview for $ApplicationId must return one structured result. Received $($results.Count) output items."
+    }
+    return $results[0]
 }
+
+$probeId = 'ssrs-web-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$probeRoot = & $module { param($Id) (Get-ClcHostLayout $Id).root } $probeId
+if (Test-Path -LiteralPath $probeRoot) { throw 'The generated probe namespace already exists. Start a fresh session and retry.' }
+$iisConfig = Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
+$before = (Get-FileHash -LiteralPath $iisConfig -Algorithm SHA256).Hash
+
+try {
+    $probe = Get-CandidatePreview $probeId "$probeId-dev"
+    ConvertTo-Json -InputObject $probe -Depth 8
+    $manual = Get-CandidatePreview 'ssrs-web' 'ssrs-web-dev'
+    ConvertTo-Json -InputObject $manual -Depth 8
+
+    if ($probe.status -cne 'Preview' -or $probe.planned.Count -ne 11 -or $probe.findings.Count -ne 0 -or
+        $probe.created.Count -ne 0 -or $probe.present.Count -ne 0) {
+        throw 'The unused namespace did not pass Preview. Check the finding code and message against the blocked Preview checks in the setup guide.'
+    }
+    if ($manual.status -cne 'Blocked' -or $manual.findings.Count -ne 1 -or $manual.findings[0].code -cne 'Clc.ExistingResources') {
+        throw 'The manual ssrs-web namespace did not return the expected Clc.ExistingResources finding. Inspect the result and preserve the existing installation.'
+    }
+} finally {
+    if ((Get-FileHash -LiteralPath $iisConfig -Algorithm SHA256).Hash -cne $before) {
+        throw 'The IIS configuration bytes changed during Preview. Inspect concurrent IIS activity.'
+    }
+    & $module {
+        param($Id, $Root)
+        if (Test-ClcStorageEntry $Root) { throw "The probe directory exists at $Root." }
+        $manager = Open-ClcIis
+        try {
+            if ($null -ne $manager.Sites[$Id] -or $null -ne $manager.ApplicationPools[$Id]) {
+                throw "The probe IIS site or pool exists for $Id. Inspect IIS Manager."
+            }
+        } finally { $manager.Dispose() }
+    } $probeId $probeRoot
+}
+Write-Host 'DEVWEB Preview passed. The probe namespace, IIS site and pool are absent, and IIS configuration bytes are unchanged.'
 ```
 
-Extraction and Preview close their file and IIS handles. If Preview returns `AlreadyInitialized`, you can run the following read-only check in the same process after setting `$expectedServiceAccount` to the approved account name. Use the consumer's configured runtime environment. SSRS Web DEV uses `Production`.
-
-```powershell
-Test-ClcDeploymentHost -ApplicationId 'ssrs-web' -TargetId 'ssrs-web-dev' `
-    -ExpectedRuntimeAccount $expectedServiceAccount -RuntimeEnvironment Production
-```
-
-Exit the PowerShell process after retaining the result locally. In Explorer, delete only the printed `clc-candidate-<GUID>` folder under the administrator's scratch directory. See the [blocked Preview checks](setup-guide.md#investigate-a-blocked-preview) for local follow-up.
+Retain the two results locally and exit the PowerShell process. In Explorer, verify the printed `clc-candidate-<GUID>` path is inside your scratch directory and delete only that folder. Use the [blocked Preview checks](setup-guide.md#investigate-a-blocked-preview) for local follow-up.

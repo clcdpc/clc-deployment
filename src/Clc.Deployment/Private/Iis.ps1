@@ -30,9 +30,7 @@ function Get-ClcIisPhysicalRoot {
             $parts.Insert(0,[IO.Path]::GetFileName($cursor));$cursor=[IO.Path]::GetDirectoryName($cursor)
             if (-not $cursor) {Stop-ClcError Clc.HostPreflightFailed}
         }
-        # Other IIS directories are read-only observations and can legitimately
-        # be outside CLC namespaces. Native identity/alias/stream checks remain.
-        $facts=Get-ClcPathObservation $cursor $handles -Directory -AllowVolumeRoot
+        $facts=Get-ClcPathObservation $cursor $handles -Directory -Policy ExternalReference
         $physical=$facts.PhysicalPath
         foreach ($part in $parts) {$physical=Join-Path $physical $part}
         return @{physicalPath=$physical;volumeId=$facts.VolumeId;fileId=$(if ($parts.Count -eq 0) {$facts.FileId} else {$null})}
@@ -70,7 +68,7 @@ function Open-ClcIis {
     try {
         try {
             $exists = Test-ClcStorageEntry $path
-            if ($exists) { $null = Get-ClcPathObservation $path $handles -SystemFile }
+            if ($exists) { $null = Get-ClcPathObservation $path $handles -Policy TrustedSystemDependency }
         } catch [NotSupportedException] {
             Stop-ClcError Clc.IisUnavailable 'Could not validate the native IIS management assembly. The path must use a native local NTFS volume.'
         } catch {
@@ -188,9 +186,9 @@ function Add-ClcIisResources {
     $directory=$directories.CreateElement('virtualDirectory')
     $directory['path']='/'
     $directory['physicalPath']=$Target.applicationRoot
-    $directories.Add($directory)
-    $apps.Add($app)
-    $sites.Add($site)
+    $null=$directories.Add($directory)
+    $null=$apps.Add($app)
+    $null=$sites.Add($site)
 }
 function Get-ClcIisState {
     param($Manager,$Resources)

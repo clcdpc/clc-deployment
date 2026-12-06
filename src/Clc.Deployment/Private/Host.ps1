@@ -36,7 +36,7 @@ function Assert-ClcPlatform {
 function Get-ClcFileX64 {
     param([string] $Path,$Handles,[string] $Resource)
     try {
-        $file=Read-ClcHeldFile $Path $Handles 268435456 -SystemFile -NoCapture
+        $file=Read-ClcHeldFile $Path $Handles 268435456 -Policy TrustedSystemDependency -NoCapture
         $stream=$file.stream
         $header=[byte[]]::new(64)
         if ($stream.Length -lt $header.Length) { return $false }
@@ -112,9 +112,10 @@ function Test-ClcStorageEntry {
     return $true
 }
 function Assert-ClcStoragePath {
-    param([string] $Path,[switch] $Directory,[switch] $SystemPath,[string] $Resource='Managed application storage')
+    param([string] $Path,[switch] $Directory,
+        [ValidateSet('ManagedStorage','TrustedSystemDependency')][string] $Policy='ManagedStorage',[string] $Resource='Managed application storage')
     $handles=[Collections.Generic.List[IDisposable]]::new()
-    try { $null=Get-ClcPathObservation $Path $handles -Directory:$Directory -AllowVolumeRoot:($SystemPath -and $Directory) -SystemFile:($SystemPath -and -not $Directory) }
+    try { $null=Get-ClcPathObservation $Path $handles -Directory:$Directory -Policy $Policy }
     catch [NotSupportedException] { Stop-ClcError Clc.UnsafePath "$Resource. The path must use a native local NTFS volume." }
     catch {
         if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { Stop-ClcError Clc.UnsafePath "$Resource. $($_.Exception.Message)" }
@@ -124,7 +125,7 @@ function Assert-ClcStoragePath {
 }
 function Assert-ClcInitializationAccess {
     param($Layout)
-    Assert-ClcStoragePath $Layout.programData -Directory -SystemPath -Resource 'Native ProgramData'
+    Assert-ClcStoragePath $Layout.programData -Directory -Policy TrustedSystemDependency -Resource 'Native ProgramData'
     try {
         $security=Get-ClcSecurityObservation $Layout.programData
         $access=Get-ClcEffectiveAccess $security.bytes (Get-ClcCallerSid)
@@ -133,7 +134,7 @@ function Assert-ClcInitializationAccess {
         Stop-ClcError Clc.InsufficientAccess 'The deployment administrator needs permission to create a directory in native ProgramData.'
     }
     $iisConfig=Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32\inetsrv\config\applicationHost.config'
-    Assert-ClcStoragePath $iisConfig -SystemPath -Resource 'IIS configuration file'
+    Assert-ClcStoragePath $iisConfig -Policy TrustedSystemDependency -Resource 'IIS configuration file'
     try {
         $security=Get-ClcSecurityObservation $iisConfig
         $access=Get-ClcEffectiveAccess $security.bytes (Get-ClcCallerSid)

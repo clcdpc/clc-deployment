@@ -10,6 +10,7 @@ namespace Clc.Foundation {
     public sealed class PathFacts {
         public string CanonicalPath, VolumeId, FileId, PhysicalPath;
         public uint Attributes, LinkCount;
+        public string ValidationPolicy;
     }
     public static class NativePaths {
         [DllImport("shell32.dll", CharSet=CharSet.Unicode), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -283,7 +284,7 @@ function Assert-ClcPathSpelling {
 }
 
 function Assert-ClcProtectedPath {
-    param([string] $Path, $Facts = $null)
+    param([string] $Path, $Facts = $null, [string] $ProgramData = (Get-ClcProgramDataRoot))
     if ($Path.Length -le 3) { Stop-ClcError Clc.UnsafePath }
     $windows = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
     $protected = @($windows, [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles),
@@ -303,7 +304,6 @@ function Assert-ClcProtectedPath {
     # host-local application resources. Never admit ProgramData itself or
     # another product's namespace. The ordinary physical/ACL/disjoint checks are
     # still mandatory; this is a path admission rule, never authorization.
-    $programData=Get-ClcProgramDataRoot
     if ($programData -and (Test-ClcPathAncestry $programData $Path)) {
         $relative=$Path.Substring($programData.Length).TrimStart('\')
         if ($relative -cnotmatch '^clc-[a-z0-9][a-z0-9-]{0,63}(\\|$)') { Stop-ClcError Clc.UnsafePath }
@@ -349,13 +349,23 @@ function Assert-ClcNoNamedStreams {
 }
 
 function Get-ClcPathObservation {
-    param([string] $Path, [Collections.Generic.List[IDisposable]] $Handles, [switch] $Directory, [switch] $AllowVolumeRoot, [switch] $SystemFile, [switch] $Temporary, [switch] $PinnedDirectory)
-    if (($PinnedDirectory -and -not $Directory) -or ($Temporary -and ($Directory -or $AllowVolumeRoot -or $SystemFile)) -or
-        ($SystemFile -and ($Directory -or $AllowVolumeRoot))) {
+    param([string] $Path, [Collections.Generic.List[IDisposable]] $Handles, [switch] $Directory,
+        [ValidateSet('ManagedStorage','TrustedSystemDependency','ExternalReference')][string] $Policy = 'ManagedStorage',
+        [switch] $Temporary, [switch] $PinnedDirectory)
+    $managed = $Policy -eq 'ManagedStorage'
+    if (($PinnedDirectory -and (-not $Directory -or -not $managed)) -or ($Temporary -and ($Directory -or -not $managed)) -or
+        ($Policy -eq 'ExternalReference' -and -not $Directory)) {
         Stop-ClcError Clc.UnsafePath 'Conflicting options for native path observation.'
     }
     Assert-ClcPathSpelling $Path -Temporary:$Temporary
-    if (-not $AllowVolumeRoot -and -not $SystemFile) { Assert-ClcProtectedPath $Path }
+    $externalAncestor = [IO.Path]::GetPathRoot($Path)
+    if ($managed) {
+        $programData = Get-ClcProgramDataRoot
+        Assert-ClcProtectedPath $Path -ProgramData $programData
+        # Only the OS-resolved ProgramData container and its ancestors are external
+        # to admitted ProgramData storage. All named components elsewhere stay strict.
+        if (Test-ClcPathAncestry $programData $Path) { $externalAncestor = $programData }
+    }
     $parts = @($Path.Substring(0,3))
     if ($Path.Length -gt 3) {
         $prefix = $Path.Substring(0,2)
@@ -379,16 +389,15 @@ function Get-ClcPathObservation {
         } else {
             if ($part -ne $Path -or $Directory) { Stop-ClcError Clc.UnsafePath 'Expected a directory at this path component.' }
             if ($facts.LinkCount -eq 0) { Stop-ClcError Clc.UnsafePath 'The native file has no active hard link.' }
-            if (-not $SystemFile -and $facts.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath 'A managed file must have exactly one hard link.' }
+            if ($managed -and $facts.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath 'A managed file must have exactly one hard link.' }
         }
-        # Directories can have named $DATA streams too; those bytes are absent
-        # from ordinary child enumeration and must never become cleanup material.
-        Assert-ClcNoNamedStreams $part
+        if ($managed -and -not (Test-ClcPathAncestry $part $externalAncestor)) { Assert-ClcNoNamedStreams $part }
     }
-    if (-not $Directory -and ($facts.Attributes -band 0x10) -ne 0 -and -not $AllowVolumeRoot) {
+    if (-not $Directory -and ($facts.Attributes -band 0x10) -ne 0) {
         Stop-ClcError Clc.UnsafePath 'Expected a regular file at the path.'
     }
-    if (-not $AllowVolumeRoot -and -not $SystemFile) { Assert-ClcProtectedPath $Path $facts }
+    if ($managed) { Assert-ClcProtectedPath $Path $facts -ProgramData $programData }
+    $facts.ValidationPolicy = $Policy
     return $facts
 }
 
@@ -405,6 +414,7 @@ function Assert-ClcDisjoint {
 function Get-ClcChildPathObservation {
     param([string] $Path, $Parent, [Collections.Generic.List[IDisposable]] $Handles, [switch] $Directory, [switch] $Temporary, [switch] $PinnedDirectory)
     try {
+    if ($Parent.ValidationPolicy -ne 'ManagedStorage') { Stop-ClcError Clc.UnsafePath 'Managed descendants require a managed parent observation.' }
     Assert-ClcPathSpelling $Path -Temporary:$Temporary
     if (-not [IO.Path]::GetDirectoryName($Path).Equals($Parent.CanonicalPath,[StringComparison]::OrdinalIgnoreCase)) { Stop-ClcError Clc.UnsafePath }
     if ($PinnedDirectory -and -not $Directory) { Stop-ClcError Clc.UnsafePath }
@@ -421,6 +431,7 @@ function Get-ClcChildPathObservation {
     if ($Directory) { if ((Get-ClcDirectoryCaseFlags $handle) -ne 0) { Stop-ClcError Clc.UnsafePath } }
     elseif ($facts.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath 'A managed file must have exactly one hard link.' }
     Assert-ClcNoNamedStreams $Path
+    $facts.ValidationPolicy = 'ManagedStorage'
     return $facts
     } catch {
         if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { throw }
@@ -429,7 +440,11 @@ function Get-ClcChildPathObservation {
 }
 
 function Open-ClcReadFile {
-    param([string] $Path, $Facts, [Collections.Generic.List[IDisposable]] $Handles, [switch] $SystemFile)
+    param([string] $Path, $Facts, [Collections.Generic.List[IDisposable]] $Handles,
+        [ValidateSet('ManagedStorage','TrustedSystemDependency')][string] $Policy = 'ManagedStorage')
+    if ($Facts.ValidationPolicy -ne $Policy -or -not $Path.Equals($Facts.CanonicalPath,[StringComparison]::OrdinalIgnoreCase)) {
+        Stop-ClcError Clc.UnsafePath 'The read requires a matching native path and validation policy.'
+    }
     $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     $Handles.Add($stream)
     $opened = [Clc.Foundation.NativePaths]::Observe($stream.SafeFileHandle)
@@ -439,6 +454,6 @@ function Open-ClcReadFile {
         Stop-ClcError Clc.UnsafePath 'The file identity changed between observation and opening.'
     }
     if ($opened.LinkCount -eq 0) { Stop-ClcError Clc.UnsafePath 'The opened file has no active hard link.' }
-    if (-not $SystemFile -and $opened.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath 'A managed file must have exactly one hard link.' }
+    if ($Policy -eq 'ManagedStorage' -and $opened.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath 'A managed file must have exactly one hard link.' }
     return $stream
 }
