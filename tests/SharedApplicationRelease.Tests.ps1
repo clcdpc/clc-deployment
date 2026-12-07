@@ -68,6 +68,24 @@ Describe 'Authenticated consumer runtime configuration and deployment routing' {
         $configuration.commissioning.lockAncmShutdown | Should -BeTrue
     }
 
+    It 'accepts omitted or empty commissioning settings' {
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($script:configuration | ConvertTo-Json -Depth 6))
+        (Read-ClcConsumerConfiguration -Bytes $bytes).Contains('commissioning') | Should -BeFalse
+        $script:configuration.commissioning=@{}
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($script:configuration | ConvertTo-Json -Depth 6))
+        (Read-ClcConsumerConfiguration -Bytes $bytes).commissioning.Count | Should -Be 0
+    }
+
+    It 'rejects <Kind> as commissioning settings with an actionable contract finding' -ForEach @(
+        @{Kind='null';Value=$null},@{Kind='an array';Value=@(@{lockAncmShutdown=$false})},
+        @{Kind='a string';Value='invalid'},@{Kind='a number';Value=1},@{Kind='a boolean';Value=$false}
+    ) {
+        $script:configuration.commissioning=$Value
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($script:configuration | ConvertTo-Json -Depth 6))
+        { Read-ClcConsumerConfiguration -Bytes $bytes } |
+            Should -Throw -ErrorId 'Clc.InvalidContract*' -ExpectedMessage '*commissioning setting in .clc/release.json must be a JSON object*'
+    }
+
     It 'rejects invalid durable commissioning policy before using the consumer configuration' -ForEach @(
         @{ settings=@{ poolStartMode='AlwaysRunning'; preloadEnabled='true' } },
         @{ settings=@{ preloadEnabled=$true } },

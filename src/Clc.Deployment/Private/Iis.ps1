@@ -452,7 +452,10 @@ function Assert-ClcAncmShutdownInheritance {
     if (-not (Test-ClcStorageEntry $path)) { return }
     $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Site.Name)
     $locks=([string]$ancm.GetMetadata('lockAttributes')).Split(',').Trim()
-    if ($locks -inotcontains 'shutdownTimeLimit' -and $locks -notcontains '*') { return }
+    if ($locks -inotcontains 'shutdownTimeLimit' -and $locks -notcontains '*') {
+        $exceptions=([string]$ancm.GetMetadata('lockAllAttributesExcept')).Trim()
+        if (-not $exceptions -or $exceptions.Split(',').Trim() -icontains 'shutdownTimeLimit') { return }
+    }
 
     # Read only the protected release file. IIS must not load the staged configuration.
     $handles=[Collections.Generic.List[IDisposable]]::new()
@@ -475,9 +478,13 @@ function Assert-ClcAncmShutdownInheritance {
                 if ($reader.NodeType -ne 'Element' -or $depth -gt 3) { continue }
                 $elements[$depth]=$reader.Name
                 if ($reader.Name -ceq 'aspNetCore' -and $depth -ge 2 -and $elements[0] -ceq 'configuration' -and
-                    $elements[$depth-1] -ceq 'system.webServer' -and ($depth -eq 2 -or $elements[1] -ceq 'location') -and
-                    $null -ne $reader.GetAttribute('shutdownTimeLimit')) {
-                    Stop-ClcError Clc.IisSettings 'The release web.config must inherit the site-managed ANCM shutdownTimeLimit. Publish a web.config without the explicit shutdownTimeLimit attribute.'
+                    $elements[$depth-1] -ceq 'system.webServer' -and ($depth -eq 2 -or $elements[1] -ceq 'location')) {
+                    if ($null -ne $reader.GetAttribute('configSource')) {
+                        Stop-ClcError Clc.IisSettings 'The release must declare its ANCM configuration inline in web.config and inherit the site-managed ANCM shutdownTimeLimit. Remove configSource and any explicit shutdownTimeLimit before publishing.'
+                    }
+                    if ($null -ne $reader.GetAttribute('shutdownTimeLimit')) {
+                        Stop-ClcError Clc.IisSettings 'The release web.config must inherit the site-managed ANCM shutdownTimeLimit. Publish a web.config without the explicit shutdownTimeLimit attribute.'
+                    }
                 }
             }
             Assert-ClcDeadline $clock 30

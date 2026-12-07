@@ -56,6 +56,9 @@ function Read-ClcConsumerConfiguration {
     }
     if ($c.Contains('commissioning')) {
         $settings=$c.commissioning
+        if ($settings -isnot [Collections.IDictionary]) {
+            Stop-ClcError Clc.InvalidContract 'The commissioning setting in .clc/release.json must be a JSON object. Omit the setting to use the defaults.'
+        }
         $allowed=@('anonymousAuthentication','ancmShutdownSeconds','lockAncmShutdown','poolShutdownSeconds','poolIdleSeconds',
             'poolStartMode','preloadEnabled','applicationInitializationEnabled')
         Assert-ClcObject $settings @($allowed | Where-Object { $_ -cin $settings.Keys })

@@ -193,6 +193,17 @@ Describe 'Commissioning workflow output' {
         $result.summary | Should -Match 'Clc\.DeploymentTrustBoundary.*Restrict write access'
     }
 
+    It 'reports a mistyped commissioning object before running the host operation' {
+        $configuration=Get-Content -Raw -LiteralPath $configurationPath | ConvertFrom-Json -AsHashtable
+        $configuration.commissioning=$configSentinel
+        Write-TestJson $configurationPath $configuration
+        $result=Invoke-TestHostCommissioning Preview
+        $result.failure | Should -Match 'Host operation did not complete'
+        $result.summary | Should -Match 'Clc\.InvalidContract.*commissioning setting in \.clc/release\.json must be a JSON object'
+        $env:CLC_RUNTIME_PASSWORD | Should -BeNullOrEmpty
+        Should -Invoke Initialize-ClcDeploymentHost -Times 0 -Exactly
+    }
+
     It 'reports a password without an account during <Operation> and stops before the host operation' -ForEach @(
         @{Operation='Preview'},@{Operation='Initialize'}
     ) {

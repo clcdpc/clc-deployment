@@ -736,10 +736,14 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
     AfterEach { Remove-TestWorkspace $fixture.parent }
 
     It 'checks the staged ANCM shutdown declaration before stopping IIS with <Policy>' -Tag CommissioningPreflight -ForEach @(
-        @{Policy='a locked different timeout';Lock='shutdownTimeLimit';Timeout='90';Reject=$true},
-        @{Policy='a locked identical timeout';Lock='stdoutLogEnabled, shutdownTimeLimit';Timeout='60';Reject=$true},
-        @{Policy='a locked inherited timeout';Lock='shutdownTimeLimit';Timeout='';Reject=$false},
-        @{Policy='an unlocked explicit timeout';Lock='stdoutLogEnabled';Timeout='90';Reject=$false}
+        @{Policy='a locked different timeout';Lock='shutdownTimeLimit';Except='';Declaration='shutdownTimeLimit="90"';Reject=$true},
+        @{Policy='a locked identical timeout';Lock='stdoutLogEnabled, shutdownTimeLimit';Except='';Declaration='shutdownTimeLimit="60"';Reject=$true},
+        @{Policy='a wildcard lock';Lock='*';Except='';Declaration='shutdownTimeLimit="60"';Reject=$true},
+        @{Policy='a lock by exception';Lock='';Except='stdoutLogEnabled';Declaration='shutdownTimeLimit="60"';Reject=$true},
+        @{Policy='an exempt timeout';Lock='';Except='stdoutLogEnabled, shutdownTimeLimit';Declaration='shutdownTimeLimit="60"';Reject=$false},
+        @{Policy='a locked ANCM include';Lock='shutdownTimeLimit';Except='';Declaration='configSource="ancm.config"';Reject=$true},
+        @{Policy='a locked inherited timeout';Lock='shutdownTimeLimit';Except='';Declaration='';Reject=$false},
+        @{Policy='an unlocked explicit timeout';Lock='stdoutLogEnabled';Except='';Declaration='shutdownTimeLimit="90"';Reject=$false}
     ) {
         $first=New-LifecycleRelease $fixture 1
         $null=Invoke-ClcIisDeployment @first
@@ -747,8 +751,10 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $before=Get-TestTreeHashes $fixture.layout.application
         $fixture.ancm.shutdownTimeLimit=60
         $fixture.ancm.lockAttributes=$Lock
+        $fixture.ancm.lockAllAttributesExcept=$Except
         $webConfig=Get-TestWebConfig
-        if ($Timeout) { $webConfig=$webConfig.Replace('<aspNetCore ',"<aspNetCore shutdownTimeLimit=""$Timeout"" ") }
+        if ($Declaration -clike 'configSource=*') { $webConfig=$webConfig -creplace '<aspNetCore [^>]+ />',"<aspNetCore $Declaration />" }
+        elseif ($Declaration) { $webConfig=$webConfig.Replace('<aspNetCore ',"<aspNetCore $Declaration ") }
         $upgrade=New-LifecycleRelease $fixture 2 -WebConfig $webConfig
 
         if ($Reject) {
@@ -759,6 +765,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $fixture.operations.Count | Should -Be 0
             $fixture.site.State | Should -BeExactly 'Started'
             $fixture.pool.State | Should -BeExactly 'Started'
+            $fixture.manager.WorkerProcesses.Count | Should -Be 1
             $fixture.site.ServerAutoStart | Should -BeTrue
             $fixture.pool.AutoStart | Should -BeTrue
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $before
@@ -775,6 +782,35 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             [IO.File]::ReadAllText((Join-Path $fixture.layout.application 'web.config')) | Should -BeExactly $webConfig
         }
         (Get-FileHash $upgrade.ArchivePath).Hash.ToLowerInvariant() | Should -BeExactly $upgrade.ExpectedSha256
+    }
+
+    It 'rejects a prior release with ANCM configSource before committing recovery' -Tag CommissioningPreflight {
+        $webConfig=(Get-TestWebConfig) -creplace '<aspNetCore [^>]+ />','<aspNetCore configSource="ancm.config" />'
+        $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig -ExtraPath 'ancm.config'
+        $null=Invoke-ClcIisDeployment @first
+        $upgrade=New-LifecycleRelease $fixture 2
+        $fixture.health=$false
+        { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $fixture.health=$true
+        $fixture.operations.Clear()
+        $fixture.ancm.lockAllAttributesExcept='stdoutLogEnabled'
+        $attempt=Get-UnresolvedAttempt $fixture
+        $commitment=Join-Path $attempt.root 'before-recovery.json'
+        [IO.File]::ReadAllText((Join-Path $attempt.root 'backup/web.config')) | Should -BeExactly $webConfig
+        $live=Get-TestTreeHashes $fixture.layout.application
+        $stateHash=(Get-FileHash $fixture.layout.state).Hash
+
+        Mock Set-ClcApplicationFiles -ModuleName Clc.Deployment {}
+        { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'incident-123' } |
+            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*declare its ANCM configuration inline*Remove configSource*'
+        Should -Invoke Set-ClcApplicationFiles -ModuleName Clc.Deployment -Times 0 -Exactly
+        $fixture.operations.Count | Should -Be 0
+        [IO.File]::Exists($commitment) | Should -BeFalse
+        (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+        (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+        $journal=Get-Content -Raw -LiteralPath (Join-Path $attempt.root 'attempt.json') | ConvertFrom-Json
+        $journal.phase | Should -BeExactly 'PreparingRecovery'
+        $journal.errorCode | Should -BeExactly 'Clc.IisSettings'
     }
 
     It 'reports the affected key and blocks deployment before the validator or IIS runs' {

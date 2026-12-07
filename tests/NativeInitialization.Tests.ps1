@@ -413,12 +413,25 @@ Describe 'Public native IIS initialization' {
                     ([string]$ancm.GetMetadata('lockAttributes')).Split(',').Trim() | Should -Contain 'shutdownTimeLimit'
                     $stage=[IO.Directory]::CreateDirectory((Join-Path $TestDrive "stage-$nonce")).FullName
                     $webConfig=Join-Path $stage 'web.config'
-                    [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore shutdownTimeLimit="60" /></system.webServer></configuration>')
+                    $explicitTimeout='<configuration><system.webServer><aspNetCore shutdownTimeLimit="60" /></system.webServer></configuration>'
+                    [IO.File]::WriteAllText($webConfig,$explicitTimeout)
                     { Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$resources.site,$stage) } |
                         Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*inherit the site-managed ANCM shutdownTimeLimit*'
+                    [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore configSource="ancm.config" /></system.webServer></configuration>')
+                    { Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$resources.site,$stage) } |
+                        Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*declare its ANCM configuration inline*Remove configSource*'
                     [IO.File]::WriteAllText($webConfig,(Get-TestWebConfig))
                     Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$resources.site,$stage)
-                    Write-Information 'Native site ANCM lock rejected an identical explicit release timeout and allowed inheritance.' -InformationAction Continue
+                    # Test both exception lists without committing a policy change.
+                    $ancm.SetMetadata('lockAttributes','')
+                    $ancm.SetMetadata('lockAllAttributesExcept','stdoutLogEnabled')
+                    [IO.File]::WriteAllText($webConfig,$explicitTimeout)
+                    { Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$resources.site,$stage) } |
+                        Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*inherit the site-managed ANCM shutdownTimeLimit*'
+                    $ancm.SetMetadata('lockAllAttributesExcept','stdoutLogEnabled,shutdownTimeLimit')
+                    Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$resources.site,$stage)
+                    (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $boundHash
+                    Write-Information 'Native ANCM preflight checked named locks, exception lists, inline inheritance and configSource rejection.' -InformationAction Continue
                     $environment=@($resources.pool.GetCollection('environmentVariables') | Where-Object { $_['value'] -ceq 'Staging' } | ForEach-Object { $_['name'] })
                     $environment | Should -Contain 'ASPNETCORE_ENVIRONMENT'
                     $environment | Should -Contain 'DOTNET_ENVIRONMENT'
