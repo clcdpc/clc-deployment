@@ -105,7 +105,8 @@ namespace Clc.Test {
         }
     }
 
-    function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),[string] $ConfigHash) {
+    function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),
+        [string] $ConfigHash,[switch] $RetainLocation) {
         if ($Nonce -cnotmatch '^[a-f0-9]{32}$' -or $Target.ApplicationId -cne "iis-ci-$Nonce" -or
             $Target.TargetId -cne "dev-ci-$Nonce" -or $Target.SiteName -cne "site-ci-$Nonce" -or
             $Target.ApplicationPoolName -cne "pool-ci-$Nonce") { throw 'IIS qualification cleanup could not confirm the generated identifiers.' }
@@ -174,7 +175,7 @@ namespace Clc.Test {
                 foreach ($binding in @($site.Bindings)) { $null=$site.Bindings.Remove($binding) }
                 $null=$manager.Sites.Remove($site)
                 $null=$manager.ApplicationPools.Remove($pool)
-                $manager.GetApplicationHostConfiguration().RemoveLocationPath($Target.SiteName)
+                if (-not $RetainLocation) { $manager.GetApplicationHostConfiguration().RemoveLocationPath($Target.SiteName) }
                 $manager.CommitChanges()
             }
             foreach ($file in $files) { [IO.File]::Delete($file) }
@@ -282,10 +283,13 @@ Describe 'Public native IIS initialization' {
             if (-not $Configured) {
                 $manager=Invoke-TestPrivate Open-ClcIis
                 try {
+                    # IIS only stages a site-specific section for a registered or staged site.
+                    $null=Invoke-TestPrivate Add-ClcIisResources @($manager,$target)
                     $section=$manager.GetApplicationHostConfiguration().GetSection('system.webServer/security/authentication/anonymousAuthentication',$inputs.SiteName)
                     $section['enabled']=-not [bool]$section['enabled']
                     $manager.CommitChanges()
                 } finally { $manager.Dispose() }
+                Remove-NativeProbe $target $nonce $layout.root -RetainLocation
                 $retainedHash=(Get-FileHash -LiteralPath $configPath).Hash
                 try {
                     Assert-NativeProbeAbsent $layout $target -RetainedLocation
