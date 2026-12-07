@@ -244,17 +244,22 @@ function Assert-ClcKeyAccess {
     try {
         $security=Get-ClcSecurityObservation $Path
         $cacheKey="$Kind/$RuntimeSid/$($WorkerGroups -join ',')/$($security.sha256)"
-        if ($Cache.Contains($cacheKey)) { return }
+        if ($Kind -cne 'Root' -and $Cache.Contains($cacheKey)) { return }
         # NTFS grants READ_ATTRIBUTES through LIST_DIRECTORY on the already checked parent.
         $fileRead=0x120009 # FILE_GENERIC_READ without READ_ATTRIBUTES.
         $required=switch ($Kind) {
-            Root      { 0x100023 } # Synchronize, traverse, list and add file.
+            Root      { 0x1000a3 } # The key repository also opens the root to read its attributes.
             Directory { 0x100023 } # Synchronize, traverse, list and add file.
             File      { $fileRead }
         }
         $owners=$script:ClcAdministrators+@($RuntimeSid)
         $null=Assert-ClcAccess $Path $owners ($owners+@('S-1-3-0')) -Security $security
         $access=Get-ClcEffectiveAccess $security.bytes $RuntimeSid $WorkerGroups
+        if ($Kind -ceq 'Root' -and ($access -band $required) -eq ($required -bxor 0x80)) {
+            # Listing the namespace can supply Read Attributes for its Keys child.
+            $parent=Get-ClcSecurityObservation ([IO.Path]::GetDirectoryName($Path))
+            if ((Get-ClcEffectiveAccess $parent.bytes $RuntimeSid $WorkerGroups) -band 0x1) { $access=$access -bor 0x80 }
+        }
         if (($access -band $required) -ne $required) { Stop-ClcError Clc.RuntimeAccess }
         if ($Kind -ne 'File') {
             # The writer writes through its create handle. Later opens need rename and read access.
@@ -265,10 +270,14 @@ function Assert-ClcKeyAccess {
                 Stop-ClcError Clc.RuntimeAccess
             }
         }
-        $null=$Cache.Add($cacheKey)
+        if ($Kind -cne 'Root') { $null=$Cache.Add($cacheKey) }
     } catch {
         if ($_.FullyQualifiedErrorId -like 'Clc.DeploymentTrustBoundary,*') { throw }
-        $location=if ($Kind -eq 'File') { 'file read access' } else { 'directory access and file inheritance for key creation and rename' }
+        $location=switch ($Kind) {
+            Root      { 'root access, including Read Attributes, and file inheritance for key creation and rename' }
+            Directory { 'directory access and file inheritance for key creation and rename' }
+            File      { 'file read access' }
+        }
         Stop-ClcError Clc.KeyStoreAccess "Verify the IIS worker's $location at '$Path'."
     }
 }

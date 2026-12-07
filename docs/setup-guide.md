@@ -124,7 +124,7 @@ Complete the initializer's remaining actions. Keep the site and pool stopped wit
 | `RuntimeEnvironment` | Set one or both of `ASPNETCORE_ENVIRONMENT` and `DOTNET_ENVIRONMENT` on the dedicated pool to the value expected by target routing. Resolve conflicting overrides. |
 | `HttpsBindings` | Assign existing trusted LocalMachine certificates to explicit HTTPS hostnames on the stopped site. Enable SNI for names sharing a listener. Use a local address or wildcard. |
 | `ApplicationConfigurationPath` | Provision `Config\application.json` locally after verifying its inherited ACL. Supply the consumer's configuration and secrets without putting them in the release or managed Application tree. |
-| Optional pool and ANCM settings | Review app-owned hosting and shutdown requirements. For a locked site timeout, publish the ANCM section inline in `web.config` and inherit `shutdownTimeLimit`. |
+| Optional pool and ANCM settings | Review app-owned hosting and shutdown requirements. When the site locks ANCM attributes, publish the section inline in `web.config` and inherit the locked settings. |
 
 Use Advanced Security Settings to resolve `Clc.InsufficientRuntimeAccess` and `Clc.KeyStoreAccess` findings. Check effective grants, deny entries and the parent grant's inheritance scope. `Clc.DeploymentTrustBoundary` identifies writes or ownership that would allow changes to protected resources. [Runtime access contract](contracts.md#runtime-access-policy)
 

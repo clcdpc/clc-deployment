@@ -23,7 +23,7 @@ function Assert-ClcEffectContext {
                 -InspectSiteConfiguration -RuntimeSid $Context.runtimeSid -WorkerGroups $Context.workerGroups)) {
             Stop-ClcError Clc.IisSettings 'The site, pool, worker identity or groups, HTTPS bindings, or runtime environment changed during deployment or recovery.'
         }
-        if ($ProposedApplicationRoot) { Assert-ClcAncmShutdownInheritance $manager $resources.site $ProposedApplicationRoot }
+        if ($ProposedApplicationRoot) { Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot }
     } finally { $manager.Dispose() }
     foreach ($name in $script:ClcHostDirectories) {
         Assert-ClcStoragePath (Join-Path $Context.layout.root $name) -Directory

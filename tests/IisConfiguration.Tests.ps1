@@ -167,10 +167,11 @@ Describe 'Site-specific commissioning policy' {
 
     It 'rejects a document type in staged web.config under the shutdown lock' {
         $ancm.SetMetadata('lockAttributes','shutdownTimeLimit')
+        $ancm | Add-Member -NotePropertyName Schema -NotePropertyValue @{AttributeSchemas=@(@{Name='shutdownTimeLimit'})}
         $path=Join-Path $TestDrive 'web.config'
         [IO.File]::WriteAllText($path,'<!DOCTYPE configuration><configuration />')
         Mock Test-ClcStorageEntry -ModuleName Clc.Deployment -ParameterFilter { $Path -eq $path } { $true }
-        { Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$site,$TestDrive) } |
+        { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($manager,$site,$TestDrive) } |
             Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*well-formed XML without a document type*'
     }
 

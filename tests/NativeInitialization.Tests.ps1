@@ -6,7 +6,9 @@ BeforeAll {
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 namespace Clc.Test {
     public static class BatchLogon {
         [StructLayout(LayoutKind.Sequential)] struct Attributes { public uint Length; public IntPtr Root, Name; public uint Flags; public IntPtr Security, Quality; }
@@ -16,6 +18,16 @@ namespace Clc.Test {
         [DllImport("advapi32.dll")] static extern uint LsaRemoveAccountRights(IntPtr policy, byte[] sid, bool all, ref Unicode right, uint count);
         [DllImport("advapi32.dll")] static extern uint LsaNtStatusToWinError(uint status);
         [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern bool LogonUser(string user, string domain, IntPtr password, int type, int provider, out SafeAccessTokenHandle token);
+        public static SafeAccessTokenHandle Open(string user, SecureString password) {
+            var secret=Marshal.SecureStringToGlobalAllocUnicode(password);
+            try {
+                if (!LogonUser(user,Environment.MachineName,secret,4,0,out var token))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                return token;
+            } finally { Marshal.ZeroFreeGlobalAllocUnicode(secret); }
+        }
         public static void Set(SecurityIdentifier sid, bool enable) {
             var attributes=new Attributes { Length=(uint)Marshal.SizeOf<Attributes>() };
             uint result=LsaOpenPolicy(IntPtr.Zero,ref attributes,0x810,out var policy);
@@ -102,6 +114,58 @@ namespace Clc.Test {
                 ($_.FileSystemRights -band (-bnot [Security.AccessControl.FileSystemRights]::Synchronize)) -eq [Security.AccessControl.FileSystemRights]$Rights })
             if ($matching.Count -ne 1) { throw 'The probe directory lacks the intended SID-based runtime grant.' }
         }
+    }
+
+    function Assert-NativeKeyRootAccess([string] $Root,$User,[Security.SecureString] $Password) {
+        $sid=$User.SID.Value
+        $keys=[IO.DirectoryInfo]::new((Join-Path $Root 'Keys'))
+        Invoke-TestPrivate New-ClcHostDirectory @($Root,$sid,'Traverse')
+        Invoke-TestPrivate New-ClcHostDirectory @($keys.FullName)
+        Assert-NativeProbeDirectory $Root $sid Traverse None
+
+        $runtimeRoot=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'dotnet\shared\Microsoft.AspNetCore.App'
+        $runtime=Get-ChildItem -LiteralPath $runtimeRoot -Directory | Where-Object Name -CMatch '^10\.0\.[0-9]+$' |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+        foreach ($assembly in 'Microsoft.Extensions.Logging.Abstractions','Microsoft.Extensions.DependencyInjection.Abstractions',
+                'Microsoft.AspNetCore.Cryptography.Internal','Microsoft.AspNetCore.DataProtection.Abstractions','Microsoft.AspNetCore.DataProtection') {
+            if ($assembly -notin [AppDomain]::CurrentDomain.GetAssemblies().GetName().Name) {
+                $null=[Runtime.Loader.AssemblyLoadContext]::Default.LoadFromAssemblyPath((Join-Path $runtime.FullName ($assembly+'.dll')))
+            }
+        }
+        $repository=[Microsoft.AspNetCore.DataProtection.Repositories.FileSystemXmlRepository]::new(
+            $keys,[Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory]::Instance)
+        $entry=[Xml.Linq.XElement]::Parse('<key>native-key-fixture</key>')
+        $token=[Clc.Test.BatchLogon]::Open($User.Name,$Password)
+        try {
+            $security=[IO.FileSystemAclExtensions]::GetAccessControl($keys)
+            $cache=[Collections.Generic.HashSet[string]]::new()
+            foreach ($grant in @(
+                @{Mode='MissingAttributes';Aces="(A;;0x100023;;;$sid)(A;OIIO;0x130009;;;$sid)"},
+                @{Mode='Minimum';Aces="(A;;0x1000a3;;;$sid)(A;OIIO;0x130009;;;$sid)"},
+                @{Mode='Modify';Aces="(A;OICI;0x1301bf;;;$sid)"},
+                @{Mode='FullControl';Aces="(A;OICI;FA;;;$sid)"}
+            )) {
+                $security.SetSecurityDescriptorSddlForm(('D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)'+$grant.Aces),'Access')
+                [IO.FileSystemAclExtensions]::SetAccessControl($keys,$security)
+                $parameters=@($keys.FullName,$sid,'Root',$cache,@('S-1-5-3'))
+                if ($grant.Mode -ceq 'MissingAttributes') {
+                    { Invoke-TestPrivate Assert-ClcKeyAccess $parameters } |
+                        Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage '*Read Attributes*'
+                    continue
+                }
+                Invoke-TestPrivate Assert-ClcKeyAccess $parameters
+                if ($grant.Mode -ceq 'Minimum') {
+                    [Security.Principal.WindowsIdentity]::RunImpersonated($token,[Action]{
+                        $repository.StoreElement($entry,'qualification')
+                        $reopened=$repository.GetAllElements()
+                        if ($reopened.Count -ne 1 -or $reopened[0].Value -cne 'native-key-fixture') {
+                            throw 'The native key fixture was not reopened under the runtime identity.'
+                        }
+                    })
+                }
+            }
+        } finally { $token.Dispose() }
+        Write-Information 'Native key preflight rejected missing Read Attributes. The disposable worker wrote and reopened a key with the corrected minimum. Modify and Full Control also passed.' -InformationAction Continue
     }
 
     function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),[string] $ConfigHash) {
@@ -415,13 +479,13 @@ Describe 'Public native IIS initialization' {
                     $webConfig=Join-Path $stage 'web.config'
                     $explicitTimeout='<configuration><system.webServer><aspNetCore shutdownTimeLimit="60" /></system.webServer></configuration>'
                     [IO.File]::WriteAllText($webConfig,$explicitTimeout)
-                    { Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$resources.site,$stage) } |
-                        Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*inherit the site-managed ANCM shutdownTimeLimit*'
+                    { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($manager,$resources.site,$stage) } |
+                        Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*site-locked ANCM attribute 'shutdownTimeLimit'*"
                     [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore configSource="ancm.config" /></system.webServer></configuration>')
-                    { Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$resources.site,$stage) } |
+                    { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($manager,$resources.site,$stage) } |
                         Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*declare its ANCM configuration inline*Remove configSource*'
                     [IO.File]::WriteAllText($webConfig,(Get-TestWebConfig))
-                    Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$resources.site,$stage)
+                    Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($manager,$resources.site,$stage)
                     # IIS allows one lock form per section, so use a private copy for the exception list.
                     $copyPath=Join-Path $stage 'applicationHost.config'
                     $document=[xml]::new()
@@ -435,11 +499,14 @@ Describe 'Public native IIS initialization' {
                     $copyManager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
                     try {
                         $copySite=$copyManager.Sites[$inputs.SiteName]
-                        { Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($copyManager,$copySite,$stage) } |
-                            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*inherit the site-managed ANCM shutdownTimeLimit*'
+                        { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($copyManager,$copySite,$stage) } |
+                            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*site-locked ANCM attribute 'shutdownTimeLimit'*"
                         $copyAncm=$copyManager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$copySite.Name)
                         $copyAncm.SetMetadata('lockAllAttributesExcept','stdoutLogEnabled,shutdownTimeLimit')
-                        Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($copyManager,$copySite,$stage)
+                        Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($copyManager,$copySite,$stage)
+                        [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore processPath="dotnet" /></system.webServer></configuration>')
+                        { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($copyManager,$copySite,$stage) } |
+                            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*site-locked ANCM attribute 'processPath'*"
                     } finally { $copyManager.Dispose() }
                     (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $boundHash
                     Write-Information 'Native ANCM preflight checked named locks, exception lists, inline inheritance and configSource rejection.' -InformationAction Continue
@@ -449,6 +516,7 @@ Describe 'Public native IIS initialization' {
                     (Get-FileHash -LiteralPath $layout.config).Hash | Should -BeExactly $configurationHash
                     $validation=Test-ClcDeploymentHost -ApplicationId $inputs.ApplicationId -TargetId $inputs.TargetId -ExpectedRuntimeAccount $account -RuntimeEnvironment Staging
                     $validation.status | Should -BeExactly 'ReadyForFirstDeployment' -Because (($validation.findings | ForEach-Object { $_.message }) -join ' ')
+                    Assert-NativeKeyRootAccess (Join-Path $TestDrive "key-access-$nonce") $user $password
                 }
                 Write-Information "Native Initialize. Site ID $siteId, site getter $siteState (reported $expectedSiteState), pool getter $poolState, $($resources.site.Bindings.Count) bindings, both startup flags disabled and zero dedicated workers." -InformationAction Continue
             } finally { $manager.Dispose() }

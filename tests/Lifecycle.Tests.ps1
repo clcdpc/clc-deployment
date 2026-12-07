@@ -46,7 +46,9 @@ namespace Clc.Test {
         $site=[pscustomobject]@{Name=$init.SiteName;Id=42;Applications=$applications;State='Stopped';ServerAutoStart=$false;Bindings=@()}
         $site | Add-Member ScriptMethod get_State { $this.State }
         $pool | Add-Member ScriptMethod get_State { $this.State }
-        $ancm=@{hostingModel='inprocess';lockAttributes=''}
+        $ancm=@{hostingModel='inprocess';lockAttributes='';Schema=@{AttributeSchemas=@(
+            foreach ($name in 'processPath','arguments','hostingModel','stdoutLogEnabled','startupTimeLimit','shutdownTimeLimit') { @{Name=$name} }
+        )}}
         $ancm | Add-Member ScriptMethod GetMetadata { param($Name) $this[$Name] }
         $manager=[pscustomobject]@{Sites=@($site);WorkerProcesses=@();locations=@()}
         $manager | Add-Member ScriptMethod GetApplicationHostConfiguration { $this }
@@ -735,15 +737,17 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
     }
     AfterEach { Remove-TestWorkspace $fixture.parent }
 
-    It 'checks the staged ANCM shutdown declaration before stopping IIS with <Policy>' -Tag CommissioningPreflight -ForEach @(
-        @{Policy='a locked different timeout';Lock='shutdownTimeLimit';Except='';Declaration='shutdownTimeLimit="90"';Reject=$true},
-        @{Policy='a locked identical timeout';Lock='stdoutLogEnabled, shutdownTimeLimit';Except='';Declaration='shutdownTimeLimit="60"';Reject=$true},
-        @{Policy='a wildcard lock';Lock='*';Except='';Declaration='shutdownTimeLimit="60"';Reject=$true},
-        @{Policy='a lock by exception';Lock='';Except='stdoutLogEnabled';Declaration='shutdownTimeLimit="60"';Reject=$true},
-        @{Policy='an exempt timeout';Lock='';Except='stdoutLogEnabled, shutdownTimeLimit';Declaration='shutdownTimeLimit="60"';Reject=$false},
-        @{Policy='a locked ANCM include';Lock='shutdownTimeLimit';Except='';Declaration='configSource="ancm.config"';Reject=$true},
-        @{Policy='a locked inherited timeout';Lock='shutdownTimeLimit';Except='';Declaration='';Reject=$false},
-        @{Policy='an unlocked explicit timeout';Lock='stdoutLogEnabled';Except='';Declaration='shutdownTimeLimit="90"';Reject=$false}
+    It 'checks staged ANCM attributes before stopping IIS with <Policy>' -Tag CommissioningPreflight -ForEach @(
+        @{Policy='a locked different timeout';Lock='shutdownTimeLimit';Except='';Declaration='shutdownTimeLimit="90"';Conflict='shutdownTimeLimit'},
+        @{Policy='a locked identical timeout';Lock='startupTimeLimit, shutdownTimeLimit';Except='';Declaration='shutdownTimeLimit="60"';Conflict='shutdownTimeLimit'},
+        @{Policy='a wildcard lock and a normal publish';Lock='*';Except='';Declaration='';Conflict='processPath'},
+        @{Policy='a named lock on the identical hosting model';Lock='hostingModel';Except='';Declaration='';Conflict='hostingModel'},
+        @{Policy='a timeout locked by an exception list';Lock='';Except='processPath, arguments, hostingModel, stdoutLogEnabled';Declaration='shutdownTimeLimit="60"';Conflict='shutdownTimeLimit'},
+        @{Policy='a process path locked by an exception list';Lock='';Except='arguments, hostingModel, stdoutLogEnabled, shutdownTimeLimit';Declaration='';Conflict='processPath'},
+        @{Policy='an exception list allowing all explicit attributes';Lock='';Except='processPath, arguments, hostingModel, stdoutLogEnabled, shutdownTimeLimit';Declaration='shutdownTimeLimit="60"';Conflict=''},
+        @{Policy='a locked ANCM include';Lock='shutdownTimeLimit';Except='';Declaration='configSource="ancm.config"';Conflict='configSource'},
+        @{Policy='a locked inherited timeout';Lock='shutdownTimeLimit';Except='';Declaration='';Conflict=''},
+        @{Policy='an unlocked explicit timeout';Lock='startupTimeLimit';Except='';Declaration='shutdownTimeLimit="90"';Conflict=''}
     ) {
         $first=New-LifecycleRelease $fixture 1
         $null=Invoke-ClcIisDeployment @first
@@ -757,10 +761,12 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         elseif ($Declaration) { $webConfig=$webConfig.Replace('<aspNetCore ',"<aspNetCore $Declaration ") }
         $upgrade=New-LifecycleRelease $fixture 2 -WebConfig $webConfig
 
-        if ($Reject) {
+        if ($Conflict) {
             Mock Set-ClcApplicationFiles -ModuleName Clc.Deployment {}
+            $message=if ($Conflict -ceq 'configSource') { '*declare its ANCM configuration inline*Remove configSource*' }
+                else { "*site-locked ANCM attribute '$Conflict'*" }
             { Invoke-ClcIisDeployment @upgrade } |
-                Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*inherit the site-managed ANCM shutdownTimeLimit*'
+                Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage $message
             Should -Invoke Set-ClcApplicationFiles -ModuleName Clc.Deployment -Times 0 -Exactly
             $fixture.operations.Count | Should -Be 0
             $fixture.site.State | Should -BeExactly 'Started'
@@ -1430,11 +1436,13 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
         }
 
-        It 'allows a retry when the prior release conflicts with the site shutdown lock' -Tag CommissioningPreflight {
-            $fixture.ancm.lockAttributes='shutdownTimeLimit'
+        It 'allows a retry when the prior release declares a locked <Attribute>' -Tag CommissioningPreflight -ForEach @(
+            @{Attribute='shutdownTimeLimit'},@{Attribute='hostingModel'}
+        ) {
+            $fixture.ancm.lockAttributes=$Attribute
             $fixture.ancm.shutdownTimeLimit=60
             { Restore-ClcIisDeployment @restore } |
-                Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*inherit the site-managed ANCM shutdownTimeLimit*'
+                Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*site-locked ANCM attribute '$Attribute'*"
             $fixture.operations.Count | Should -Be 0
             [IO.File]::Exists($commitment) | Should -BeFalse
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
