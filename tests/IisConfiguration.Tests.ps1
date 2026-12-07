@@ -135,6 +135,9 @@ Describe 'Site-specific commissioning policy' {
         $ancm.SetMetadata('lockAttributes','stdoutLogEnabled')
         $otherPool=$manager.ApplicationPools.Add('Unrelated.Pool')
         Mock Test-ClcStorageEntry -ModuleName Clc.Deployment { $false }
+        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment {
+            @{DOTNET_NOLOGO='1'; DOTNET_MULTILEVEL_LOOKUP='0'; DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1'}
+        }
     }
 
     It 'configures and verifies <Environment> without replacing unrelated site policy or pool values' -ForEach @(
@@ -159,6 +162,16 @@ Describe 'Site-specific commissioning policy' {
 
     It 'rejects requested preload when the server lacks Application Initialization' {
         { Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan) } | Should -Throw -ErrorId 'Clc.IisPrerequisite*'
+    }
+
+    It 'rejects machine overrides that can select another runtime' -ForEach @(
+        @{Machine=@{ASPNETCORE_ENVIRONMENT='Development'}}, @{Machine=@{DOTNET_ROOT='C:\unapproved-runtime'}}
+    ) {
+        $plan.preloadEnabled=$false
+        $plan.applicationInitializationEnabled=$null
+        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { $Machine }
+        { Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan) } | Should -Throw -ErrorId 'Clc.IisEnvironment*'
+        $pool.GetCollection('environmentVariables').Count | Should -Be 0
     }
 
     It 'rejects a conflicting runtime selector in <Source>' -ForEach @(@{Source='pool defaults'},@{Source='site ANCM'}) {

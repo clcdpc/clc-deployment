@@ -63,7 +63,7 @@ function Read-ClcConsumerConfiguration {
             if ($settings.Contains($name)) { Assert-ClcBoolean $settings[$name] }
         }
         if ($settings.Contains('ancmShutdownSeconds')) { Assert-ClcInteger $settings.ancmShutdownSeconds 0 600 }
-        if ($settings.Contains('poolShutdownSeconds')) { Assert-ClcInteger $settings.poolShutdownSeconds 1 3600 }
+        if ($settings.Contains('poolShutdownSeconds')) { Assert-ClcInteger $settings.poolShutdownSeconds 1 600 }
         if ($settings.Contains('poolIdleSeconds')) { Assert-ClcInteger $settings.poolIdleSeconds 0 86400 }
         if ($settings.Contains('poolStartMode')) { Assert-ClcEnum $settings.poolStartMode @('OnDemand','AlwaysRunning') }
         if (($settings['lockAncmShutdown'] -and -not $settings.Contains('ancmShutdownSeconds')) -or

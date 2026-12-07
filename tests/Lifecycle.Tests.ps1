@@ -36,7 +36,8 @@ namespace Clc.Test {
         $identity=@{ApplicationId='probe';TargetId=$TargetId;ExpectedRuntimeAccount='example\probe-service';RuntimeEnvironment='Staging'}
         $pool=[pscustomobject]@{Name=$init.ApplicationPoolName;AutoStart=$false;State='Stopped';ManagedRuntimeVersion='';
             ManagedPipelineMode='Integrated';Enable32BitAppOnWin64=$false;
-            ProcessModel=@{IdentityType='ApplicationPoolIdentity';UserName='';MaxProcesses=1;LoadUserProfile=$true;manualGroupMembership=$false;LogonType='LogonBatch'};
+            ProcessModel=@{IdentityType='ApplicationPoolIdentity';UserName='';MaxProcesses=1;LoadUserProfile=$true;manualGroupMembership=$false;
+                LogonType='LogonBatch';ShutdownTimeLimit=[TimeSpan]::FromSeconds(30)};
             Recycling=@{DisallowOverlappingRotation=$true}}
         $directory=@{Path='/';PhysicalPath=$layout.application}
         $app=@{Path='/';ApplicationPoolName=$pool.Name;VirtualDirectories=@{'/'=$directory}}
@@ -468,6 +469,13 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         ($ready | ConvertTo-Json -Depth 6) | Should -Not -Match 'private fixture sentinel|example'
         (Get-TestTreeHashes $fixture.layout.root) | Should -BeExactly $before
         Should -Invoke Invoke-ClcIisChange -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
+
+    It 'allows the observed pool shutdown grace before requiring a stopped IIS state' {
+        Initialize-TestTarget $fixture
+        $fixture.pool.ProcessModel.ShutdownTimeLimit=[TimeSpan]::FromSeconds(90)
+        $context=Invoke-TestPrivate Open-ClcHostContext @($identity.ApplicationId,$identity.TargetId,$identity.ExpectedRuntimeAccount,$identity.RuntimeEnvironment)
+        $context.iisStopSeconds | Should -Be 95
     }
 
     It 'blocks ordinary host validation and deployment with an indeterminate <Kind> state' -ForEach @(

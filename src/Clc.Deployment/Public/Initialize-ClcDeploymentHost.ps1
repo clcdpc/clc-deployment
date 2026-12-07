@@ -13,7 +13,7 @@ function Initialize-ClcDeploymentHost {
         [bool] $AnonymousAuthentication = $true,
         [ValidateRange(0,600)][Nullable[int]] $AncmShutdownSeconds,
         [bool] $LockAncmShutdown = $false,
-        [ValidateRange(1,3600)][Nullable[int]] $PoolShutdownSeconds,
+        [ValidateRange(1,600)][Nullable[int]] $PoolShutdownSeconds,
         [ValidateRange(0,86400)][Nullable[int]] $PoolIdleSeconds,
         [ValidateSet('OnDemand','AlwaysRunning')][string] $PoolStartMode = 'OnDemand',
         [bool] $PreloadEnabled = $false,

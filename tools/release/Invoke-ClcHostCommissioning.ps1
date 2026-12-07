@@ -74,7 +74,12 @@ try {
         $summary+=@('',"IIS scope: one dedicated site and pool under native ProgramData, automatic startup disabled.",
             "Runtime environment: $($result.iis.runtimeEnvironment). Runtime ACLs for $($result.runtimeGrants.Count) application directories.",
             "Pool identity: $($result.iis.initialIdentity). HTTPS bindings: $($result.iis.bindings.Count).",
-            "Anonymous authentication: $($result.iis.anonymousAuthentication). Preload: $($result.iis.preloadEnabled).")
+            "Anonymous authentication: $($result.iis.anonymousAuthentication). Pool start mode: $($result.iis.poolStartMode). Preload: $($result.iis.preloadEnabled).")
+        if ($null -ne $result.iis.ancmShutdownSeconds) {
+            $summary+="ANCM shutdown: $($result.iis.ancmShutdownSeconds) seconds. Locked: $($result.iis.lockAncmShutdown)."
+        }
+        if ($null -ne $result.iis.poolShutdownSeconds) { $summary+="Pool shutdown: $($result.iis.poolShutdownSeconds) seconds." }
+        if ($null -ne $result.iis.poolIdleSeconds) { $summary+="Pool idle timeout: $($result.iis.poolIdleSeconds) seconds." }
     }
     if ($Operation -ceq 'Validate' -and $result.PSObject.Properties['configuredBindings']) {
         $summary+="IIS site: $($result.siteState). Pool: $($result.poolState). Valid HTTPS bindings: $($result.validBindings) of $($result.configuredBindings)."

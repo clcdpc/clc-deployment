@@ -431,8 +431,9 @@ function Open-ClcHostContext {
             $findings.Add(@{code='Clc.IisEnvironment';message='Set the expected ASP.NET Core environment on the dedicated pool. Remove conflicting .NET environment overrides.'})
         }
         $iis=Get-ClcIisState $manager $resources
+        $stopSeconds=[int][Math]::Clamp([Math]::Ceiling($resources.pool.ProcessModel.ShutdownTimeLimit.TotalSeconds)+5,60,605)
         $context=@{bindings=$bindings;readiness=$null;target=$target;layout=$layout;siteId=$target.siteId;runtimeSid=$sid;workerGroups=$workerGroups;dotnet=$runtime;environment=$RuntimeEnvironment;
-            ignoreLiveWebConfig=[bool]$Recovery;iis=$iis;state=$state;findings=$findings.ToArray()}
+            ignoreLiveWebConfig=[bool]$Recovery;iis=$iis;iisStopSeconds=$stopSeconds;state=$state;findings=$findings.ToArray()}
         Assert-ClcHostState $context -Recovery:$Recovery
         return $context
     } finally { $manager.Dispose() }

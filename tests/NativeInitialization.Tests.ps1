@@ -253,6 +253,10 @@ Describe 'Public native IIS initialization' {
             $preview.Count | Should -Be 1
             $preview[0] | Should -BeOfType ([pscustomobject])
             $findings=($preview[0].findings | ForEach-Object { "$($_.code) $($_.message)" }) -join ', '
+            if ($Configured -and 'Clc.IisEnvironment' -in @($preview[0].findings | ForEach-Object { $_.code })) {
+                $namesOnImage=@([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -match '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)' })
+                Write-Information "Native fixture machine .NET variable names $($namesOnImage -join ', ')." -InformationAction Continue
+            }
             $preview[0].status | Should -BeExactly 'Preview' -Because "the unused probe should pass Preview. Findings $findings"
             $preview[0].findings | Should -BeNullOrEmpty
             $preview[0].created | Should -BeNullOrEmpty
@@ -328,8 +332,8 @@ Describe 'Public native IIS initialization' {
                     $environment | Should -Contain 'ASPNETCORE_ENVIRONMENT'
                     $environment | Should -Contain 'DOTNET_ENVIRONMENT'
                     (Get-FileHash -LiteralPath $layout.config).Hash | Should -BeExactly $configurationHash
-                    (Test-ClcDeploymentHost -ApplicationId $inputs.ApplicationId -TargetId $inputs.TargetId -ExpectedRuntimeAccount $account -RuntimeEnvironment Staging).status |
-                        Should -BeExactly 'ReadyForFirstDeployment'
+                    $validation=Test-ClcDeploymentHost -ApplicationId $inputs.ApplicationId -TargetId $inputs.TargetId -ExpectedRuntimeAccount $account -RuntimeEnvironment Staging
+                    $validation.status | Should -BeExactly 'ReadyForFirstDeployment' -Because (($validation.findings | ForEach-Object { $_.message }) -join ' ')
                 }
                 Write-Information "Native Initialize. Site ID $siteId, site getter $siteState (reported $expectedSiteState), pool getter $poolState, $($resources.site.Bindings.Count) bindings, both startup flags disabled and zero dedicated workers." -InformationAction Continue
             } finally { $manager.Dispose() }

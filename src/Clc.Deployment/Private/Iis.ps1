@@ -413,7 +413,8 @@ function Invoke-ClcIisChange {
             StartPool { if ((Get-ClcIisRuntimeState $resources.pool pool) -cne 'Started') { $null=$resources.pool.Start() } }
             StartSite { if ((Get-ClcIisRuntimeState $resources.site site) -cne 'Started') { $null=$resources.site.Start() } }
         }
-        Assert-ClcDeadline $clock 60
+        $seconds=if ($Operation -eq 'StopPool') { [Math]::Max(60,[int]$HostContext['iisStopSeconds']) } else { 60 }
+        Assert-ClcDeadline $clock $seconds
     } finally { $manager.Dispose() }
 }
 
@@ -430,23 +431,27 @@ function Get-ClcLiveIisState {
 
 function Wait-ClcIisState {
     param($HostContext,[ValidateSet('Stopped','Started')][string] $State)
+    $seconds=if ($State -ceq 'Stopped') { [Math]::Max(60,[int]$HostContext['iisStopSeconds']) } else { 60 }
     $clock=[Diagnostics.Stopwatch]::StartNew()
     do {
         $iis=Get-ClcLiveIisState $HostContext
-        if ($clock.Elapsed.TotalSeconds -lt 60 -and $iis.siteState -ceq $State -and $iis.poolState -ceq $State -and
+        if ($clock.Elapsed.TotalSeconds -lt $seconds -and $iis.siteState -ceq $State -and $iis.poolState -ceq $State -and
             $iis.workerCount -le 1 -and ($State -ceq 'Started' -or $iis.workerCount -eq 0)) { return $iis }
         Start-Sleep -Milliseconds 500
-    } while ($clock.Elapsed.TotalSeconds -lt 60)
-    Stop-ClcError Clc.IisStateUnknown 'Could not verify the requested site, pool and worker state within 60 seconds. Inspect IIS before recovery.'
+    } while ($clock.Elapsed.TotalSeconds -lt $seconds)
+    Stop-ClcError Clc.IisStateUnknown "Could not verify the requested site, pool and worker state within $seconds seconds. Inspect IIS before recovery."
 }
 
+function Get-ClcMachineEnvironment {
+    return [Environment]::GetEnvironmentVariables('Machine')
+}
 
 function Test-ClcIisEnvironment {
     param($Manager,$Resources,[string] $Environment,[switch] $SkipApplicationConfiguration,[switch] $AllowUnset,
         [switch] $InspectSiteConfiguration,[string] $RuntimeSid,[string[]] $WorkerGroups=@())
     $seen=0
     $values=[Collections.Generic.List[object]]::new()
-    $machine=[Environment]::GetEnvironmentVariables('Machine')
+    $machine=Get-ClcMachineEnvironment
     foreach ($key in $machine.Keys) {
         if ($key -imatch '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)') { $values.Add(@{name=$key;value=$machine[$key]}) }
     }
@@ -477,6 +482,8 @@ function Test-ClcIisEnvironment {
         }
     }
     foreach ($entry in $values) {
+        # CLI-only settings and the legacy multilevel lookup switch do not select the .NET 10 IIS runtime.
+        if ($entry.name -iin @('DOTNET_NOLOGO','DOTNET_SKIP_FIRST_TIME_EXPERIENCE','DOTNET_MULTILEVEL_LOOKUP')) { continue }
         if ($entry.name -iin @('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')) {
             $seen++
             if ($entry.value -cne $Environment) { return $false }
