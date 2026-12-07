@@ -451,15 +451,16 @@ function Assert-ClcAncmAttributeLocks {
     $path=Join-Path $ApplicationRoot 'web.config'
     if (-not (Test-ClcStorageEntry $path)) { return }
     $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Site.Name)
+    $sectionLocked=[string]$ancm.OverrideModeEffective -ceq 'Deny'
     $split=[StringSplitOptions]'RemoveEmptyEntries, TrimEntries'
     $locks=([string]$ancm.GetMetadata('lockAttributes')).Split([char]',',$split)
     $exceptions=([string]$ancm.GetMetadata('lockAllAttributesExcept')).Split([char]',',$split)
-    if (-not $locks.Count -and -not $exceptions.Count) { return }
+    if (-not $sectionLocked -and -not $locks.Count -and -not $exceptions.Count) { return }
     $lockedAttributes=@(foreach ($attribute in $ancm.Schema.AttributeSchemas) {
         if ($locks -contains '*' -or $locks -icontains $attribute.Name -or
             ($exceptions.Count -and $exceptions -inotcontains $attribute.Name)) { $attribute.Name }
     })
-    if (-not $lockedAttributes.Count) { return }
+    if (-not $sectionLocked -and -not $lockedAttributes.Count) { return }
 
     # Read only the protected release file. IIS must not load the staged configuration.
     $handles=[Collections.Generic.List[IDisposable]]::new()
@@ -483,6 +484,9 @@ function Assert-ClcAncmAttributeLocks {
                 $elements[$depth]=$reader.Name
                 if ($reader.Name -ceq 'aspNetCore' -and $depth -ge 2 -and $elements[0] -ceq 'configuration' -and
                     $elements[$depth-1] -ceq 'system.webServer' -and ($depth -eq 2 -or $elements[1] -ceq 'location')) {
+                    if ($sectionLocked) {
+                        Stop-ClcError Clc.IisSettings 'IIS locks the entire ANCM section for this site. Remove the aspNetCore declaration from the release web.config to inherit the IIS settings.'
+                    }
                     if ($null -ne $reader.GetAttribute('configSource')) {
                         Stop-ClcError Clc.IisSettings 'The release must declare its ANCM configuration inline in web.config when the site locks ANCM attributes. Remove configSource before publishing.'
                     }

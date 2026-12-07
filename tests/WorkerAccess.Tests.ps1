@@ -23,7 +23,7 @@ Describe 'Runtime filesystem policy with Windows Authz and modeled IIS worker gr
 
     It 'honors group allows and denies on Config and application.json for each logon policy' {
         $global:ClcWorkerSecurity=New-WorkerDescriptor "(D;;0x1;;;S-1-5-32-568)(A;;0x1200a9;;;$sid)"
-        { Invoke-TestPrivate Assert-ClcRuntimeAccess @('application.json',$sid,'ReadFile',$batch) } | Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*'
+        { Invoke-TestPrivate Assert-ClcRuntimeAccess @('Config\application.json',$sid,'ReadFile',$batch) } | Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*'
         Invoke-TestPrivate Assert-ClcRuntimeAccess @('application.json',$sid,'Read',$service)
         $global:ClcWorkerSecurity=New-WorkerDescriptor '(A;;0x1200a9;;;S-1-5-6)'
         Invoke-TestPrivate Assert-ClcRuntimeAccess @('Config',$sid,'Read',$service)
@@ -44,6 +44,15 @@ Describe 'Runtime filesystem policy with Windows Authz and modeled IIS worker gr
             $global:ClcWorkerSecurity=New-WorkerDescriptor ("(A;OICI;RC;;;OW)"+$aces)
             { Invoke-TestPrivate Assert-ClcApplicationAcl @('Application',$sid,$batch) } | Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*'
         }
+    }
+    It 'accepts inherited Config file reads from a listable parent and still checks future directories' -Tag CommissioningPreflight {
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;CI;0x1200a9;;;$pool)(A;OIIO;0x120009;;;$pool)"
+        Invoke-TestPrivate Assert-ClcRuntimeAccess @('Config',$sid,'Read',$batch)
+        Invoke-TestPrivate Assert-ClcInheritedAccess @('Config',$global:ClcWorkerSecurity.bytes,$sid,$batch,'Config')
+
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;;0x1200a9;;;$pool)(A;OICINPIO;0x120009;;;$pool)"
+        { Invoke-TestPrivate Assert-ClcInheritedAccess @('Config',$global:ClcWorkerSecurity.bytes,$sid,$batch,'Config') } |
+            Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*'
     }
     It 'uses the actual runner primary group when NTFS substitutes CREATOR GROUP' {
         $global:ClcWorkerSecurity=New-WorkerDescriptor "(D;CIIO;0x20;;;CG)(A;OICI;RC;;;OW)(A;OICI;0x1200a9;;;$sid)"

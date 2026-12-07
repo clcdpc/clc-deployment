@@ -195,6 +195,12 @@ function Assert-ClcRuntimeIdentity {
     }
 }
 
+function Test-ClcRuntimeCanListParent {
+    param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups)
+    $parent=Get-ClcSecurityObservation ([IO.Path]::GetDirectoryName($Path))
+    return ((Get-ClcEffectiveAccess $parent.bytes $RuntimeSid $WorkerGroups) -band 0x1) -ne 0
+}
+
 function Assert-ClcRuntimeAccess {
     param([string] $Path,[string] $RuntimeSid,[ValidateSet('Protected','Read','ReadFile','Write')][string] $Role,
         [string[]] $WorkerGroups=@(),$Cache=$null)
@@ -205,6 +211,9 @@ function Assert-ClcRuntimeAccess {
         return
     }
     $required=switch ($Role) { Read { 0x1200A9 } ReadFile { 0x120089 } Protected { 0 } }
+    if ($Role -ceq 'ReadFile' -and $RuntimeSid -and (Test-ClcRuntimeCanListParent $Path $RuntimeSid $WorkerGroups)) {
+        $required=0x120009 # Parent listing supplies Read Attributes. The required mask also scopes the cache.
+    }
     $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups -RequiredMask $required -Cache $Cache
 }
 
@@ -226,12 +235,13 @@ function Assert-ClcInheritedAccess {
         foreach ($directory in @($false,$true)) {
             if (-not $directory -and $Role -ceq 'NewDirectory') { continue }
             $child=[Clc.Host.Native]::InheritedDescriptor($Parent,$creator,$directory)
-            if ($seen.Add((Get-ClcBytesHash $child))) {
+            # Each Config parent must pass the directory minimum, including list access.
+            $minimum=if (-not $directory -and $Role -ceq 'Config') { 0x120009 } else { $required }
+            if ($seen.Add("$minimum/$(Get-ClcBytesHash $child)")) {
                 $access=Get-ClcEffectiveAccess $child $RuntimeSid $WorkerGroups
                 if ($Role -cne 'Logs' -and ($access -band $script:ClcMutationMask) -ne 0) {
                     Stop-ClcError Clc.DeploymentTrustBoundary "Remove inherited IIS worker write access on '$Path'. Elevated deployment trusts its contents."
                 }
-                $minimum=if (-not $directory -and $Role -ceq 'Config') { 0x120089 } else { $required }
                 Assert-ClcRuntimeMinimum $Path $access $minimum
             }
             if ($directory) { $Parent=$child }
@@ -255,10 +265,9 @@ function Assert-ClcKeyAccess {
         $owners=$script:ClcAdministrators+@($RuntimeSid)
         $null=Assert-ClcAccess $Path $owners ($owners+@('S-1-3-0')) -Security $security
         $access=Get-ClcEffectiveAccess $security.bytes $RuntimeSid $WorkerGroups
-        if ($Kind -ceq 'Root' -and ($access -band $required) -eq ($required -bxor 0x80)) {
-            # Listing the namespace can supply Read Attributes for its Keys child.
-            $parent=Get-ClcSecurityObservation ([IO.Path]::GetDirectoryName($Path))
-            if ((Get-ClcEffectiveAccess $parent.bytes $RuntimeSid $WorkerGroups) -band 0x1) { $access=$access -bor 0x80 }
+        if ($Kind -ceq 'Root' -and ($access -band $required) -eq ($required -bxor 0x80) -and
+            (Test-ClcRuntimeCanListParent $Path $RuntimeSid $WorkerGroups)) {
+            $access=$access -bor 0x80
         }
         if (($access -band $required) -ne $required) { Stop-ClcError Clc.RuntimeAccess }
         if ($Kind -ne 'File') {

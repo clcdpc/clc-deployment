@@ -167,6 +167,7 @@ Describe 'Site-specific commissioning policy' {
 
     It 'rejects a document type in staged web.config under the shutdown lock' {
         $ancm.SetMetadata('lockAttributes','shutdownTimeLimit')
+        $ancm | Add-Member -NotePropertyName OverrideModeEffective -NotePropertyValue 'Allow'
         $ancm | Add-Member -NotePropertyName Schema -NotePropertyValue @{AttributeSchemas=@(@{Name='shutdownTimeLimit'})}
         $path=Join-Path $TestDrive 'web.config'
         [IO.File]::WriteAllText($path,'<!DOCTYPE configuration><configuration />')

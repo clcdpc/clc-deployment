@@ -116,6 +116,17 @@ namespace Clc.Test {
         }
     }
 
+    function Import-NativeProbeRuntimeAssemblies([string[]] $Names) {
+        $runtimeRoot=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'dotnet\shared\Microsoft.AspNetCore.App'
+        $runtime=Get-ChildItem -LiteralPath $runtimeRoot -Directory | Where-Object Name -CMatch '^10\.0\.[0-9]+$' |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+        foreach ($assembly in $Names) {
+            if ($assembly -notin [AppDomain]::CurrentDomain.GetAssemblies().GetName().Name) {
+                $null=[Runtime.Loader.AssemblyLoadContext]::Default.LoadFromAssemblyPath((Join-Path $runtime.FullName ($assembly+'.dll')))
+            }
+        }
+    }
+
     function Assert-NativeKeyRootAccess([string] $Root,$User,[Security.SecureString] $Password) {
         $sid=$User.SID.Value
         $keys=[IO.DirectoryInfo]::new((Join-Path $Root 'Keys'))
@@ -123,15 +134,8 @@ namespace Clc.Test {
         Invoke-TestPrivate New-ClcHostDirectory @($keys.FullName)
         Assert-NativeProbeDirectory $Root $sid Traverse None
 
-        $runtimeRoot=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'dotnet\shared\Microsoft.AspNetCore.App'
-        $runtime=Get-ChildItem -LiteralPath $runtimeRoot -Directory | Where-Object Name -CMatch '^10\.0\.[0-9]+$' |
-            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-        foreach ($assembly in 'Microsoft.Extensions.Logging.Abstractions','Microsoft.Extensions.DependencyInjection.Abstractions',
-                'Microsoft.AspNetCore.Cryptography.Internal','Microsoft.AspNetCore.DataProtection.Abstractions','Microsoft.AspNetCore.DataProtection') {
-            if ($assembly -notin [AppDomain]::CurrentDomain.GetAssemblies().GetName().Name) {
-                $null=[Runtime.Loader.AssemblyLoadContext]::Default.LoadFromAssemblyPath((Join-Path $runtime.FullName ($assembly+'.dll')))
-            }
-        }
+        Import-NativeProbeRuntimeAssemblies @('Microsoft.Extensions.Logging.Abstractions','Microsoft.Extensions.DependencyInjection.Abstractions',
+            'Microsoft.AspNetCore.Cryptography.Internal','Microsoft.AspNetCore.DataProtection.Abstractions','Microsoft.AspNetCore.DataProtection')
         $repository=[Microsoft.AspNetCore.DataProtection.Repositories.FileSystemXmlRepository]::new(
             $keys,[Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory]::Instance)
         $entry=[Xml.Linq.XElement]::Parse('<key>native-key-fixture</key>')
@@ -166,6 +170,56 @@ namespace Clc.Test {
             }
         } finally { $token.Dispose() }
         Write-Information 'Native key preflight rejected missing Read Attributes. The disposable worker wrote and reopened a key with the corrected minimum. Modify and Full Control also passed.' -InformationAction Continue
+    }
+
+    function Assert-NativeConfigurationAccess([string] $Root,$User,[Security.SecureString] $Password) {
+        $sid=$User.SID.Value
+        $directory=[IO.DirectoryInfo]::new($Root)
+        $file=[IO.FileInfo]::new((Join-Path $Root 'application.json'))
+        Invoke-TestPrivate New-ClcHostDirectory @($Root)
+        Invoke-TestPrivate Write-ClcLocalBytes @($file.FullName,[Text.Encoding]::UTF8.GetBytes('{"fixture":"configuration access"}'))
+        $directoryAcl=[IO.FileSystemAclExtensions]::GetAccessControl($directory)
+        $fileAcl=[IO.FileSystemAclExtensions]::GetAccessControl($file)
+        $cache=[Collections.Generic.HashSet[string]]::new()
+        $parameters=@($file.FullName,$sid,'ReadFile',@('S-1-5-3'),$cache)
+        foreach ($grant in @(
+            @{Parent='0x1200a0';File='0x120089';Finding=''},
+            @{Parent='0x1200a9';File='0x120009';Finding=''},
+            @{Parent='0x1200a0';File='';Finding='Clc.InsufficientRuntimeAccess*'},
+            @{Parent='0x1200a9';File='0x120088';Finding='Clc.InsufficientRuntimeAccess*'},
+            @{Parent='0x1200a9';File='0x12008b';Finding='Clc.DeploymentTrustBoundary*'}
+        )) {
+            $directoryAcl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;$($grant.Parent);;;$sid)",'Access')
+            [IO.FileSystemAclExtensions]::SetAccessControl($directory,$directoryAcl)
+            # Keep the file descriptor and cache intact when removing parent listing.
+            if ($grant.File) {
+                $fileAcl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;$($grant.File);;;$sid)",'Access')
+                [IO.FileSystemAclExtensions]::SetAccessControl($file,$fileAcl)
+            }
+            if ($grant.Finding) {
+                { Invoke-TestPrivate Assert-ClcRuntimeAccess $parameters } | Should -Throw -ErrorId $grant.Finding
+            } else { Invoke-TestPrivate Assert-ClcRuntimeAccess $parameters }
+        }
+
+        $fileAcl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x120009;;;$sid)",'Access')
+        [IO.FileSystemAclExtensions]::SetAccessControl($file,$fileAcl)
+        Invoke-TestPrivate Assert-ClcRuntimeAccess $parameters
+        Import-NativeProbeRuntimeAssemblies @('Microsoft.Extensions.Primitives','Microsoft.Extensions.Configuration.Abstractions',
+            'Microsoft.Extensions.Configuration','Microsoft.Extensions.FileProviders.Abstractions','Microsoft.Extensions.FileSystemGlobbing',
+            'Microsoft.Extensions.FileProviders.Physical','Microsoft.Extensions.Configuration.FileExtensions','Microsoft.Extensions.Configuration.Json')
+        $token=[Clc.Test.BatchLogon]::Open($User.Name,$Password)
+        try {
+            [Security.Principal.WindowsIdentity]::RunImpersonated($token,[Action]{
+                $builder=[Microsoft.Extensions.Configuration.ConfigurationBuilder]::new()
+                $null=[Microsoft.Extensions.Configuration.FileConfigurationExtensions]::SetBasePath($builder,$Root)
+                $null=[Microsoft.Extensions.Configuration.JsonConfigurationExtensions]::AddJsonFile($builder,'application.json',$false,$false)
+                $configuration=$builder.Build()
+                try {
+                    if ($configuration['fixture'] -cne 'configuration access') { throw 'The disposable worker could not read the JSON configuration fixture.' }
+                } finally { $configuration.Dispose() }
+            })
+        } finally { $token.Dispose() }
+        Write-Information 'Native Config preflight accepted direct or parent-provided Read Attributes and rejected traversal-only fallback, missing data read and worker writes. The disposable worker loaded application.json through the ASP.NET Core JSON provider.' -InformationAction Continue
     }
 
     function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),[string] $ConfigHash) {
@@ -474,6 +528,7 @@ Describe 'Public native IIS initialization' {
                     $nativeConfig.GetSection('system.webServer/applicationInitialization',$inputs.SiteName)['doAppInitAfterRestart'] | Should -BeTrue
                     $ancm=$nativeConfig.GetSection('system.webServer/aspNetCore',$inputs.SiteName)
                     $ancm['shutdownTimeLimit'] | Should -Be 60
+                    [string]$ancm.OverrideModeEffective | Should -BeExactly 'Allow'
                     ([string]$ancm.GetMetadata('lockAttributes')).Split(',').Trim() | Should -Contain 'shutdownTimeLimit'
                     $stage=[IO.Directory]::CreateDirectory((Join-Path $TestDrive "stage-$nonce")).FullName
                     $webConfig=Join-Path $stage 'web.config'
@@ -508,8 +563,28 @@ Describe 'Public native IIS initialization' {
                         { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($copyManager,$copySite,$stage) } |
                             Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*site-locked ANCM attribute 'processPath'*"
                     } finally { $copyManager.Dispose() }
+                    $copiedAncm.RemoveAttribute('lockAllAttributesExcept')
+                    $copiedAncm.ParentNode.ParentNode.SetAttribute('overrideMode','Deny')
+                    $document.Save($copyPath)
+                    $copyManager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
+                    try {
+                        $copySite=$copyManager.Sites[$inputs.SiteName]
+                        $copyAncm=$copyManager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$copySite.Name)
+                        Write-Information "Native ANCM whole-section lock at site scope reported OverrideModeEffective=$($copyAncm.OverrideModeEffective) and IsLocked=$($copyAncm.IsLocked)." -InformationAction Continue
+                        [string]$copyAncm.OverrideModeEffective | Should -BeExactly 'Deny'
+                        [string]$copyAncm.GetMetadata('lockAttributes') | Should -BeNullOrEmpty
+                        [string]$copyAncm.GetMetadata('lockAllAttributesExcept') | Should -BeNullOrEmpty
+                        $published=Get-TestWebConfig
+                        foreach ($candidate in @($published,($published -creplace '<aspNetCore [^>]+ />','<aspNetCore />'))) {
+                            [IO.File]::WriteAllText($webConfig,$candidate)
+                            { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($copyManager,$copySite,$stage) } |
+                                Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*locks the entire ANCM section*Remove the aspNetCore declaration*'
+                        }
+                        [IO.File]::WriteAllText($webConfig,($published -creplace '<aspNetCore [^>]+ />',''))
+                        Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($copyManager,$copySite,$stage)
+                    } finally { $copyManager.Dispose() }
                     (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $boundHash
-                    Write-Information 'Native ANCM preflight checked named locks, exception lists, inline inheritance and configSource rejection.' -InformationAction Continue
+                    Write-Information 'Native ANCM preflight checked whole-section locks, named attributes, exception lists, inheritance and configSource rejection.' -InformationAction Continue
                     $environment=@($resources.pool.GetCollection('environmentVariables') | Where-Object { $_['value'] -ceq 'Staging' } | ForEach-Object { $_['name'] })
                     $environment | Should -Contain 'ASPNETCORE_ENVIRONMENT'
                     $environment | Should -Contain 'DOTNET_ENVIRONMENT'
@@ -517,6 +592,7 @@ Describe 'Public native IIS initialization' {
                     $validation=Test-ClcDeploymentHost -ApplicationId $inputs.ApplicationId -TargetId $inputs.TargetId -ExpectedRuntimeAccount $account -RuntimeEnvironment Staging
                     $validation.status | Should -BeExactly 'ReadyForFirstDeployment' -Because (($validation.findings | ForEach-Object { $_.message }) -join ' ')
                     Assert-NativeKeyRootAccess (Join-Path $TestDrive "key-access-$nonce") $user $password
+                    Assert-NativeConfigurationAccess (Join-Path $TestDrive "config-access-$nonce") $user $password
                 }
                 Write-Information "Native Initialize. Site ID $siteId, site getter $siteState (reported $expectedSiteState), pool getter $poolState, $($resources.site.Bindings.Count) bindings, both startup flags disabled and zero dedicated workers." -InformationAction Continue
             } finally { $manager.Dispose() }

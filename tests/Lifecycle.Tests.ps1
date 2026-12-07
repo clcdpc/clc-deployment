@@ -46,7 +46,7 @@ namespace Clc.Test {
         $site=[pscustomobject]@{Name=$init.SiteName;Id=42;Applications=$applications;State='Stopped';ServerAutoStart=$false;Bindings=@()}
         $site | Add-Member ScriptMethod get_State { $this.State }
         $pool | Add-Member ScriptMethod get_State { $this.State }
-        $ancm=@{hostingModel='inprocess';lockAttributes='';Schema=@{AttributeSchemas=@(
+        $ancm=@{hostingModel='inprocess';OverrideModeEffective='Allow';lockAttributes='';Schema=@{AttributeSchemas=@(
             foreach ($name in 'processPath','arguments','hostingModel','stdoutLogEnabled','startupTimeLimit','shutdownTimeLimit') { @{Name=$name} }
         )}}
         $ancm | Add-Member ScriptMethod GetMetadata { param($Name) $this[$Name] }
@@ -737,7 +737,11 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
     }
     AfterEach { Remove-TestWorkspace $fixture.parent }
 
-    It 'checks staged ANCM attributes before stopping IIS with <Policy>' -Tag CommissioningPreflight -ForEach @(
+    It 'checks staged ANCM configuration before stopping IIS with <Policy>' -Tag CommissioningPreflight -ForEach @(
+        @{Policy='a section lock and a normal publish';Lock='section';Except='';Declaration='';Conflict='section'},
+        @{Policy='a section lock and an empty declaration';Lock='section';Except='';Declaration='empty';Conflict='section'},
+        @{Policy='a section lock and an inherited section';Lock='section';Except='';Declaration='omit';Conflict=''},
+        @{Policy='an unlocked section and a normal publish';Lock='';Except='';Declaration='';Conflict=''},
         @{Policy='a locked different timeout';Lock='shutdownTimeLimit';Except='';Declaration='shutdownTimeLimit="90"';Conflict='shutdownTimeLimit'},
         @{Policy='a locked identical timeout';Lock='startupTimeLimit, shutdownTimeLimit';Except='';Declaration='shutdownTimeLimit="60"';Conflict='shutdownTimeLimit'},
         @{Policy='a wildcard lock and a normal publish';Lock='*';Except='';Declaration='';Conflict='processPath'},
@@ -749,21 +753,27 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         @{Policy='a locked inherited timeout';Lock='shutdownTimeLimit';Except='';Declaration='';Conflict=''},
         @{Policy='an unlocked explicit timeout';Lock='startupTimeLimit';Except='';Declaration='shutdownTimeLimit="90"';Conflict=''}
     ) {
-        $first=New-LifecycleRelease $fixture 1
+        $published=Get-TestWebConfig
+        $inherited=$published -creplace '<aspNetCore [^>]+ />',''
+        $first=New-LifecycleRelease $fixture 1 -WebConfig $(if ($Lock -ceq 'section') { $inherited })
         $null=Invoke-ClcIisDeployment @first
         $fixture.operations.Clear()
         $before=Get-TestTreeHashes $fixture.layout.application
         $fixture.ancm.shutdownTimeLimit=60
-        $fixture.ancm.lockAttributes=$Lock
+        if ($Lock -ceq 'section') { $fixture.ancm.OverrideModeEffective='Deny' }
+        else { $fixture.ancm.lockAttributes=$Lock }
         $fixture.ancm.lockAllAttributesExcept=$Except
-        $webConfig=Get-TestWebConfig
-        if ($Declaration -clike 'configSource=*') { $webConfig=$webConfig -creplace '<aspNetCore [^>]+ />',"<aspNetCore $Declaration />" }
+        $webConfig=$published
+        if ($Declaration -ceq 'omit') { $webConfig=$inherited }
+        elseif ($Declaration -ceq 'empty') { $webConfig=$webConfig -creplace '<aspNetCore [^>]+ />','<aspNetCore />' }
+        elseif ($Declaration -clike 'configSource=*') { $webConfig=$webConfig -creplace '<aspNetCore [^>]+ />',"<aspNetCore $Declaration />" }
         elseif ($Declaration) { $webConfig=$webConfig.Replace('<aspNetCore ',"<aspNetCore $Declaration ") }
         $upgrade=New-LifecycleRelease $fixture 2 -WebConfig $webConfig
 
         if ($Conflict) {
             Mock Set-ClcApplicationFiles -ModuleName Clc.Deployment {}
-            $message=if ($Conflict -ceq 'configSource') { '*declare its ANCM configuration inline*Remove configSource*' }
+            $message=if ($Conflict -ceq 'section') { '*locks the entire ANCM section*Remove the aspNetCore declaration*' }
+                elseif ($Conflict -ceq 'configSource') { '*declare its ANCM configuration inline*Remove configSource*' }
                 else { "*site-locked ANCM attribute '$Conflict'*" }
             { Invoke-ClcIisDeployment @upgrade } |
                 Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage $message
@@ -1436,13 +1446,19 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
         }
 
-        It 'allows a retry when the prior release declares a locked <Attribute>' -Tag CommissioningPreflight -ForEach @(
-            @{Attribute='shutdownTimeLimit'},@{Attribute='hostingModel'}
+        It 'allows a retry when the prior release conflicts with a locked ANCM <Policy>' -Tag CommissioningPreflight -ForEach @(
+            @{Policy='section';Attribute=''},
+            @{Policy='shutdownTimeLimit attribute';Attribute='shutdownTimeLimit'},
+            @{Policy='hostingModel attribute';Attribute='hostingModel'}
         ) {
             $fixture.ancm.lockAttributes=$Attribute
             $fixture.ancm.shutdownTimeLimit=60
+            $message=if ($Attribute) { "*site-locked ANCM attribute '$Attribute'*" } else {
+                $fixture.ancm.OverrideModeEffective='Deny'
+                '*locks the entire ANCM section*Remove the aspNetCore declaration*'
+            }
             { Restore-ClcIisDeployment @restore } |
-                Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*site-locked ANCM attribute '$Attribute'*"
+                Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage $message
             $fixture.operations.Count | Should -Be 0
             [IO.File]::Exists($commitment) | Should -BeFalse
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
@@ -1450,6 +1466,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             (Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json).phase | Should -BeExactly 'PreparingRecovery'
 
             $fixture.ancm.lockAttributes=''
+            $fixture.ancm.OverrideModeEffective='Allow'
             (Restore-ClcIisDeployment @restore).status | Should -BeExactly 'RestoredPrevious'
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
         }
