@@ -24,11 +24,13 @@ $configuration.Output.Verbosity='Detailed'
 $result=Invoke-Pester -Configuration $configuration
 if ($result.Result -cne 'Passed' -or $result.FailedCount -or $result.SkippedCount -or $result.NotRunCount) { throw 'GitHub setup tests must pass without skips.' }
 # Actionlint also parses YAML, including reusable input/output types and example syntax.
+# shortcut: actionlint 1.7.12 rejects GitHub's concurrency.queue key, remove this exception once the pinned version supports it.
+$queueDiagnostic='^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
 Push-Location $root
 try {
-    & $ActionlintPath -shellcheck= -pyflakes=
+    & $ActionlintPath -shellcheck= -pyflakes= -ignore $queueDiagnostic
     if ($LASTEXITCODE -ne 0) { throw 'Workflow YAML/actionlint validation failed.' }
-    & $ActionlintPath -shellcheck= -pyflakes= docs/examples/check-github-setup.yml docs/examples/shared-conventional-build.yml docs/examples/shared-prequalified-build.yml docs/examples/shared-application-deploy.yml docs/examples/shared-host-commissioning.yml
+    & $ActionlintPath -shellcheck= -pyflakes= -ignore $queueDiagnostic docs/examples/check-github-setup.yml docs/examples/shared-conventional-build.yml docs/examples/shared-prequalified-build.yml docs/examples/shared-application-deploy.yml docs/examples/shared-host-commissioning.yml
     if ($LASTEXITCODE -ne 0) { throw 'Consumer example YAML/actionlint validation failed.' }
 } finally { Pop-Location }
 foreach ($file in @((Get-Item -LiteralPath (Join-Path $root 'README.md'))) + @(Get-ChildItem -LiteralPath (Join-Path $root 'docs') -Recurse -File -Filter '*.md')) {

@@ -44,15 +44,41 @@ namespace Clc.Test {
         return [string]$state
     }
 
-    function Assert-NativeProbeAbsent($Layout,$Target) {
+    function Assert-NativeProbeAbsent($Layout,$Target,[switch] $RetainedLocation) {
         (Invoke-TestPrivate Test-ClcStorageEntry @($Layout.root)) | Should -BeFalse
         $manager=Invoke-TestPrivate Open-ClcIis
         try {
             $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$Target)
             ($null -eq $resources.site) | Should -BeTrue
             ($null -eq $resources.pool) | Should -BeTrue
-            @($manager.GetApplicationHostConfiguration().GetLocationPaths()) | Should -Not -Contain $Target.SiteName
+            $locations=@($manager.GetApplicationHostConfiguration().GetLocationPaths())
+            if ($RetainedLocation) { $locations | Should -Contain $Target.SiteName }
+            else { $locations | Should -Not -Contain $Target.SiteName }
         } finally { $manager.Dispose() }
+    }
+
+    function Assert-NativeProbeBindings($Bindings,[object[]] $Expected) {
+        if ($null -eq $Bindings -or $Bindings.Count -ne $Expected.Count) { throw 'The native IIS probe has an unexpected binding count.' }
+        foreach ($binding in $Bindings) {
+            $planned=@($Expected | Where-Object BindingInformation -CEQ $binding.BindingInformation)
+            if ($planned.Count -ne 1 -or $binding.SslFlags -ne $planned[0].SslFlags -or
+                $binding.CertificateStoreName -ine $planned[0].CertificateStoreName -or
+                [Convert]::ToHexString($binding.CertificateHash) -cne [Convert]::ToHexString($planned[0].CertificateHash)) {
+                throw 'The native IIS probe has an unexpected binding or certificate.'
+            }
+        }
+    }
+
+    function Assert-NativeTlsRegistrations($Bindings,[bool] $Present) {
+        foreach ($binding in $Bindings) {
+            $hostname=if ($binding.SslFlags -eq 1) { $binding.Host }
+            [Clc.Commissioning.Native]::HasTlsRegistration($binding.EndPoint.Address,$binding.EndPoint.Port,$hostname) |
+                Should -Be $Present -Because "the HTTP.sys registration should match probe binding $($binding.BindingInformation)"
+            if ($Present) {
+                { Invoke-TestPrivate Assert-ClcTlsRegistrationAvailable @($binding) } |
+                    Should -Throw -ErrorId 'Clc.HttpsBinding*' -ExpectedMessage '*already has an HTTP.sys TLS registration*'
+            }
+        }
     }
 
     function Assert-NativeProbeDirectory([string] $Path,[string] $RuntimeSid,[string] $Rights,[string] $Inheritance='ContainerInherit, ObjectInherit') {
@@ -79,7 +105,7 @@ namespace Clc.Test {
         }
     }
 
-    function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[string] $Thumbprint,[int] $Port,[string] $ConfigHash) {
+    function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),[string] $ConfigHash) {
         if ($Nonce -cnotmatch '^[a-f0-9]{32}$' -or $Target.ApplicationId -cne "iis-ci-$Nonce" -or
             $Target.TargetId -cne "dev-ci-$Nonce" -or $Target.SiteName -cne "site-ci-$Nonce" -or
             $Target.ApplicationPoolName -cne "pool-ci-$Nonce") { throw 'IIS qualification cleanup could not confirm the generated identifiers.' }
@@ -99,15 +125,10 @@ namespace Clc.Test {
             if ($null -ne $site -or $null -ne $pool) {
                 Invoke-TestPrivate Assert-ClcIisOwnership @($manager,$Target,$resources)
                 $bindings=$site.Bindings
-                $expected=if ($Thumbprint) { 2 } else { 0 }
-                $names=@("site-$Nonce.example.invalid","alias-$Nonce.example.invalid")
-                foreach ($binding in $bindings) {
-                    if ($binding.Host -cnotin $names -or $binding.EndPoint.Port -ne $Port -or $binding.SslFlags -ne 1 -or
-                        [Convert]::ToHexString($binding.CertificateHash) -cne $Thumbprint) { throw 'Qualification cleanup found an unexpected binding.' }
-                }
+                Assert-NativeProbeBindings $bindings $ExpectedBindings
                 $expectedIdentity=if ($RuntimeSid) { 'SpecificUser' } else { 'ApplicationPoolIdentity' }
                 if ($site.Name -cne $Target.siteName -or $pool.Name -cne $Target.applicationPoolName -or
-                    $null -eq $bindings -or $bindings.Count -ne $expected -or $site.get_ServerAutoStart() -ne $false -or $pool.get_AutoStart() -ne $false -or
+                    $site.get_ServerAutoStart() -ne $false -or $pool.get_AutoStart() -ne $false -or
                     [string]$pool.ProcessModel.IdentityType -cne $expectedIdentity -or -not (Invoke-TestPrivate Test-ClcIisPoolSettings @($pool)) -or
                     ($RuntimeSid -and (Invoke-TestPrivate Resolve-ClcRuntimeSid @($pool.ProcessModel.UserName)) -cne $RuntimeSid)) {
                     throw 'IIS qualification cleanup could not confirm ownership of the dedicated site and pool.'
@@ -217,7 +238,7 @@ Describe 'Public native IIS initialization' {
 
         $settings=@{}
         $user=$null; $password=$null; $hasLogon=$false; $certificate=$null; $trust=$null
-        $runtimeSid=''; $thumbprint=''; $port=0; $configurationHash=''
+        $runtimeSid=''; $thumbprint=''; $configurationHash=''; $expectedBindings=@()
         $names=@("site-$nonce.example.invalid","alias-$nonce.example.invalid")
         try {
             if ($Configured) {
@@ -230,8 +251,13 @@ Describe 'Public native IIS initialization' {
                 $hasLogon=$true
                 $account="$env:COMPUTERNAME\$userName"
                 (Invoke-TestPrivate Resolve-ClcRuntimeSid @($account)) | Should -BeExactly $runtimeSid
-                $listener=[Net.Sockets.TcpListener]::new([ipaddress]::Loopback,0)
-                try { $listener.Start(); $port=$listener.LocalEndpoint.Port } finally { $listener.Stop() }
+                $sniListener=[Net.Sockets.TcpListener]::new([ipaddress]::Loopback,0)
+                $ipListener=[Net.Sockets.TcpListener]::new([ipaddress]::Loopback,0)
+                try {
+                    $sniListener.Start(); $ipListener.Start()
+                    $port=$sniListener.LocalEndpoint.Port
+                    $ipPort=$ipListener.LocalEndpoint.Port
+                } finally { $sniListener.Stop(); $ipListener.Stop() }
                 $certificate=New-SelfSignedCertificate -DnsName $names -CertStoreLocation Cert:\LocalMachine\My -NotAfter ([datetime]::Now.AddDays(1))
                 $thumbprint=$certificate.Thumbprint
                 $trust=[Security.Cryptography.X509Certificates.X509Store]::new('Root','LocalMachine')
@@ -242,12 +268,43 @@ Describe 'Public native IIS initialization' {
                 [IO.File]::WriteAllText($configSource,'{"fixture":"native-configuration-sentinel"}')
                 $configurationHash=(Get-FileHash -LiteralPath $configSource).Hash
                 $planned+=@($layout.config)
+                $httpsBindings=@(foreach ($name in $names) { @{hostname=$name;port=$port;certificateThumbprint=$thumbprint} })
+                $httpsBindings+=@(@{hostname=$names[0];address='127.0.0.1';port=$ipPort;sni=$false;certificateThumbprint=$thumbprint})
+                $expectedBindings=@(Invoke-TestPrivate Get-ClcCommissioningBinding (,$httpsBindings))
+                $expectedBindings.Count | Should -Be 3
+                Assert-NativeTlsRegistrations $expectedBindings $false
                 $settings=@{ ExpectedRuntimeAccount=$account; RuntimeEnvironment='Staging'; RuntimeCredential=[pscredential]::new($account,$password);
                     PoolShutdownSeconds=90; PoolIdleSeconds=0; PoolStartMode='AlwaysRunning'; PreloadEnabled=$true; ApplicationInitializationEnabled=$true;
                     AncmShutdownSeconds=60; LockAncmShutdown=$true; ApplicationConfigurationPath=$configSource;
-                    HttpsBindings=@(foreach ($name in $names) { @{hostname=$name;port=$port;certificateThumbprint=$thumbprint} }) }
+                    HttpsBindings=$httpsBindings }
             }
             $configPath=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
+            if (-not $Configured) {
+                $manager=Invoke-TestPrivate Open-ClcIis
+                try {
+                    $section=$manager.GetApplicationHostConfiguration().GetSection('system.webServer/security/authentication/anonymousAuthentication',$inputs.SiteName)
+                    $section['enabled']=-not [bool]$section['enabled']
+                    $manager.CommitChanges()
+                } finally { $manager.Dispose() }
+                $retainedHash=(Get-FileHash -LiteralPath $configPath).Hash
+                try {
+                    Assert-NativeProbeAbsent $layout $target -RetainedLocation
+                    $blocked=Initialize-ClcDeploymentHost -Operation Preview @inputs
+                    $blocked.status | Should -BeExactly 'Blocked'
+                    $blocked.findings.code | Should -BeExactly 'Clc.ExistingResources'
+                    { Initialize-ClcDeploymentHost -Operation Initialize @inputs } | Should -Throw -ErrorId 'Clc.ExistingResources*'
+                } finally {
+                    Assert-NativeProbeAbsent $layout $target -RetainedLocation
+                    (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $retainedHash
+                    $manager=Invoke-TestPrivate Open-ClcIis
+                    try {
+                        $manager.GetApplicationHostConfiguration().RemoveLocationPath($inputs.SiteName)
+                        $manager.CommitChanges()
+                    } finally { $manager.Dispose() }
+                }
+                Assert-NativeProbeAbsent $layout $target
+                Write-Information 'Native retained IIS location blocked Preview and Initialize with unchanged IIS configuration and no scaffold.' -InformationAction Continue
+            }
             $before=(Get-FileHash -LiteralPath $configPath).Hash
             $preview=@(Initialize-ClcDeploymentHost -Operation Preview @inputs @settings)
             $preview.Count | Should -Be 1
@@ -281,7 +338,7 @@ Describe 'Public native IIS initialization' {
                 } finally { $invalidPassword.Dispose() }
                 (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $before
                 Assert-NativeProbeAbsent $layout $target
-                foreach ($name in $names) { [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,$port,$name) | Should -BeFalse }
+                Assert-NativeTlsRegistrations $expectedBindings $false
             }
             $initialized=@(Initialize-ClcDeploymentHost -Operation Initialize @inputs @settings)
             $initialized.Count | Should -Be 1
@@ -301,7 +358,7 @@ Describe 'Public native IIS initialization' {
                 $expectedSiteState=if ($siteState -cin @('Stopped','Unknown')) { $siteState } else { 'Unavailable' }
                 $initialized[0].iis.siteState | Should -BeExactly $expectedSiteState
                 $initialized[0].iis.poolState | Should -BeExactly $poolState
-                $resources.site.Bindings.Count | Should -Be (2*[int]$Configured)
+                Assert-NativeProbeBindings $resources.site.Bindings $expectedBindings
                 $resources.site.get_ServerAutoStart() | Should -BeFalse
                 $resources.pool.get_AutoStart() | Should -BeFalse
                 $workers=$manager.get_WorkerProcesses()
@@ -313,12 +370,18 @@ Describe 'Public native IIS initialization' {
                 $anonymous['userName'] | Should -BeNullOrEmpty
                 if ($Configured) {
                     $snapshot=Invoke-TestPrivate Get-ClcIisBindingSnapshot @($manager,$resources.site)
-                    $snapshot.valid | Should -Be 2
-                    foreach ($binding in $resources.site.Bindings) {
-                        $binding.SslFlags | Should -Be 1
-                        $binding.EndPoint.Port | Should -Be $port
-                        [Convert]::ToHexString($binding.CertificateHash) | Should -BeExactly $thumbprint
-                    }
+                    $snapshot.valid | Should -Be $expectedBindings.Count
+                    Assert-NativeTlsRegistrations $expectedBindings $true
+                    $competing=@{ApplicationId="tls-ci-$nonce";TargetId="tls-ci-$nonce";SiteName="tls-ci-$nonce";ApplicationPoolName="tls-ci-$nonce"}
+                    $competingLayout=Invoke-TestPrivate Get-ClcHostLayout @($competing.ApplicationId)
+                    $boundHash=(Get-FileHash -LiteralPath $configPath).Hash
+                    $blocked=Initialize-ClcDeploymentHost -Operation Preview @competing -HttpsBindings $httpsBindings
+                    $blocked.status | Should -BeExactly 'Blocked'
+                    $blocked.findings.code | Should -BeExactly 'Clc.HttpsBinding'
+                    $blocked.findings.message | Should -Match 'competing host or port bindings'
+                    Assert-NativeProbeAbsent $competingLayout $competing
+                    (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $boundHash
+                    Write-Information 'Native HTTP.sys queries found two SNI registrations and one IP registration. Listener checks refused the competing commissioning plan.' -InformationAction Continue
                     $resources.pool.ProcessModel.Attributes['password'].IsProtected | Should -BeTrue
                     $resources.pool.ProcessModel.ShutdownTimeLimit.TotalSeconds | Should -Be 90
                     $resources.pool.ProcessModel.IdleTimeout.TotalSeconds | Should -Be 0
@@ -348,7 +411,7 @@ Describe 'Public native IIS initialization' {
                 $runtimeRule=(Get-Acl -LiteralPath $layout.config).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
                     Where-Object { $_.IdentityReference.Value -ceq $runtimeSid }
                 $runtimeRule.IsInherited | Should -BeTrue
-                Write-Information 'Native commissioning verified SID grants and inheritance, encrypted IIS credentials, site ANCM and authentication, lifecycle settings, two SNI certificates and first-deployment host validation.' -InformationAction Continue
+                Write-Information 'Native commissioning verified SID grants and inheritance, encrypted IIS credentials, site ANCM and authentication, lifecycle settings, three HTTPS bindings and first-deployment host validation.' -InformationAction Continue
             } else { foreach ($path in $paths) { Assert-NativeProbeDirectory $path } }
             $hostRecord=Invoke-TestPrivate Read-ClcLocalRecord @($layout.hostRecord,'host')
             $state=Invoke-TestPrivate Read-ClcLocalRecord @($layout.state,'state')
@@ -375,11 +438,9 @@ Describe 'Public native IIS initialization' {
             Write-Information 'Native Initialize verified all protected directories and both record contracts, including the actual IIS site ID and empty state. Repeated Preview and Initialize returned AlreadyInitialized with unchanged records and IIS configuration.' -InformationAction Continue
         } finally {
             try {
-                Remove-NativeProbe $target $nonce $layout.root $runtimeSid $thumbprint $port $configurationHash
+                Remove-NativeProbe $target $nonce $layout.root $runtimeSid $expectedBindings $configurationHash
                 Assert-NativeProbeAbsent $layout $target
-                if ($Configured -and $port) {
-                    foreach ($name in $names) { [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,$port,$name) | Should -BeFalse }
-                }
+                Assert-NativeTlsRegistrations $expectedBindings $false
             } finally {
                 if ($null -ne $trust) { if ($null -ne $certificate) { $trust.Remove($certificate) }; $trust.Dispose() }
                 if ($null -ne $certificate) { Remove-Item -LiteralPath "Cert:\LocalMachine\My\$thumbprint" -DeleteKey; $certificate.Dispose() }
@@ -387,7 +448,7 @@ Describe 'Public native IIS initialization' {
                 if ($null -ne $user) { Remove-LocalUser -SID $user.SID }
                 if ($null -ne $password) { $password.Dispose() }
             }
-            Write-Information 'Native IIS qualification cleanup verified the test site, pool and namespace are absent.' -InformationAction Continue
+            Write-Information 'Native IIS qualification cleanup verified the test site, pool, namespace and HTTP.sys registrations are absent.' -InformationAction Continue
         }
     }
 }

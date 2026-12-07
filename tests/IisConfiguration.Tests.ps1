@@ -13,6 +13,7 @@ namespace Clc.Test {
         private readonly Dictionary<string,Element> locations = new();
         public Element ApplicationPoolDefaults {get;} = new("applicationPoolDefaults");
         public IisConfiguration GetApplicationHostConfiguration() => this;
+        public string[] GetLocationPaths() => Array.Empty<string>();
         public Element GetSection(string name,string site) {
             var key = site + "/" + name;
             if (!locations.TryGetValue(key, out var section)) locations[key] = section = new Element(name);
@@ -197,6 +198,24 @@ Describe 'Site-specific commissioning policy' {
         { Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan) } | Should -Throw -ErrorId 'Clc.IisEnvironment*'
         $variable['value'] | Should -BeExactly 'Development'
         $pool.GetCollection('environmentVariables').Count | Should -Be 0
+    }
+
+    It 'checks site-level selectors during <Mode>' -ForEach @(
+        @{Mode='ordinary validation';Skip=$false},@{Mode='recovery';Skip=$true}
+    ) {
+        $variables=$ancm.GetCollection('environmentVariables')
+        $variable=$variables.CreateElement('add')
+        $variable['name']='ASPNETCORE_ENVIRONMENT'
+        $variable['value']='Development'
+        $null=$variables.Add($variable)
+        $inspect={
+            param($Manager,$Resources,$Skip)
+            Test-ClcIisEnvironment $Manager $Resources Staging -InspectSiteConfiguration -SkipApplicationConfiguration:$Skip
+        }
+        (& (Get-Module Clc.Deployment) $inspect $manager $resources $Skip) | Should -BeFalse
+        $variable['value']='Staging'
+        (& (Get-Module Clc.Deployment) $inspect $manager $resources $Skip) | Should -BeTrue
+        if ($Skip) { Should -Invoke Test-ClcStorageEntry -ModuleName Clc.Deployment -Times 0 -Exactly }
     }
 }
 

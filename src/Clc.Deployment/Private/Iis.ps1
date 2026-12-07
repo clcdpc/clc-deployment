@@ -465,18 +465,17 @@ function Test-ClcIisEnvironment {
     # Observe effective application-level selectors only once a web.config exists.
     $root=$Resources.site.Applications['/'].VirtualDirectories['/'].PhysicalPath
     $webConfig=Join-Path $root 'web.config'
-    if (-not $SkipApplicationConfiguration) {
-        $ancm=$null
-        if (Test-ClcStorageEntry $webConfig) {
-            Assert-ClcStoragePath $webConfig
-            $null=Assert-ClcAccess $webConfig $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups
-            $ancm=$Manager.GetWebConfiguration($Resources.site.Name).GetSection('system.webServer/aspNetCore')
-            if ($ancm['hostingModel'].ToString() -ine 'inprocess') { return $false }
-        } elseif ($InspectSiteConfiguration) {
-            $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Resources.site.Name)
-        }
+    $ancm=$null
+    if (-not $SkipApplicationConfiguration -and (Test-ClcStorageEntry $webConfig)) {
+        Assert-ClcStoragePath $webConfig
+        $null=Assert-ClcAccess $webConfig $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups
+        $ancm=$Manager.GetWebConfiguration($Resources.site.Name).GetSection('system.webServer/aspNetCore')
+        if ($ancm['hostingModel'].ToString() -ine 'inprocess') { return $false }
+    } elseif ($InspectSiteConfiguration) {
+        # Recovery can skip the failed application's web.config while still checking trusted site policy.
+        $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Resources.site.Name)
     }
-    if (-not $SkipApplicationConfiguration -and $null -ne $ancm) {
+    if ($null -ne $ancm) {
         foreach ($element in $ancm.GetCollection('environmentVariables')) {
             $values.Add(@{name=$element['name'];value=$element['value']})
         }

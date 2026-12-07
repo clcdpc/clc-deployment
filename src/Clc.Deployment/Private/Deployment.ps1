@@ -1,12 +1,3 @@
-function Get-ClcSafeFinding {
-    param($ErrorRecord)
-    $code=$ErrorRecord.FullyQualifiedErrorId.Split(',')[0]
-    if ($code -cmatch '^Clc\.[A-Za-z]+$') {
-        return @{code=$code;message=$ErrorRecord.Exception.Message}
-    }
-    return @{code='Clc.OperationFailed';message='A Windows, IIS or filesystem operation failed. Inspect the local host and retained deployment evidence.'}
-}
-
 function Assert-ClcRunnableContext {
     param($Context)
     if ($Context.findings.Count -gt 0) {
@@ -30,7 +21,7 @@ function Assert-ClcEffectContext {
             $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature -or
             -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig `
                 -InspectSiteConfiguration -RuntimeSid $Context.runtimeSid -WorkerGroups $Context.workerGroups)) {
-            Stop-ClcError Clc.IisSettings 'The site, pool, worker identity or group settings, or HTTPS binding changed during deployment.'
+            Stop-ClcError Clc.IisSettings 'The site, pool, worker identity or groups, HTTPS bindings, or runtime environment changed during deployment or recovery.'
         }
     } finally { $manager.Dispose() }
     foreach ($name in $script:ClcHostDirectories) {

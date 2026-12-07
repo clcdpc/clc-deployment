@@ -261,7 +261,7 @@ function Read-ClcCommissioningConfiguration {
         $options.CommentHandling='Skip'
         $options.AllowTrailingCommas=$true
         $offset=if ($file.bytes.Length -ge 3 -and $file.bytes[0] -eq 239 -and $file.bytes[1] -eq 187 -and $file.bytes[2] -eq 191) { 3 } else { 0 }
-        $json=[ReadOnlyMemory[byte]]::new($file.bytes,$offset,$file.bytes.Length-$offset)
+        $json=[Text.UTF8Encoding]::new($false,$true).GetString($file.bytes,$offset,$file.bytes.Length-$offset)
         $document=[Text.Json.JsonDocument]::Parse($json,$options)
         try { if ($document.RootElement.ValueKind -ne 'Object') { throw 'An application configuration object is required.' } }
         finally { $document.Dispose() }

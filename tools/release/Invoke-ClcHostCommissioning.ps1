@@ -11,6 +11,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 
+function ConvertTo-ClcSummaryText([string] $Value) {
+    # Keep each value on one line and escape Markdown and runner command delimiters.
+    $line=$Value -replace '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]',' '
+    [regex]::Replace($line,'[&<>\[\]|`*_~\\@]|(?<=:):',{ param($match) '&#{0};' -f [int][char]$match.Value })
+}
+
 $credential=$null
 $password=$null
 try {
@@ -28,8 +34,10 @@ try {
 finally { [Environment]::SetEnvironmentVariable('CLC_RUNTIME_PASSWORD',$null,'Process') }
 
 $summary=@("## $Operation ($Target)",'')
+$canSanitize=$false
 try {
     . "$PSScriptRoot/Release.Common.ps1"
+    $canSanitize=$true
     $configuration=Read-ClcConsumerConfiguration $ConfigurationPath
     if ($configuration.repository -cne $env:GITHUB_REPOSITORY -or $TargetId -cne ($configuration.applicationId+'-'+$Target.ToLowerInvariant())) {
         Stop-ClcError Clc.TargetMismatch 'The admitted environment differs from the protected consumer configuration.'
@@ -69,32 +77,83 @@ try {
         $result=Initialize-ClcDeploymentHost @parameters -Operation $Operation
         $success=$result.status -cin @('Preview','InitializedNeedsConfiguration','AlreadyInitialized')
     }
-    $summary+="Status: $($result.status)"
-    if ($result.status -cin @('Preview','InitializedNeedsConfiguration')) {
-        $summary+=@('',"IIS scope: one dedicated site and pool under native ProgramData, automatic startup disabled.",
-            "Runtime environment: $($result.iis.runtimeEnvironment). Runtime ACLs for $($result.runtimeGrants.Count) application directories.",
-            "Pool identity: $($result.iis.initialIdentity). HTTPS bindings: $($result.iis.bindings.Count).",
-            "Anonymous authentication: $($result.iis.anonymousAuthentication). Pool start mode: $($result.iis.poolStartMode). Preload: $($result.iis.preloadEnabled).")
-        if ($null -ne $result.iis.ancmShutdownSeconds) {
-            $summary+="ANCM shutdown: $($result.iis.ancmShutdownSeconds) seconds. Locked: $($result.iis.lockAncmShutdown)."
+    $summary+=@("**Status** $(ConvertTo-ClcSummaryText $result.status)",
+        "**Application** $(ConvertTo-ClcSummaryText $result.applicationId) · **Target** $(ConvertTo-ClcSummaryText $result.targetId)")
+    if ($Operation -cne 'Validate' -and $result.status -cin @('Preview','InitializedNeedsConfiguration')) {
+        $preview=$result.status -ceq 'Preview'
+        $iis=$result.iis
+        $provisioning=if ($result.configurationProvisioned) { 'Completed' } elseif ($result.provisionApplicationConfiguration) { 'Planned' } else { 'Deferred' }
+        $settings=[ordered]@{
+            'Site'=$result.site
+            'Application pool'=$result.applicationPool
+            'Site and pool state'="$($iis.siteState) / $($iis.poolState)"
+            'Site and pool automatic startup'="$($iis.siteAutoStart) / $($iis.poolAutoStart)"
+            'Intended runtime account'=($result.runtimeAccount ?? 'Deferred')
+            'Pool identity'=$iis.initialIdentity
+            'Runtime environment'=$iis.runtimeEnvironment
+            'Anonymous authentication'=if ($iis.anonymousAuthentication) { 'Enabled using the pool identity' } else { 'Disabled' }
+            'Hosting model'=$iis.hostingModel
+            'Maximum workers'=$iis.maxWorkers
+            'Pool start mode'=$iis.poolStartMode
+            'Pool shutdown (seconds)'=($iis.poolShutdownSeconds ?? 'IIS default')
+            'Pool idle timeout (seconds)'=($iis.poolIdleSeconds ?? 'IIS default')
+            'Preload'=$iis.preloadEnabled
+            'Application Initialization after restart'=($iis.applicationInitializationEnabled ?? 'IIS default')
+            'ANCM shutdown (seconds)'=($iis.ancmShutdownSeconds ?? 'IIS default')
+            'ANCM shutdown locked'=$iis.lockAncmShutdown
+            'Runtime credential supplied'=$result.credentialsSupplied
+            'External configuration provisioning'=$provisioning
         }
-        if ($null -ne $result.iis.poolShutdownSeconds) { $summary+="Pool shutdown: $($result.iis.poolShutdownSeconds) seconds." }
-        if ($null -ne $result.iis.poolIdleSeconds) { $summary+="Pool idle timeout: $($result.iis.poolIdleSeconds) seconds." }
+        $heading=if ($preview) { 'Planned commissioning' } else { 'Observed commissioning' }
+        $summary+=@('',"### $heading",'','| Setting | Value |','| --- | --- |')
+        foreach ($setting in $settings.GetEnumerator()) {
+            $summary+="| $($setting.Key) | $(ConvertTo-ClcSummaryText $setting.Value) |"
+        }
+        if ($preview -and $result.credentialsSupplied) {
+            $summary+=@('','Initialize verifies the supplied credential with Windows logon.')
+        }
+        $resources=if ($preview) { $result.planned } else { $result.created }
+        $resourceHeading=if ($preview) { 'Planned resources' } else { 'Created resources' }
+        $summary+=@('',"### $resourceHeading",'')
+        foreach ($resource in $resources) { $summary+="- $(ConvertTo-ClcSummaryText $resource)" }
+        if ($result.runtimeGrants.Count) {
+            $summary+=@('','### Runtime permissions','','| Directory | Access |','| --- | --- |',
+                "| Namespace root | $(ConvertTo-ClcSummaryText $result.runtimeRootAccess) |")
+            foreach ($grant in $result.runtimeGrants.GetEnumerator()) {
+                $summary+="| $(ConvertTo-ClcSummaryText $grant.Key) | $(ConvertTo-ClcSummaryText $grant.Value) (inherited by contents) |"
+            }
+        }
+        if ($iis.bindings.Count) {
+            $summary+=@('','### HTTPS bindings','','| Hostname | Address | Port | SNI | Certificate store | Thumbprint |','| --- | --- | --- | --- | --- | --- |')
+            foreach ($binding in $iis.bindings) {
+                $values=@($binding.hostname,$binding.address,$binding.port,$binding.sni,$binding.certificateStore,$binding.certificateThumbprint)
+                $summary+='| '+(($values | ForEach-Object { ConvertTo-ClcSummaryText $_ }) -join ' | ')+' |'
+            }
+        }
+    } elseif ($result.status -ceq 'AlreadyInitialized') {
+        $summary+=@('',"Existing operational settings were preserved for site $(ConvertTo-ClcSummaryText $result.site) and pool $(ConvertTo-ClcSummaryText $result.applicationPool).")
     }
     if ($Operation -ceq 'Validate' -and $result.PSObject.Properties['configuredBindings']) {
-        $summary+="IIS site: $($result.siteState). Pool: $($result.poolState). Valid HTTPS bindings: $($result.validBindings) of $($result.configuredBindings)."
+        $summary+=@('',"Site $(ConvertTo-ClcSummaryText $result.site) is $(ConvertTo-ClcSummaryText $result.siteState). Pool $(ConvertTo-ClcSummaryText $result.applicationPool) is $(ConvertTo-ClcSummaryText $result.poolState).",
+            "Valid HTTPS bindings $(ConvertTo-ClcSummaryText $result.validBindings) of $(ConvertTo-ClcSummaryText $result.configuredBindings).")
     }
-    foreach ($finding in $result.findings) { $summary+="- $($finding.code)" }
-    if ($result.PSObject.Properties['administratorActions']) {
-        foreach ($action in $result.administratorActions) { $summary+="- $action" }
+    if ($result.PSObject.Properties['administratorActions'] -and $result.administratorActions.Count) {
+        $summary+=@('','### Remaining administrator actions','')
+        foreach ($action in $result.administratorActions) { $summary+="- $(ConvertTo-ClcSummaryText $action)" }
     }
+    $findings=$result.findings
 } catch {
     $success=$false
-    $code=$_.FullyQualifiedErrorId.Split(',')[0]
-    if ($code -cnotmatch '\AClc\.[A-Za-z]+\z') { $code='Clc.OperationFailed' }
-    $summary+="- $code"
+    $findings=if ($canSanitize) { Get-ClcSafeFinding $_ }
+        else { @{code='Clc.OperationFailed';message='Could not load the pinned toolkit. Check the selected checkout and PowerShell locally.'} }
 } finally { if ($null -ne $credential) { $credential.Password.Dispose() } }
 
+if ($findings) {
+    $summary+=@('','### Findings','')
+    foreach ($finding in $findings) {
+        $summary+="- **$(ConvertTo-ClcSummaryText $finding.code)** $(ConvertTo-ClcSummaryText $finding.message)"
+    }
+}
 $summary | Out-File -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 Write-Output $summary
-if (-not $success) { throw 'Host operation did not complete. Review the safe finding codes and inspect the dedicated host locally.' }
+if (-not $success) { throw 'Host operation did not complete. Review the workflow findings and inspect the dedicated host locally.' }

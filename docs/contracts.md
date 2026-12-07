@@ -13,7 +13,7 @@ Import the manifest from a trusted checkout or verified distribution. The module
 
 Use canonical lowercase application and target IDs, up to 64 characters, and explicit DNS hostnames on the managed HTTPS bindings. The expected runtime account is the administrator-selected account name. Set `RuntimeEnvironment` to the expected ASP.NET Core runtime environment on the selected target. `Invoke-ClcIisDeployment` accepts DEV tags with `Production` or `Staging` and stable tags with `Production`. Beta and RC tags are artifact-only. Recovery takes the unresolved attempt GUID and a short nonsecret reason or incident reference. Validation is read-only. Unsafe mutation requests terminate with a `Clc.*` error and an actionable diagnostic.
 
-`Initialize-ClcDeploymentHost` emits one structured result on success or blocked Preview. Existing resources require a matching completed initialization record. An unowned or incomplete installation reports `Clc.ExistingResources`.
+`Initialize-ClcDeploymentHost` emits one structured result on success or blocked Preview. Existing resources require a matching completed initialization record. A retained IIS configuration location for the selected site or one of its child paths also reports `Clc.ExistingResources` during fresh commissioning.
 
 ### Fresh commissioning options
 
@@ -29,7 +29,7 @@ Use canonical lowercase application and target IDs, up to 64 characters, and exp
 | `PoolStartMode`, `PreloadEnabled` | `OnDemand` by default or `AlwaysRunning`. Boolean preload defaults to `false` and requires `AlwaysRunning` and the IIS Application Initialization role service. |
 | `ApplicationInitializationEnabled` | Optional Boolean for site `doAppInitAfterRestart`. Setting it requires the IIS Application Initialization role service. |
 | `HttpsBindings` | Optional array of up to 16 binding objects. Each requires `hostname` and the 40-hex-digit `certificateThumbprint`. The optional `port`, `address`, `sni` and `certificateStore` default to `443`, `*`, `true` and `My`. Use a canonical local IPv4 or IPv6 address or `*` for All Unassigned. The certificate store is in LocalMachine. |
-| `ApplicationConfigurationPath` | Optional direct PowerShell input for a reviewed canonical local NTFS file containing a UTF-8 JSON object up to 4 MiB. Initialize publishes the original bytes to `Config\application.json` with create-only semantics. |
+| `ApplicationConfigurationPath` | Optional direct PowerShell input for a reviewed canonical local NTFS file containing a JSON object up to 4 MiB. The command checks strict UTF-8 with an optional BOM, and accepts JSON comments and trailing commas. Initialize publishes the original validated bytes to `Config\application.json` with create-only semantics. |
 
 `Preview` describes the intended IIS states, resources and safe configuration, including `runtimeAccount`, `runtimeGrants`, `credentialsSupplied`, `provisionApplicationConfiguration`, and optional binding and certificate selection. `InitializedNeedsConfiguration` reports observed IIS states and `configurationProvisioned`. Both include the applicable `administratorActions`. The remaining verification uses `Test-ClcDeploymentHost`.
 

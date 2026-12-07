@@ -82,6 +82,11 @@ function Initialize-ClcDeploymentHost {
         if ($rootExists -or $null -ne $resources.site -or $null -ne $resources.pool) {
             Stop-ClcError Clc.ExistingResources 'The listed resources already exist without a matching completed initialization. Inspect them manually before choosing an unused target.'
         }
+        foreach ($location in $manager.GetApplicationHostConfiguration().GetLocationPaths()) {
+            if ($location -ieq $target.siteName -or $location.StartsWith(($target.siteName+'/'),[StringComparison]::OrdinalIgnoreCase)) {
+                Stop-ClcError Clc.ExistingResources "IIS configuration already contains a location for site '$($target.siteName)'. Have the IIS administrator inspect the retained settings before commissioning."
+            }
+        }
         if ($LockAncmShutdown -and $null -eq $AncmShutdownSeconds) {
             Stop-ClcError Clc.IisSettings 'Supply AncmShutdownSeconds to lock the site shutdown timeout.'
         }
@@ -149,7 +154,8 @@ function Initialize-ClcDeploymentHost {
             poolIdleSeconds=$PoolIdleSeconds;poolStartMode=$PoolStartMode;preloadEnabled=$PreloadEnabled;
             applicationInitializationEnabled=$ApplicationInitializationEnabled}
         $result.iis.bindings=@(foreach ($binding in $bindings) {
-            [ordered]@{hostname=$binding.Host;bindingInformation=$binding.BindingInformation;sni=$binding.SslFlags -eq 1;
+            $address=if ($binding.BindingInformation.StartsWith('*:',[StringComparison]::Ordinal)) { '*' } else { $binding.EndPoint.Address.ToString() }
+            [ordered]@{hostname=$binding.Host;bindingInformation=$binding.BindingInformation;address=$address;port=$binding.EndPoint.Port;sni=$binding.SslFlags -eq 1;
                 certificateThumbprint=[Convert]::ToHexString($binding.CertificateHash);certificateStore=$binding.CertificateStoreName}
         })
         Set-ClcIisCommissioning $manager $resources $result.iis

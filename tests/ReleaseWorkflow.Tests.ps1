@@ -12,6 +12,17 @@ BeforeAll {
 }
 
 Describe 'Shared release workflow permissions and artifact identity' {
+    It 'queues commissioning and tagged deployment in the same serialized target group' {
+        $paths=@('.github/workflows/application-deploy.yml','docs/examples/shared-host-commissioning.yml')
+        $sources=@('route','admit')
+        for ($index=0; $index -lt $paths.Count; $index++) {
+            $group='clc-application-${{ github.repository }}-${{ needs.'+$sources[$index]+'.outputs.target-id }}'
+            $policy="    concurrency:`n      group: $group`n      cancel-in-progress: false`n      queue: max"
+            $content=Normalize-WorkflowLineEndings ([IO.File]::ReadAllText((Join-Path $script:RepositoryRoot $paths[$index])))
+            $content | Should -Match ("(?m)^"+[regex]::Escape($policy)+'$')
+        }
+    }
+
     It 'normalizes Windows and Unix workflow line endings consistently' {
         $windowsWorkflow=[regex]::Replace($workflow,'(?<!\r)\n',"`r`n")
         Normalize-WorkflowLineEndings $windowsWorkflow | Should -BeExactly $workflow

@@ -428,7 +428,7 @@ function Open-ClcHostContext {
 
         if (-not (Test-ClcIisEnvironment $manager $resources $RuntimeEnvironment -SkipApplicationConfiguration:($Recovery -or -not $sid) `
                 -InspectSiteConfiguration -RuntimeSid $sid -WorkerGroups $workerGroups)) {
-            $findings.Add(@{code='Clc.IisEnvironment';message='Set the expected ASP.NET Core environment on the dedicated pool. Remove conflicting .NET environment overrides.'})
+            $findings.Add(@{code='Clc.IisEnvironment';message='Set the expected ASP.NET Core environment on the dedicated pool. Check machine, pool defaults and site ANCM settings for conflicting overrides.'})
         }
         $iis=Get-ClcIisState $manager $resources
         $stopSeconds=[int][Math]::Clamp([Math]::Ceiling($resources.pool.ProcessModel.ShutdownTimeLimit.TotalSeconds)+5,60,605)
