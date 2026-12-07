@@ -12,22 +12,36 @@ BeforeAll {
 }
 
 Describe 'Shared release workflow permissions and artifact identity' {
-    It 'routes <Channel> commissioning to its protected environment with the existing target and runner labels' -ForEach @(
+    It 'routes <Channel> commissioning to the ordinary target environment and dedicated runner' -ForEach @(
         @{Channel='DEV';Suffix='dev'},@{Channel='Production';Suffix='production'}
     ) {
         $commissioning=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot 'docs/examples/shared-host-commissioning.yml') -Raw
         $commissioning | Should -Match ([regex]::Escape(('{0}) target_id="$APPLICATION_ID-{1}" ;;' -f $Channel,$Suffix)))
         $commissioning | Should -Match ([regex]::Escape('echo "target-id=$target_id" >> "$GITHUB_OUTPUT"'))
-        $commissioning | Should -Match '(?m)^    environment: \$\{\{ needs\.admit\.outputs\.target-id \}\}-commissioning\r?$'
+        $commissioning | Should -Match '(?m)^    environment: \$\{\{ needs\.admit\.outputs\.target-id \}\}\r?$'
         $commissioning | Should -Match '(?m)^    runs-on: \[self-hosted, Windows, X64, "\$\{\{ needs\.admit\.outputs\.target-id \}\}"\]\r?$'
         $commissioning | Should -Match '(?m)^          CLC_TARGET_ID: \$\{\{ needs\.admit\.outputs\.target-id \}\}\r?$'
+    }
+
+    It 'admits only an exact dispatch of the protected master commissioning workflow' {
+        $commissioning=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot 'docs/examples/shared-host-commissioning.yml') -Raw
+        $commissioning | Should -Match '(?m)^on:\r?\n  workflow_dispatch:\r?$'
+        $commissioning | Should -Not -Match '(?m)^  (push|pull_request|pull_request_target|workflow_call|workflow_run|schedule):'
+        $commissioning | Should -Match '\$GITHUB_REPOSITORY" != "\$CONSUMER_REPOSITORY"'
         $commissioning | Should -Match '\$GITHUB_EVENT_NAME" != ''workflow_dispatch'''
         $commissioning | Should -Match '\$GITHUB_REF" != ''refs/heads/master'' \|\| "\$REF_PROTECTED" != ''true'''
         $commissioning | Should -Match '\$GITHUB_WORKFLOW_REF" != "\$CONSUMER_REPOSITORY/\.github/workflows/initialize-deployment\.yml@refs/heads/master"'
         $commissioning | Should -Match '\$GITHUB_WORKFLOW_SHA" != "\$GITHUB_SHA"'
+        $commissioning | Should -Match '(?m)^    needs: admit\r?$'
+        $commissioning | Should -Match '(?m)^          ref: \$\{\{ github.sha \}\}\r?\n          path: consumer\r?\n          persist-credentials: false\r?$'
+        $commissioning | Should -Match '(?m)^          repository: clcdpc/clc-deployment\r?\n          ref: [0-9a-f]{40}\r?\n          path: machinery\r?\n          persist-credentials: false\r?$'
     }
 
-    It 'keeps the commissioning password out of the tagged release workflows' {
+    It 'keeps the runtime password out of tagged release workflows and commissioning' {
+        $commissioning=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot 'docs/examples/shared-host-commissioning.yml') -Raw
+        $commissioning | Should -Not -Match 'CLC_RUNTIME_PASSWORD|secrets[.\[]|RuntimeCredential'
+        $wrapper=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot 'tools/release/Invoke-ClcHostCommissioning.ps1') -Raw
+        $wrapper | Should -Not -Match 'RuntimeCredential|SecureString|PSCredential'
         foreach ($workflowName in @('application-build.yml','application-release.yml','application-deploy.yml')) {
             Get-Content -LiteralPath (Join-Path $script:RepositoryRoot ".github/workflows/$workflowName") -Raw |
                 Should -Not -Match 'CLC_RUNTIME_PASSWORD'

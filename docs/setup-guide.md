@@ -8,7 +8,7 @@ Use a dedicated Windows Server 2022 x64 IIS server with local IIS configuration 
 
 ### Minimal inputs
 
-Create and protect the target's `-commissioning` environment and set `CLC_RUNTIME_ACCOUNT` there. Keep the account variable in the release environment for tagged deployment. Run the consumer commissioning workflow from protected `master`, choose the target and select **Preview**. Use **Initialize** with the same choices after reviewing the plan. The workflow uses `Production` for Production and the consumer's `devRuntimeEnvironment` for DEV. Both IIS names default to the application ID. [Commissioning environments](github-setup.md#commissioning-environments) · [Commissioning workflow example](examples/shared-host-commissioning.yml)
+Set `CLC_RUNTIME_ACCOUNT` in the selected deployment environment. Run the consumer commissioning workflow from protected `master`, choose the target and select **Preview**. Use **Initialize** with the same choices after reviewing the plan. The workflow uses `Production` for Production and the consumer's `devRuntimeEnvironment` for DEV. Both IIS names default to the application ID. [Deployment environments](github-setup.md#4-create-deployment-environments) · [Commissioning workflow example](examples/shared-host-commissioning.yml)
 
 For direct administration, supply the environment explicitly. This example uses the SSRS Web DEV settings.
 
@@ -27,15 +27,15 @@ Initialize-ClcDeploymentHost -Operation Initialize @hostInputs
 
 Use `-SiteName` or `-ApplicationPoolName` independently for a new installation that needs a different name. On an initialized host, omitted names reuse the recorded names and explicit names must match.
 
-Review Preview's planned resources, account and grants, site policy, binding and certificate choices, credential presence and remaining actions. The workflow summary shows each binding's address, port, SNI setting, certificate store and thumbprint. Preview verifies prerequisites without committing IIS changes or testing the password with Windows logon. A successful Initialize returns `InitializedNeedsConfiguration` after verifying the scaffold and publishing both records. The summary then reports the observed commissioning results and the remaining administrator actions. A matching repeat returns `AlreadyInitialized` and preserves existing operational configuration.
+Review Preview's planned resources, account and grants, site policy, binding and certificate choices, and remaining actions. The workflow summary shows each binding's address, port, SNI setting, certificate store and thumbprint. Preview verifies prerequisites without committing changes. A successful Initialize returns `InitializedNeedsConfiguration` after verifying the scaffold and publishing both records. The summary then reports the observed commissioning results and the remaining administrator actions. A matching repeat returns `AlreadyInitialized` and preserves existing operational configuration.
 
 Initialize provisions the grants for a supplied account, pins the requested environment at pool scope, enables site-level Anonymous Authentication using the pool identity, and applies the requested ANCM policy. It sets in-process hosting, Integrated pipeline, No Managed Code, x64, one worker, Load User Profile, profile environment, and disabled overlapping recycling. Both automatic-start flags stay disabled even with AlwaysRunning and preload requested. The pool must report `Stopped` with zero workers. A bound site must report `Stopped`. The narrowly scoped exception for an unbound site's `Unknown` or `Unavailable` state still applies.
 
 ### Provision optional inputs in advance
 
-Set the optional binding array in `CLC_HTTPS_BINDINGS` and the optional `CLC_RUNTIME_PASSWORD` secret in the target's protected `-commissioning` environment. Apply the exact `master` branch rule before adding the password. Use the same settings for Preview and Initialize. Add shared lifecycle, ANCM and authentication settings under `commissioning` in `.clc/release.json`. [Configuration and precedence](contracts.md#consumer-release-configuration-contract-3)
+Set the optional binding array in `CLC_HTTPS_BINDINGS` in the target's deployment environment. Use the same settings for Preview and Initialize. Add shared lifecycle, ANCM and authentication settings under `commissioning` in `.clc/release.json`. [Configuration and precedence](contracts.md#consumer-release-configuration-contract-3)
 
-For direct administration, extend the same PowerShell inputs with a `PSCredential`, one or more existing certificate references, and, if available, a reviewed local UTF-8 configuration file. The two example DNS names must be covered by the selected certificate. A binding may choose a different certificate per hostname.
+For direct administration, optionally supply `RuntimeCredential` as a local `PSCredential`, one or more existing certificate references, and a reviewed local UTF-8 configuration file. The two example DNS names must be covered by the selected certificate. A binding may choose a different certificate per hostname.
 
 ```powershell
 $hostInputs.RuntimeCredential = Get-Credential -UserName $hostInputs.ExpectedRuntimeAccount
@@ -48,7 +48,7 @@ Initialize-ClcDeploymentHost -Operation Preview @hostInputs
 Initialize-ClcDeploymentHost -Operation Initialize @hostInputs
 ```
 
-IIS stores the password through its native encrypted configuration provider. Initialize tests account logon before creating resources. The account must already have the Batch or Service logon right required by the pool. For managed service accounts, configure the identity in IIS using the host's approved procedure. The initializer never starts the worker to check credentials.
+With a local `RuntimeCredential`, Preview verifies the account and IIS encryption support. Initialize tests account logon before creating resources, then uses the native IIS encrypted configuration provider to store the password. The account must already have the Batch or Service logon right required by the pool. For managed service accounts, configure the identity in IIS using the host's approved procedure.
 
 The config source is direct-administrator-only. Preview and Initialize require a UTF-8 JSON object, with an optional BOM, comments and trailing commas. Initialize copies the exact validated bytes into the protected `Config\application.json` after applying destination ACLs. An existing destination fails publication. The workflow exposes no filesystem path or configuration secret input. File contents, passwords and their raw errors stay off the workflow output.
 
@@ -117,11 +117,16 @@ foreach ($child in $children) {
 
 Complete the initializer's remaining actions. Keep the site and pool stopped with automatic startup disabled until first deployment. An administrator still owns Windows prerequisites, installation and renewal of the certificate and chain, DNS, the service account and its rights, the reviewed external configuration and its secrets, existing keys and application dependencies. Entra, SQL, SSRS permissions and mail credentials follow the consumer's runbooks.
 
+GitHub initialization leaves a new pool on `ApplicationPoolIdentity` while granting access to the account named in `CLC_RUNTIME_ACCOUNT`. Set the approved specific user once using the sequence below. Use the same procedure after direct initialization when you omit `RuntimeCredential`.
+
+1. In IIS Manager, open **Application Pools** and select the dedicated pool.
+2. Open **Advanced Settings**, then select **Identity**.
+3. Select **Custom account**, choose **Set**, and enter the approved runtime account and password. The account must match `CLC_RUNTIME_ACCOUNT` for GitHub commissioning or `ExpectedRuntimeAccount` for direct PowerShell.
+
 | If this input was omitted | Manual alternative |
 | --- | --- |
-| `ExpectedRuntimeAccount` | Grant the expected worker inherited Read and Execute on Application and Config, Modify on Keys and Logs, and keep the protected paths administratively controlled. Check Effective Access and inheritance. |
-| `RuntimeCredential` | Set the dedicated pool to the expected SpecificUser identity in IIS Manager. |
-| `RuntimeEnvironment` | Set one or both of `ASPNETCORE_ENVIRONMENT` and `DOTNET_ENVIRONMENT` on the dedicated pool to the value expected by target routing. Resolve conflicting overrides. |
+| `ExpectedRuntimeAccount` in direct PowerShell | Grant the expected worker inherited Read and Execute on Application and Config, Modify on Keys and Logs, and keep the protected paths administratively controlled. Check Effective Access and inheritance. |
+| `RuntimeEnvironment` in direct PowerShell | Set one or both of `ASPNETCORE_ENVIRONMENT` and `DOTNET_ENVIRONMENT` on the dedicated pool to the value expected by target routing. Resolve conflicting overrides. |
 | `HttpsBindings` | Assign existing trusted LocalMachine certificates to explicit HTTPS hostnames on the stopped site. Enable SNI for names sharing a listener. Use a local address or wildcard. |
 | `ApplicationConfigurationPath` | Provision `Config\application.json` locally after verifying its inherited ACL. Supply the consumer's configuration and secrets without putting them in the release or managed Application tree. |
 | Optional pool and ANCM settings | Review app-owned hosting and shutdown requirements. Follow the site's effective ANCM policy for [section and attribute locks](deployment.md#routine-deployment). |
@@ -144,6 +149,6 @@ $hostInputs = @{
 Test-ClcDeploymentHost @hostInputs
 ```
 
-`Test-ClcDeploymentHost` is read-only. Once HTTPS and the application settings are configured, resolve the findings until the result is `ReadyForFirstDeployment` with a positively stopped site and pool. Deployment and recovery require positively verified IIS states at shutdown and readiness. A protected DEV or stable tag pushed by a permitted release actor starts the GitHub workflow, which builds, publishes, verifies and deploys the release unattended. The deployment starts the site and pool for the readiness check and enables automatic startup after readiness succeeds. Subsequent releases use the same workflow.
+For GitHub, dispatch **Validate** on protected `master` for the same target. Both entry points are read-only and check the actual pool identity and effective permissions. Once HTTPS and the application settings are configured, resolve the findings until the result is `ReadyForFirstDeployment` with a positively stopped site and pool. Deployment and recovery require positively verified IIS states at shutdown and readiness. A protected DEV or stable tag pushed by a permitted release actor starts the GitHub workflow, which builds, publishes, verifies and deploys the release unattended. The deployment starts the site and pool for the readiness check and enables automatic startup after readiness succeeds. Subsequent releases use the same workflow.
 
 If a deployment fails, preserve local evidence and follow the [recovery procedure](deployment.md). Use the [IIS verification checklist](iis-verification.md) before operational acceptance.

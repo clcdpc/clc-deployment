@@ -17,25 +17,11 @@ function ConvertTo-ClcSummaryText([string] $Value) {
     [regex]::Replace($line,'[&<>\[\]|`*_~\\@]|(?<=:):',{ param($match) '&#{0};' -f [int][char]$match.Value })
 }
 
-$credential=$null
-$password=$null
-$credentialError='Could not prepare the protected target credential. Verify the selected commissioning environment settings.'
 $summary=@("## $Operation ($Target)",'')
 $canSanitize=$false
 try {
-    try {
-        if ($Operation -cne 'Validate' -and $env:CLC_RUNTIME_PASSWORD) {
-            if (-not $env:CLC_RUNTIME_ACCOUNT) {
-                $credentialError='Set CLC_RUNTIME_ACCOUNT in the selected commissioning environment before supplying CLC_RUNTIME_PASSWORD.'
-                throw $credentialError
-            }
-            $password=[Security.SecureString]::new()
-            for ($i=0; $i -lt $env:CLC_RUNTIME_PASSWORD.Length; $i++) { $password.AppendChar($env:CLC_RUNTIME_PASSWORD[$i]) }
-            $password.MakeReadOnly()
-            $credential=[pscredential]::new($env:CLC_RUNTIME_ACCOUNT,$password)
-        }
-    } finally { [Environment]::SetEnvironmentVariable('CLC_RUNTIME_PASSWORD',$null,'Process') }
-    $credentialError=$null
+    # Prevent host operations from inheriting a stale runner variable.
+    $env:CLC_RUNTIME_PASSWORD=$null
     . "$PSScriptRoot/Release.Common.ps1"
     $canSanitize=$true
     $configuration=Read-ClcConsumerConfiguration $ConfigurationPath
@@ -53,13 +39,12 @@ try {
         RuntimeEnvironment=$(if ($Target -ceq 'DEV') { $configuration.devRuntimeEnvironment } else { 'Production' })}
     if ($env:CLC_RUNTIME_ACCOUNT) { $parameters.ExpectedRuntimeAccount=$env:CLC_RUNTIME_ACCOUNT }
     if ($Operation -ceq 'Validate') {
-        if (-not $parameters.ContainsKey('ExpectedRuntimeAccount')) { Stop-ClcError Clc.RuntimeIdentity 'Set CLC_RUNTIME_ACCOUNT in the selected commissioning environment.' }
+        if (-not $parameters.ContainsKey('ExpectedRuntimeAccount')) { Stop-ClcError Clc.RuntimeIdentity 'Set CLC_RUNTIME_ACCOUNT in the selected target environment.' }
         $result=Test-ClcDeploymentHost @parameters
         $success=$result.ready
     } else {
         if ($SiteName) { $parameters.SiteName=$SiteName }
         if ($ApplicationPoolName) { $parameters.ApplicationPoolName=$ApplicationPoolName }
-        if ($null -ne $credential) { $parameters.RuntimeCredential=$credential }
         if ($configuration.Contains('commissioning')) {
             foreach ($name in $configuration.commissioning.Keys) { $parameters[$name]=$configuration.commissioning[$name] }
         }
@@ -101,16 +86,12 @@ try {
             'Application Initialization after restart'=($iis.applicationInitializationEnabled ?? 'IIS default')
             'ANCM shutdown (seconds)'=($iis.ancmShutdownSeconds ?? 'IIS default')
             'ANCM shutdown locked'=$iis.lockAncmShutdown
-            'Runtime credential supplied'=$result.credentialsSupplied
             'External configuration provisioning'=$provisioning
         }
         $heading=if ($preview) { 'Planned commissioning' } else { 'Observed commissioning' }
         $summary+=@('',"### $heading",'','| Setting | Value |','| --- | --- |')
         foreach ($setting in $settings.GetEnumerator()) {
             $summary+="| $($setting.Key) | $(ConvertTo-ClcSummaryText $setting.Value) |"
-        }
-        if ($preview -and $result.credentialsSupplied) {
-            $summary+=@('','Initialize verifies the supplied credential with Windows logon.')
         }
         $resources=if ($preview) { $result.planned } else { $result.created }
         $resourceHeading=if ($preview) { 'Planned resources' } else { 'Created resources' }
@@ -144,10 +125,9 @@ try {
     $findings=$result.findings
 } catch {
     $success=$false
-    $findings=if ($credentialError) { @{code='Clc.RuntimeCredential';message=$credentialError} }
-        elseif ($canSanitize) { Get-ClcSafeFinding $_ }
+    $findings=if ($canSanitize) { Get-ClcSafeFinding $_ }
         else { @{code='Clc.OperationFailed';message='Could not load the pinned toolkit. Check the selected checkout and PowerShell locally.'} }
-} finally { if ($null -ne $password) { $password.Dispose() } }
+}
 
 if ($findings) {
     $summary+=@('','### Findings','')

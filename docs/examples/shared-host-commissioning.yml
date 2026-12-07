@@ -1,6 +1,6 @@
 # Copy to .github/workflows/initialize-deployment.yml. Set the consumer identity
 # in the admission step and pin the same upstream SHA as .clc/release.json.
-# Create each commissioning environment with a master-only branch rule before dispatch.
+# Use the same target environments as tagged deployment.
 name: Initialize Deployment Host
 on:
   workflow_dispatch:
@@ -64,7 +64,7 @@ jobs:
 
   host:
     needs: admit
-    environment: ${{ needs.admit.outputs.target-id }}-commissioning
+    environment: ${{ needs.admit.outputs.target-id }}
     runs-on: [self-hosted, Windows, X64, "${{ needs.admit.outputs.target-id }}"]
     concurrency:
       group: clc-application-${{ github.repository }}-${{ needs.admit.outputs.target-id }}
@@ -96,7 +96,6 @@ jobs:
           CLC_HTTPS_OVERRIDE: ${{ inputs.https-bindings }}
           CLC_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT }}
           CLC_HTTPS_BINDINGS: ${{ vars.CLC_HTTPS_BINDINGS }}
-          CLC_RUNTIME_PASSWORD: ${{ inputs.operation != 'Validate' && secrets.CLC_RUNTIME_PASSWORD || '' }}
         run: |
           & ./machinery/tools/release/Invoke-ClcHostCommissioning.ps1 `
             -ConfigurationPath (Join-Path $PWD 'consumer/.clc/release.json') `

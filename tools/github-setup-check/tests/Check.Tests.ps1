@@ -11,7 +11,6 @@ BeforeAll {
             "$base/rulesets/1" = @{id=1;target='tag';enforcement='active';bypass_actors=@(@{actor_id=42;actor_type='Team';bypass_mode='always'});conditions=@{ref_name=@{include=@('refs/tags/v*');exclude=@()}};rules=@(@{type='creation'})}
             "$base/rulesets/3" = @{id=3;target='tag';enforcement='active';bypass_actors=@();conditions=@{ref_name=@{include=@('refs/tags/v*');exclude=@()}};rules=@(@{type='update'},@{type='deletion'})}
             "$base/environments?per_page=100&page=1" = @{total_count=1;environments=@(@{name='example-dev';deployment_branch_policy=$null;protection_rules=@(@{type='branch_policy'})})}
-            "$base/environments/example-dev/deployment-branch-policies?per_page=100&page=1" = @{total_count=1;branch_policies=@(@{name='master';type='branch'})}
             '/orgs/example-org/actions/runner-groups?per_page=100&page=1' = @{total_count=1;runner_groups=@(@{id=5;name='example-dev';visibility='selected';allows_public_repositories=$false;restricted_to_workflows=$true;selected_workflows=@('example-org/example/.github/workflows/deploy.yml@refs/heads/master')})}
             '/orgs/example-org/actions/runner-groups/5/repositories?per_page=100&page=1' = @{total_count=1;repositories=@(@{full_name='example-org/example'})}
             "$base/actions/runners?per_page=100&page=1" = @{total_count=1;runners=@(@{status='online';labels=@(@{name='self-hosted'},@{name='Windows'},@{name='X64'},@{name='example-dev'})})}
@@ -23,16 +22,6 @@ BeforeAll {
     function Add-TagFixture([int] $Id, [string[]] $Types, [object[]] $Bypass = @(), [string[]] $Include = @('refs/tags/v*'), [string[]] $Exclude = @(), [string] $Source = 'Repository') {
         $global:GitHubSetupTest.Api['/repos/example-org/example/rulesets?includes_parents=true&targets=tag&per_page=100&page=1'] += @{id=$Id;source_type=$Source;enforcement='active'}
         $global:GitHubSetupTest.Api["/repos/example-org/example/rulesets/$Id"] = @{id=$Id;target='tag';enforcement='active';bypass_actors=$Bypass;conditions=@{ref_name=@{include=$Include;exclude=$Exclude}};rules=@($Types | ForEach-Object { @{type=$_} })}
-    }
-    function Add-CommissioningFixture([string] $Target = 'example-dev') {
-        $api=$global:GitHubSetupTest.Api
-        $inventory=$api['/repos/example-org/example/environments?per_page=100&page=1']
-        $environment=@{name="$Target-commissioning";deployment_branch_policy=@{protected_branches=$false;custom_branch_policies=$true}}
-        $inventory.environments+=@($environment)
-        $inventory.total_count++
-        $api["/repos/example-org/example/environments/$($environment.name)/deployment-branch-policies?per_page=100&page=1"] =
-            @{total_count=1;branch_policies=@(@{name='master';type='branch'})}
-        $environment
     }
     function Invoke-Check([hashtable] $Overrides = @{}) {
         $parameters = @{ApplicationId='example'}
@@ -315,63 +304,35 @@ Describe 'GitHub setup inspection' {
         }
         Row (Invoke-Check) 'Environment' | Should -Match '^\| NEEDS CONFIGURATION'
     }
-    It 'checks the separate <Channel> commissioning policy without changing release and runner checks' -ForEach @(
+    It 'checks the ordinary <Channel> environment even when a legacy commissioning environment is listed' -ForEach @(
         @{Channel='DEV';Target='example-dev'},@{Channel='Production';Target='example-production'}
     ) {
-        $api['/repos/example-org/example/environments?per_page=100&page=1'].environments[0].name=$Target
+        $inventory=$api['/repos/example-org/example/environments?per_page=100&page=1']
+        $inventory.environments[0].name=$Target
         $api['/repos/example-org/example/actions/runners?per_page=100&page=1'].runners[0].labels[3].name=$Target
-        $null=Add-CommissioningFixture $Target
         $result=Invoke-Check @{Channel=$Channel}
-        Row $result 'Commissioning environment' | Should -Match "^\| CONFIGURED.*$Target-commissioning.*master branch"
         Row $result 'Environment' | Should -Match '^\| CONFIGURED.*automatic version-tag deployment'
         Row $result 'Runners' | Should -Match '^\| CONFIGURED'
+        $inventory.environments+=@(@{name="$Target-commissioning";deployment_branch_policy=@{protected_branches=$true;custom_branch_policies=$false}})
+        $inventory.total_count++
+        (Invoke-Check @{Channel=$Channel}).Summary | Should -BeExactly $result.Summary
+        Should -Invoke Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { ([uri]$Uri).AbsolutePath -like '*/environments/*' }
     }
-    It 'requires a selected branch policy for commissioning even with <Mode> enabled' -ForEach @(
-        @{Mode='no restrictions';Policy=$null},
-        @{Mode='protected branches only';Policy=@{protected_branches=$true;custom_branch_policies=$false}}
+    It 'keeps the ordinary environment manual when <Evidence> is unavailable' -ForEach @(
+        @{Evidence='environment inventory';Expected='HTTP 403'},
+        @{Evidence='deployment branch policy';Expected='protection settings unavailable'}
     ) {
-        $environment=Add-CommissioningFixture
-        $environment.deployment_branch_policy=$Policy
-        Row (Invoke-Check) 'Commissioning environment' | Should -Match '^\| NEEDS CONFIGURATION.*Selected branches and tags'
-    }
-    It 'rejects <Policy> in the commissioning environment' -ForEach @(
-        @{Policy='an extra protected branch';Rules=@(@{name='master';type='branch'},@{name='release';type='branch'})},
-        @{Policy='a tag named master';Rules=@(@{name='master';type='tag'})},
-        @{Policy='an extra tag pattern';Rules=@(@{name='master';type='branch'},@{name='v*';type='tag'})},
-        @{Policy='a branch wildcard';Rules=@(@{name='master*';type='branch'})}
-    ) {
-        $null=Add-CommissioningFixture
-        $api['/repos/example-org/example/environments/example-dev-commissioning/deployment-branch-policies?per_page=100&page=1'] =
-            @{total_count=$Rules.Count;branch_policies=$Rules}
-        Row (Invoke-Check) 'Commissioning environment' | Should -Match '^\| NEEDS CONFIGURATION.*master.*no tag'
-    }
-    It 'leaves commissioning protection manual when <Evidence> is unavailable' -ForEach @(
-        @{Evidence='the policy endpoint'},@{Evidence='the ref type'},@{Evidence='the environment inventory'}
-    ) {
-        $null=Add-CommissioningFixture
-        $policyPath='/repos/example-org/example/environments/example-dev-commissioning/deployment-branch-policies?per_page=100&page=1'
-        $row='Commissioning environment'
-        switch ($Evidence) {
-            'the policy endpoint' { $httpStatus[$policyPath]=403 }
-            'the ref type' { $api[$policyPath].branch_policies[0].Remove('type') }
-            'the environment inventory' {
-                $httpStatus['/repos/example-org/example/environments?per_page=100&page=1']=403
-                $row='Environment'
-            }
-        }
-        Row (Invoke-Check) $row | Should -Match '^\| CHECK MANUALLY.*master.*no tag'
+        $path='/repos/example-org/example/environments?per_page=100&page=1'
+        if ($Evidence -ceq 'environment inventory') { $httpStatus[$path]=403 }
+        else { $api[$path].environments[0].Remove('deployment_branch_policy') }
+        $result=Invoke-Check
+        Row $result 'Environment' | Should -Match "^\| CHECK MANUALLY.*$Expected"
+        $result.Summary | Should -Not -Match 'allows automatic version-tag deployment|PRIVATE-ERROR'
     }
     It 'requires all labels on one online repository-accessible runner' -ForEach @(@{Kind='offline'},@{Kind='labels'}) {
         $runner=$api['/repos/example-org/example/actions/runners?per_page=100&page=1'].runners[0]
         if ($Kind -ceq 'offline') {$runner.status='offline'} else {$runner.labels=@(@{name='self-hosted'},@{name='Linux'})}
         Row (Invoke-Check) 'Runners' | Should -Match '^\| NEEDS CONFIGURATION'
-    }
-    It 'derives the Production environment and runner label from the application ID' {
-        $api['/repos/example-org/example/environments?per_page=100&page=1'].environments[0].name='example-production'
-        $api['/repos/example-org/example/actions/runners?per_page=100&page=1'].runners[0].labels[3].name='example-production'
-        $result=Invoke-Check @{Channel='Production'}
-        Row $result 'Environment' | Should -Match '^\| CONFIGURED'
-        Row $result 'Runners' | Should -Match '^\| CONFIGURED'
     }
     It 'keeps denied read APIs manual without disclosing responses or tokens' -ForEach @(@{Code=401},@{Code=403},@{Code=404}) {
         $httpStatus['/repos/example-org/example/actions/runners?per_page=100&page=1']=$Code

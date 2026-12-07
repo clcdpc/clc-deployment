@@ -483,6 +483,9 @@ Describe 'Public native IIS initialization' {
             $initialized[0] | Should -BeOfType ([pscustomobject])
             $initialized[0].status | Should -BeExactly 'InitializedNeedsConfiguration'
             $initialized[0].created | Should -Be $preview[0].planned
+            $expectedIdentity=if ($Configured) { 'SpecificUser' } else { 'ApplicationPoolIdentity' }
+            $initialized[0].iis.initialIdentity | Should -BeExactly $expectedIdentity
+            $initialized[0].credentialsSupplied | Should -Be $Configured
             $manager=Invoke-TestPrivate Open-ClcIis
             try {
                 $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$target)
@@ -499,6 +502,7 @@ Describe 'Public native IIS initialization' {
                 Assert-NativeProbeBindings $resources.site.Bindings $expectedBindings
                 $resources.site.get_ServerAutoStart() | Should -BeFalse
                 $resources.pool.get_AutoStart() | Should -BeFalse
+                [string]$resources.pool.ProcessModel.IdentityType | Should -BeExactly $expectedIdentity
                 $workers=$manager.get_WorkerProcesses()
                 ($null -ne $workers) | Should -BeTrue
                 @($workers | Where-Object AppPoolName -IEQ $inputs.ApplicationPoolName).Count | Should -Be 0
@@ -628,6 +632,13 @@ Describe 'Public native IIS initialization' {
                 $repeat=@(Initialize-ClcDeploymentHost -Operation $operation @inputs @settings)
                 $repeat.Count | Should -Be 1
                 $repeat[0].status | Should -BeExactly 'AlreadyInitialized'
+                (Get-FileHash -LiteralPath $records).Hash | Should -Be $recordHashes
+                (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisHash
+            }
+            if ($Configured) {
+                $repeatSettings=$settings.Clone()
+                $repeatSettings.Remove('RuntimeCredential')
+                (Initialize-ClcDeploymentHost -Operation Initialize @inputs @repeatSettings).status | Should -BeExactly 'AlreadyInitialized'
                 (Get-FileHash -LiteralPath $records).Hash | Should -Be $recordHashes
                 (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisHash
             }
