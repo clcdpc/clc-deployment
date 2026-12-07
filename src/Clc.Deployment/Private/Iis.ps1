@@ -143,16 +143,16 @@ function Test-ClcIisPoolSettings {
 
 function Get-ClcIisWorkerGroups {
     param($Pool,[switch] $Prospective)
-    $poolSid=if ($Prospective) {
-        # IIS virtual account SIDs use the five DWORDs of the uppercase UTF-16 pool name hash.
-        $digest=[Security.Cryptography.SHA1]::HashData([Text.Encoding]::Unicode.GetBytes($Pool.Name.ToUpperInvariant()))
-        'S-1-5-82-'+ ((0..4 | ForEach-Object { [BitConverter]::ToUInt32($digest,4*$_) }) -join '-')
-    } else { Resolve-ClcRuntimeSid ('IIS APPPOOL\'+$Pool.Name) }
     $manual=$Pool.ProcessModel['manualGroupMembership']
-    if ($poolSid -notlike 'S-1-5-82-*' -or $manual -isnot [bool]) {
-        Stop-ClcError Clc.RuntimeIdentity 'Verify the IIS pool identity and its manualGroupMembership setting.'
+    if ($manual -isnot [bool]) {
+        Stop-ClcError Clc.RuntimeIdentity 'Verify the IIS pool manualGroupMembership setting.'
     }
-    $poolSid
+    if (-not $Prospective) {
+        # Resolve the virtual account only after IIS has registered the pool.
+        $poolSid=Resolve-ClcRuntimeSid ('IIS APPPOOL\'+$Pool.Name)
+        if ($poolSid -notlike 'S-1-5-82-*') { Stop-ClcError Clc.RuntimeIdentity 'Verify the registered IIS pool SID.' }
+        $poolSid
+    }
     if (-not $manual) { 'S-1-5-32-568' } # IIS adds IIS_IUSRS to the worker token.
     switch ([string]$Pool.ProcessModel['logonType']) {
         { $_ -in 'LogonBatch','0' }   { 'S-1-5-3' }

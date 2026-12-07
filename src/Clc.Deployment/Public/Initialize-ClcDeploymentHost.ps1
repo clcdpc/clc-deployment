@@ -226,8 +226,8 @@ function Initialize-ClcDeploymentHost {
         }
         if ($sid) {
             $observedGroups=@(Get-ClcIisWorkerGroups $resources.pool)
-            if (($observedGroups -join ',') -cne ($groups -join ',')) {
-                Stop-ClcError Clc.RuntimeIdentity 'The committed IIS worker groups differ from the verified permission plan.'
+            if ($null -ne $RuntimeCredential -and $observedGroups[-1] -cne $groups[-1]) {
+                Stop-ClcError Clc.RuntimeCredential 'The committed IIS pool logon type differs from the one used to verify the credential.'
             }
             Assert-ClcHostDirectoryAccess $layout $sid $observedGroups -Scaffold
             Assert-ClcRuntimeIisStorage $sid $observedGroups

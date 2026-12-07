@@ -164,6 +164,17 @@ Describe 'Site-specific commissioning policy' {
         { Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan) } | Should -Throw -ErrorId 'Clc.IisPrerequisite*'
     }
 
+    It 'observes the configured logon groups before the pool SID becomes available' {
+        $pool.ProcessModel['manualGroupMembership']=$false
+        $pool.ProcessModel['logonType']='LogonService'
+        Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment { 'S-1-5-82-1-2-3-4-5' }
+        $planned=& (Get-Module Clc.Deployment) { param($Pool) Get-ClcIisWorkerGroups $Pool -Prospective } $pool
+        $planned | Should -Be @('S-1-5-32-568','S-1-5-6')
+        Should -Invoke Resolve-ClcRuntimeSid -ModuleName Clc.Deployment -Times 0 -Exactly
+        $committed=@(Invoke-TestPrivate Get-ClcIisWorkerGroups @($pool))
+        $committed | Should -Be @('S-1-5-82-1-2-3-4-5','S-1-5-32-568','S-1-5-6')
+    }
+
     It 'rejects machine overrides that can select another runtime' -ForEach @(
         @{Machine=@{ASPNETCORE_ENVIRONMENT='Development'}}, @{Machine=@{DOTNET_ROOT='C:\unapproved-runtime'}}
     ) {
