@@ -14,9 +14,13 @@ Use status checks and branch protections on master. Stable production releases r
 
 ## 4. Create deployment environments
 
-Create `<application-id>-dev` and `<application-id>-production` for both commissioning and tagged releases. Set `CLC_RUNTIME_ACCOUNT` to each target's expected IIS account name. Optionally set `CLC_HTTPS_BINDINGS` to that target's binding JSON array with installed certificate thumbprints. The runtime account variable supplies the identity for grants and validation. Enter the runtime credentials directly in IIS Manager after GitHub initialization. [Commissioning options](contracts.md#consumer-release-configuration-contract-3) · [Pool identity setup](setup-guide.md#3-configure-the-stopped-site-and-pool)
+Create `<application-id>-dev` and `<application-id>-production` for both commissioning and tagged releases. Set `CLC_RUNTIME_ACCOUNT` to each target's expected IIS account name. Optionally set `CLC_HTTPS_BINDINGS` to that target's binding JSON array with installed certificate thumbprints. Define both variables exclusively in the target environments. Enter the runtime credentials directly in IIS Manager after GitHub initialization. [Commissioning options](contracts.md#consumer-release-configuration-contract-3) · [Pool identity setup](setup-guide.md#3-configure-the-stopped-site-and-pool)
+
+Remove repository and organization definitions of both variables, including empty definitions. The hosted admission job rejects any nonempty broader value, including whitespace. GitHub returns the same empty string for an unset variable and an explicitly empty value. [GitHub variable scopes](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#vars-context)
 
 Keep **Deployment branches and tags** set to **No restriction** without deployment approval gates so authorized tags can deploy unattended. Protected tags, release admission, and actor restrictions govern release jobs. The commissioning workflow independently admits dispatches only from protected `master`. [GitHub deployment branches and tags](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags)
+
+Preview, Initialize, and Validate use `deployment: false` to read target variables while keeping GitHub deployment history for application releases. Find commissioning evidence in the workflow run, its summary, and the protected local host records. [GitHub environments without deployments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/control-deployments#using-environments-without-deployments)
 
 ### Migrate beta.14 commissioning
 
@@ -24,10 +28,10 @@ Previously released beta.14 workflow revisions retain their original routing and
 
 1. Remove `CLC_RUNTIME_PASSWORD` from GitHub environment secrets and any repository or organization secret locations used for commissioning.
 2. Rotate the runtime account password if it may have been exposed through an unrestricted environment.
-3. Set `CLC_RUNTIME_ACCOUNT` in the ordinary target environment.
-4. Move any optional `CLC_HTTPS_BINDINGS` value to the same target environment.
-5. Update the consumer commissioning workflow and its immutable toolkit pins to the simplified released version.
-6. Verify **Preview** for a fresh host or **Validate** for an existing managed host. Confirm the job used the ordinary target environment.
+3. Set `CLC_RUNTIME_ACCOUNT` in the ordinary target environment and move any optional `CLC_HTTPS_BINDINGS` there.
+4. Remove repository and organization definitions of both variables, including empty definitions.
+5. Update the consumer commissioning workflow and its immutable toolkit pins to the simplified released version. Use `deployment: false` for the commissioning host job.
+6. Verify **Preview** for a fresh host or **Validate** for an existing managed host. Confirm the ordinary target in the workflow run and check that deployment history continues to show tagged releases.
 7. Remove the obsolete environments after every retained workflow that references them has migrated or been retired.
 
 ## 5. Register deployment runners

@@ -9,36 +9,111 @@ BeforeAll {
     $script:workflowHeader=$script:workflow.Substring(0,$script:workflow.IndexOf('jobs:',[StringComparison]::Ordinal))
     $script:foundation=[regex]::Match($script:workflow,'(?ms)^  foundation:\r?\n(?<body>.*?)(?=^  publish:|\z)').Groups['body'].Value
     $script:publish=[regex]::Match($script:workflow,'(?ms)^  publish:\r?\n(?<body>.*)\z').Groups['body'].Value
+    $script:commissioning=Normalize-WorkflowLineEndings ([IO.File]::ReadAllText((Join-Path $script:RepositoryRoot 'docs/examples/shared-host-commissioning.yml')))
+    $script:admitJob=[regex]::Match($script:commissioning,'(?ms)^  admit:\n(.*?)(?=^  host:)').Groups[1].Value
+    $script:hostJob=[regex]::Match($script:commissioning,'(?ms)^  host:\n(.*)\z').Groups[1].Value
+}
+
+Describe 'Commissioning workflow admission and routing' {
+    BeforeAll {
+        $body=[regex]::Match($admitJob,'(?m)^        run: \|\n((?:          [^\n]*\n)+)')
+        $body.Success | Should -BeTrue
+        $admitScript=Join-Path $TestDrive 'admit.sh'
+        [IO.File]::WriteAllText($admitScript,($body.Groups[1].Value -creplace '(?m)^ {10}',''))
+        $gitShell=Get-DistGit $script:RepositoryRoot @('var','GIT_SHELL_PATH')
+        $bash=Join-Path (Split-Path -Parent $gitShell) 'bash.exe'
+    }
+
+    It 'checks broader variable presence on the hosted dispatch job' {
+        $commissioning | Should -Match '(?m)^on:\n  workflow_dispatch:$'
+        $commissioning | Should -Not -Match '(?m)^  (push|pull_request|pull_request_target|workflow_call|workflow_run|schedule):'
+        $commissioning | Should -Match '(?m)^permissions: \{\}$'
+        $admitJob | Should -Match '(?m)^    runs-on: ubuntu-latest$'
+        $admitJob | Should -Not -Match '(?m)^    (environment|permissions):'
+        $admitJob | Should -Match '(?m)^        shell: bash$'
+        $admitJob | Should -Match ('(?m)^          '+[regex]::Escape('BROAD_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT != '''' }}')+'$')
+        $admitJob | Should -Match ('(?m)^          '+[regex]::Escape('BROAD_HTTPS_BINDINGS: ${{ vars.CLC_HTTPS_BINDINGS != '''' }}')+'$')
+        [regex]::Matches($admitJob,'\bvars\b').Count | Should -Be 2
+    }
+
+    It 'uses the admitted target environment and runner without creating deployment records' {
+        $hostJob | Should -Match '(?m)^    needs: admit$'
+        $hostJob | Should -Match '(?m)^    environment:\n      name: \$\{\{ needs\.admit\.outputs\.target-id \}\}\n      deployment: false$'
+        $hostJob | Should -Match '(?m)^    runs-on: \[self-hosted, Windows, X64, "\$\{\{ needs\.admit\.outputs\.target-id \}\}"\]$'
+        $hostJob | Should -Match '(?m)^    permissions:\n      contents: read$'
+        $hostJob | Should -Match '(?m)^          CLC_TARGET_ID: \$\{\{ needs\.admit\.outputs\.target-id \}\}$'
+        $hostJob | Should -Match '(?m)^          CLC_RUNTIME_ACCOUNT: \$\{\{ vars\.CLC_RUNTIME_ACCOUNT \}\}$'
+        $hostJob | Should -Match '(?m)^          CLC_HTTPS_BINDINGS: \$\{\{ vars\.CLC_HTTPS_BINDINGS \}\}$'
+        $hostJob | Should -Match '(?m)^          CLC_HTTPS_OVERRIDE: \$\{\{ inputs\.https-bindings \}\}$'
+        $hostJob | Should -Match '(?m)^          ref: \$\{\{ github\.sha \}\}\n          path: consumer\n          persist-credentials: false$'
+        $hostJob | Should -Match '(?m)^          repository: clcdpc/clc-deployment\n          ref: [0-9a-f]{40}\n          path: machinery\n          persist-credentials: false$'
+    }
+
+    It 'runs the admission shell for <Case>' -ForEach @(
+        foreach ($target in 'DEV','Production') {
+            foreach ($operation in 'Preview','Initialize','Validate') {
+                @{Case="$target $operation"; Overrides=@{TARGET=$target; OPERATION=$operation}; Route='example-'+$target.ToLowerInvariant()}
+            }
+        }
+        @{Case='a different repository'; Overrides=@{GITHUB_REPOSITORY='other-org/example'}}
+        @{Case='a push'; Overrides=@{GITHUB_EVENT_NAME='push'}}
+        @{Case='a topic branch'; Overrides=@{GITHUB_REF='refs/heads/topic'}}
+        @{Case='a tag named master'; Overrides=@{GITHUB_REF='refs/tags/master'}}
+        @{Case='unprotected master'; Overrides=@{REF_PROTECTED='false'}}
+        @{Case='missing ref protection evidence'; Overrides=@{REF_PROTECTED=''}}
+        @{Case='a different workflow'; Overrides=@{GITHUB_WORKFLOW_REF='example-org/example/.github/workflows/other.yml@refs/heads/master'}}
+        @{Case='a different workflow commit'; Overrides=@{GITHUB_WORKFLOW_SHA=('b'*40)}}
+        @{Case='an invalid target'; Overrides=@{TARGET='dev'}}
+        @{Case='an invalid operation'; Overrides=@{OPERATION='Deploy'}}
+        @{Case='empty broader values'; Variables=@{CLC_RUNTIME_ACCOUNT=''; CLC_HTTPS_BINDINGS=''}; Route='example-dev'}
+        @{Case='a binding override alone'; Overrides=@{CLC_HTTPS_OVERRIDE='[]'}; Route='example-dev'}
+        @{Case='a broader account'; Variables=@{CLC_RUNTIME_ACCOUNT='private-account'}; Rejected='CLC_RUNTIME_ACCOUNT'}
+        @{Case='broader bindings'; Variables=@{CLC_HTTPS_BINDINGS='[{"hostname":"private.example.org"}]'}; Rejected='CLC_HTTPS_BINDINGS'}
+        @{Case='both broader values'; Variables=@{CLC_RUNTIME_ACCOUNT='private-account'; CLC_HTTPS_BINDINGS='[{"hostname":"private.example.org"}]'};
+            Rejected='CLC_RUNTIME_ACCOUNT CLC_HTTPS_BINDINGS'}
+        @{Case='a whitespace-only broader account'; Variables=@{CLC_RUNTIME_ACCOUNT=" `t "}; Rejected='CLC_RUNTIME_ACCOUNT'}
+        @{Case='whitespace-only broader bindings'; Variables=@{CLC_HTTPS_BINDINGS=" `t "}; Rejected='CLC_HTTPS_BINDINGS'}
+        @{Case='broader bindings with a dispatch override'; Variables=@{CLC_HTTPS_BINDINGS='[{"hostname":"private.example.org"}]'};
+            Overrides=@{CLC_HTTPS_OVERRIDE='[]'}; Rejected='CLC_HTTPS_BINDINGS'}
+    ) {
+        param([hashtable] $Overrides=@{}, [hashtable] $Variables=@{}, [string] $Route, [string] $Rejected)
+        $routeOutput=Join-Path $TestDrive 'admitted-target.txt'
+        [IO.File]::WriteAllText($routeOutput,'')
+        $inputs=@{
+            APPLICATION_ID='example'; CONSUMER_REPOSITORY='example-org/example'; GITHUB_REPOSITORY='example-org/example'
+            GITHUB_EVENT_NAME='workflow_dispatch'; GITHUB_REF='refs/heads/master'; REF_PROTECTED='true'
+            GITHUB_WORKFLOW_REF='example-org/example/.github/workflows/initialize-deployment.yml@refs/heads/master'
+            GITHUB_WORKFLOW_SHA=('a'*40); GITHUB_SHA=('a'*40); TARGET='DEV'; OPERATION='Preview'; GITHUB_OUTPUT=$routeOutput
+            BROAD_RUNTIME_ACCOUNT=([string]$Variables['CLC_RUNTIME_ACCOUNT'] -cne '').ToString().ToLowerInvariant()
+            BROAD_HTTPS_BINDINGS=([string]$Variables['CLC_HTTPS_BINDINGS'] -cne '').ToString().ToLowerInvariant()
+        }
+        $start=[Diagnostics.ProcessStartInfo]::new($bash)
+        $start.CreateNoWindow=$true
+        $start.RedirectStandardOutput=$true
+        $start.RedirectStandardError=$true
+        $null=$start.Environment.Remove('BASH_ENV')
+        foreach ($entry in $inputs.GetEnumerator()) { $start.Environment[$entry.Key]=$entry.Value }
+        foreach ($entry in $Overrides.GetEnumerator()) { $start.Environment[$entry.Key]=$entry.Value }
+        foreach ($arg in @('--noprofile','--norc','-e','-o','pipefail',$admitScript)) { $start.ArgumentList.Add($arg) }
+        $process=[Diagnostics.Process]::Start($start)
+        try {
+            $stdout=$process.StandardOutput.ReadToEndAsync()
+            $stderr=$process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw 'Commissioning admission fixture timed out.' }
+            $diagnostic=$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult()
+            $expectedExit=if ($Route) { 0 } else { 1 }
+            $expectedOutput=if ($Route) { "target-id=$Route" } else { '' }
+            $process.ExitCode | Should -Be $expectedExit -Because $diagnostic
+            [IO.File]::ReadAllText($routeOutput).TrimEnd("`r","`n") | Should -BeExactly $expectedOutput
+            if ($Rejected) {
+                $diagnostic.TrimEnd("`r","`n") | Should -BeExactly "::error::Remove repository and organization definitions for $Rejected. Configure those variables exclusively in the ordinary target environment."
+            }
+        } finally { $process.Dispose() }
+    }
 }
 
 Describe 'Shared release workflow permissions and artifact identity' {
-    It 'routes <Channel> commissioning to the ordinary target environment and dedicated runner' -ForEach @(
-        @{Channel='DEV';Suffix='dev'},@{Channel='Production';Suffix='production'}
-    ) {
-        $commissioning=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot 'docs/examples/shared-host-commissioning.yml') -Raw
-        $commissioning | Should -Match ([regex]::Escape(('{0}) target_id="$APPLICATION_ID-{1}" ;;' -f $Channel,$Suffix)))
-        $commissioning | Should -Match ([regex]::Escape('echo "target-id=$target_id" >> "$GITHUB_OUTPUT"'))
-        $commissioning | Should -Match '(?m)^    environment: \$\{\{ needs\.admit\.outputs\.target-id \}\}\r?$'
-        $commissioning | Should -Match '(?m)^    runs-on: \[self-hosted, Windows, X64, "\$\{\{ needs\.admit\.outputs\.target-id \}\}"\]\r?$'
-        $commissioning | Should -Match '(?m)^          CLC_TARGET_ID: \$\{\{ needs\.admit\.outputs\.target-id \}\}\r?$'
-    }
-
-    It 'admits only an exact dispatch of the protected master commissioning workflow' {
-        $commissioning=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot 'docs/examples/shared-host-commissioning.yml') -Raw
-        $commissioning | Should -Match '(?m)^on:\r?\n  workflow_dispatch:\r?$'
-        $commissioning | Should -Not -Match '(?m)^  (push|pull_request|pull_request_target|workflow_call|workflow_run|schedule):'
-        $commissioning | Should -Match '\$GITHUB_REPOSITORY" != "\$CONSUMER_REPOSITORY"'
-        $commissioning | Should -Match '\$GITHUB_EVENT_NAME" != ''workflow_dispatch'''
-        $commissioning | Should -Match '\$GITHUB_REF" != ''refs/heads/master'' \|\| "\$REF_PROTECTED" != ''true'''
-        $commissioning | Should -Match '\$GITHUB_WORKFLOW_REF" != "\$CONSUMER_REPOSITORY/\.github/workflows/initialize-deployment\.yml@refs/heads/master"'
-        $commissioning | Should -Match '\$GITHUB_WORKFLOW_SHA" != "\$GITHUB_SHA"'
-        $commissioning | Should -Match '(?m)^    needs: admit\r?$'
-        $commissioning | Should -Match '(?m)^          ref: \$\{\{ github.sha \}\}\r?\n          path: consumer\r?\n          persist-credentials: false\r?$'
-        $commissioning | Should -Match '(?m)^          repository: clcdpc/clc-deployment\r?\n          ref: [0-9a-f]{40}\r?\n          path: machinery\r?\n          persist-credentials: false\r?$'
-    }
-
     It 'keeps the runtime password out of tagged release workflows and commissioning' {
-        $commissioning=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot 'docs/examples/shared-host-commissioning.yml') -Raw
         $commissioning | Should -Not -Match 'CLC_RUNTIME_PASSWORD|secrets[.\[]|RuntimeCredential'
         $wrapper=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot 'tools/release/Invoke-ClcHostCommissioning.ps1') -Raw
         $wrapper | Should -Not -Match 'RuntimeCredential|SecureString|PSCredential'
@@ -222,6 +297,8 @@ Describe 'Tag-authoritative consumer release chain' {
         }
         $deployment=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot '.github/workflows/application-deploy.yml') -Raw
         $deployment | Should -Match 'runs-on: \$\{\{ fromJSON\(needs.route.outputs.runner-labels\) \}\}'
+        $deployment | Should -Match '(?m)^    environment: \$\{\{ needs\.route\.outputs\.environment \}\}\r?$'
+        $deployment | Should -Not -Match '(?m)^\s+deployment:\s*false'
         $deployment | Should -Not -Match '(?m)^    runs-on:\r?\n      group:'
     }
 }

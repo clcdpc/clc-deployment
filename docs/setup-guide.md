@@ -8,7 +8,7 @@ Use a dedicated Windows Server 2022 x64 IIS server with local IIS configuration 
 
 ### Minimal inputs
 
-Set `CLC_RUNTIME_ACCOUNT` in the selected deployment environment before running **Preview**, **Initialize**, or **Validate**. The workflow stops before calling IIS when this value is blank or missing. Run the consumer commissioning workflow from protected `master`, choose the target and select **Preview**. Use **Initialize** with the same choices after reviewing the plan. The workflow uses `Production` for Production and the consumer's `devRuntimeEnvironment` for DEV. Both IIS names default to the application ID. [Deployment environments](github-setup.md#4-create-deployment-environments) · [Commissioning workflow example](examples/shared-host-commissioning.yml)
+Set `CLC_RUNTIME_ACCOUNT` exclusively in the target deployment environment before running **Preview**, **Initialize**, or **Validate**. The workflow stops before calling IIS when this value is blank or missing. Run the consumer commissioning workflow from protected `master`, choose the target and select **Preview**. Use **Initialize** with the same choices after reviewing the plan. The workflow uses `Production` for Production and the consumer's `devRuntimeEnvironment` for DEV. Both IIS names default to the application ID. [Deployment environments](github-setup.md#4-create-deployment-environments) · [Commissioning workflow example](examples/shared-host-commissioning.yml)
 
 For direct administration, supply the environment explicitly. You can omit `ExpectedRuntimeAccount` during direct PowerShell initialization and provision the worker permissions separately. This example uses the SSRS Web DEV settings.
 
@@ -33,7 +33,7 @@ Initialize provisions the grants for a supplied account, pins the requested envi
 
 ### Provision optional inputs in advance
 
-Set the optional binding array in `CLC_HTTPS_BINDINGS` in the target's deployment environment. Use the same settings for Preview and Initialize. Add shared lifecycle, ANCM and authentication settings under `commissioning` in `.clc/release.json`. [Configuration and precedence](contracts.md#consumer-release-configuration-contract-3)
+Set the optional binding array in `CLC_HTTPS_BINDINGS` exclusively in the target deployment environment. Use the same settings for Preview and Initialize. Add shared lifecycle, ANCM and authentication settings under `commissioning` in `.clc/release.json`. [Configuration and precedence](contracts.md#consumer-release-configuration-contract-3)
 
 For direct administration, optionally supply `RuntimeCredential` as a local `PSCredential`, one or more existing certificate references, and a reviewed local UTF-8 configuration file. The two example DNS names must be covered by the selected certificate. A binding may choose a different certificate per hostname.
 
