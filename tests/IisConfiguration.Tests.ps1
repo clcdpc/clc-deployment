@@ -39,6 +39,18 @@ namespace Clc.Test {
         public ProcessModel ProcessModel {get;} = new();
         public Recycling Recycling {get;} = new();
     }
+    public enum RuntimeState { Starting, Started, Stopping, Stopped, Unknown }
+    public sealed class RuntimeObject {
+        public string Name {get;set;} = "Probe.Dev";
+        public bool ServerAutoStart {get;set;}
+        public bool AutoStart {get;set;}
+        public RuntimeState? ReportedState {get;set;}
+        public int StateError {get;set;}
+        public RuntimeState? State => StateError == 0 ? ReportedState :
+            throw new System.Runtime.InteropServices.COMException("private IIS state sentinel", StateError);
+        public int StopCalls {get;private set;}
+        public void Stop() { StopCalls++; }
+    }
     public sealed class ProcessModel {
         public int MaxProcesses {get;set;} = 3;
         public bool LoadUserProfile {get;set;}
@@ -106,6 +118,75 @@ Describe 'IIS scaffold configuration construction' {
         { Invoke-TestPrivate Add-ClcIisResources @($manager,$target) } | Should -Throw -ErrorId 'Clc.IisConflict*'
         $manager.SiteElements.Count | Should -Be 0
         $manager.ApplicationPools.Count | Should -Be 1
+    }
+}
+
+Describe 'Native IIS runtime state inspection' {
+    BeforeEach {
+        $site=[Clc.Test.RuntimeObject]@{ReportedState='Stopped'}
+        $pool=[Clc.Test.RuntimeObject]@{ReportedState='Stopped'}
+        $resources=@{site=$site;pool=$pool}
+        $manager=[pscustomobject]@{WorkerProcesses=@()}
+    }
+
+    It 'observes <ExpectedSite> site and <ExpectedPool> pool states independently' -ForEach @(
+        @{SiteState=$null;PoolState='Stopped';ExpectedSite='Unavailable';ExpectedPool='Stopped'},
+        @{SiteState='Unknown';PoolState='Stopped';ExpectedSite='Unknown';ExpectedPool='Stopped'},
+        @{SiteState='Stopped';PoolState=$null;ExpectedSite='Stopped';ExpectedPool='Unavailable'},
+        @{SiteState='Started';PoolState='Unknown';ExpectedSite='Started';ExpectedPool='Unknown'},
+        @{SiteState='Stopped';PoolState='Started';ExpectedSite='Stopped';ExpectedPool='Started'},
+        @{SiteState='Starting';PoolState='Stopping';ExpectedSite='Starting';ExpectedPool='Stopping'}
+    ) {
+        $site.ReportedState=$SiteState
+        $pool.ReportedState=$PoolState
+        $iis=Invoke-TestPrivate Get-ClcIisState @($manager,$resources)
+        $iis.siteState | Should -BeExactly $ExpectedSite
+        $iis.poolState | Should -BeExactly $ExpectedPool
+    }
+
+    It 'sanitizes a failed <Resource> getter and only recognizes the missing runtime object during unbound initialization' -ForEach @(
+        @{Resource='site';HResult=0x80070005;Unbound=$true;ExpectedFailure=$true},
+        @{Resource='site';HResult=0x800710D8;Unbound=$false;ExpectedFailure=$true},
+        @{Resource='pool';HResult=0x800710D8;Unbound=$true;ExpectedFailure=$true},
+        @{Resource='site';HResult=0x800710D8;Unbound=$true;ExpectedFailure=$false}
+    ) {
+        $resources[$Resource].StateError=$HResult
+        & (Get-Module Clc.Deployment) {
+            param($Manager,$Resources,$Unbound,$ExpectedFailure,$Resource)
+            if ($ExpectedFailure) {
+                { Get-ClcIisState $Manager $Resources -UnboundInitialization:$Unbound } |
+                    Should -Throw -ErrorId 'Clc.IisStateUnknown*' -ExpectedMessage "Could not inspect the IIS $Resource runtime state. Check local IIS diagnostics."
+            } else {
+                $iis=Get-ClcIisState $Manager $Resources -UnboundInitialization
+                $iis.siteState | Should -BeExactly 'Unavailable'
+                $iis.poolState | Should -BeExactly 'Stopped'
+            }
+        } $manager $resources $Unbound $ExpectedFailure $Resource
+    }
+
+    It 'counts only dedicated workers and fails if the native inventory is unavailable or exceeds its bound' {
+        $other=@{AppPoolName='Unrelated.Pool'}
+        $manager.WorkerProcesses=(@($other)*4094)+@(@{AppPoolName='probe.dev'},@{AppPoolName='Probe.Dev'})
+        $iis=Invoke-TestPrivate Get-ClcIisState @($manager,$resources)
+        $iis.workerCount | Should -Be 2
+        $manager.WorkerProcesses+=@($other)
+        { Invoke-TestPrivate Get-ClcIisState @($manager,$resources) } |
+            Should -Throw -ErrorId 'Clc.IisStateUnknown*' -ExpectedMessage '*exceeded the inspection bound*'
+        $manager.WorkerProcesses=$null
+        { Invoke-TestPrivate Get-ClcIisState @($manager,$resources) } |
+            Should -Throw -ErrorId 'Clc.IisStateUnknown*' -ExpectedMessage '*worker inventory*'
+    }
+
+    It 'sanitizes a failed native getter before invoking a lifecycle action' {
+        $site.StateError=0x80070005
+        $site | Add-Member NoteProperty Id 42
+        $manager | Add-Member ScriptMethod Dispose {}
+        Mock Open-ClcIis -ModuleName Clc.Deployment { $manager }
+        Mock Get-ClcIisResources -ModuleName Clc.Deployment { $resources }
+        Mock Assert-ClcIisOwnership -ModuleName Clc.Deployment {}
+        { Invoke-TestPrivate Invoke-ClcIisChange @(@{target=@{};siteId=42},'StopSite') } |
+            Should -Throw -ErrorId 'Clc.IisStateUnknown*' -ExpectedMessage 'Could not inspect the IIS site runtime state. Check local IIS diagnostics.'
+        $site.StopCalls | Should -Be 0
     }
 }
 

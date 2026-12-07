@@ -26,6 +26,15 @@ Describe 'Shared release workflow permissions and artifact identity' {
         $publish | Should -Match "(?m)^    if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs/tags/v'\)$"
     }
 
+    It 'requires native Preview and Initialize on both pull requests and release tags' {
+        $native=[regex]::Match($foundation,'(?ms)^      - name: Run offline and Windows-native toolkit tests\n(?<body>.*?)(?=^      - name:|\z)').Groups['body'].Value
+        $native | Should -Match "(?m)^          CLC_REQUIRE_NATIVE_PREVIEW: '1'$"
+        $native | Should -Match "(?m)^          CLC_REQUIRE_NATIVE_INITIALIZE: '1'$"
+        $native | Should -Match 'tools/Test-Foundation\.ps1'
+        $native | Should -Not -Match '(?m)^        (if:|continue-on-error:)'
+        $foundation | Should -Not -Match '(?m)^    if:'
+    }
+
     It 'limits publication permission to protected release tags and excludes historical synthetic tags' {
         $publish | Should -Match '(?m)^    environment: nuget-production$'
         $publish | Should -Match '(?ms)^    permissions:\r?\n      contents: write\r?\n      id-token: write$'

@@ -2,14 +2,14 @@
 
 The repository uses one version for the PowerShell toolkit and `Clc.Deployment.AspNetCore`. See [Releases](https://github.com/clcdpc/clc-deployment/releases) for versions actually published from this clean-history repository. The release tag is authoritative: for example, `v0.1.0-beta.3` builds both artifacts as `0.1.0-beta.3`, and `v0.1.0` builds both as `0.1.0`. Do not edit `VERSION` or the source module manifest to release; they retain the untagged development fallback.
 
-## Planned v0.1.0-beta.12
+## Planned v0.1.0-beta.13
 
-- Separate managed storage, trusted system dependencies and external IIS identity checks. Accept legitimate system hard links and existing external streams while retaining strict validation of managed inputs, records and deployment files.
-- Report specific path, IIS management, administrator access and hosting runtime failures. Preserve public error codes for missing, inaccessible and unsafe release archives.
-- Return one structured initialization result and require complete native Preview qualification on hosted Windows Server 2022 with IIS and the verified .NET 10 Hosting Bundle.
-- Keep consumer contracts, provisioning and deployment records compatible without a migration.
+- Read site and pool state independently and report sanitized IIS query failures.
+- Initialize the verified unbound site when its runtime state is `Unknown` or `Unavailable`. Require a stopped dedicated pool, zero workers and disabled automatic startup. Deployment and recovery retain their positive IIS state checks.
+- Preserve the partial scaffold on failure and report whether committed IIS configuration, runtime state or record creation could not be verified.
+- Require native Preview and Initialize on disposable hosted Windows Server 2022 for pull requests and release tags. Verify the two records, matching repeated initialization and cleanup.
 
-The planned companion version is `Clc.Deployment.AspNetCore 0.1.0-beta.12`. The release requires successful hosted qualification, [unpublished DEVWEB Preview acceptance](installation.md#preview-an-unpublished-candidate) on the same commit, and explicit authorization for merge and publication.
+The planned companion version is `Clc.Deployment.AspNetCore 0.1.0-beta.13`. The release requires successful hosted qualification and explicit authorization for merge and publication. DEVWEB commissioning follows the [failed initialization procedure](setup-guide.md#reconcile-a-failed-fresh-initialization) if the pilot scaffold is still present.
 
 ## Version identity
 

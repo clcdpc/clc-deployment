@@ -12,7 +12,7 @@ function Initialize-ClcDeploymentHost {
     Assert-ClcSiteName $SiteName
     Assert-ClcCode $ApplicationPoolName 64
     Assert-ClcId $ApplicationId
-    $manager=$null; $mutex=$null; $held=$false
+    $manager=$null; $mutex=$null; $held=$false; $committed=$false
     $result=[ordered]@{status='Preview';applicationId=$ApplicationId;targetId=$TargetId;root=$null;site=$SiteName;applicationPool=$ApplicationPoolName;
         planned=@();created=@();present=@();findings=@();administratorActions=@(
             'Configure the service account, credentials and dedicated HTTPS bindings in IIS Manager.',
@@ -84,20 +84,41 @@ function Initialize-ClcDeploymentHost {
         foreach ($name in $script:ClcHostDirectories) { New-ClcHostDirectory (Join-Path $layout.root $name) }
         try { $manager.CommitChanges() }
         catch { Stop-ClcError Clc.IisInitializationFailed 'IIS refused the stopped, unbound configuration. Inspect local IIS diagnostics and preserve the partial scaffold.' }
+        $committed=$true
         $manager.Dispose(); $manager=$null
         $manager=Open-ClcIis
         $resources=Get-ClcIisResources $manager $target
         Assert-ClcIisOwnership $manager $target $resources
-        $iis=Get-ClcIisState $manager $resources
-        if ($resources.site.Bindings.Count -ne 0 -or $iis.siteState -cne 'Stopped' -or $iis.poolState -cne 'Stopped' -or
-            $iis.siteAutoStart -or $iis.poolAutoStart -or $iis.workerCount -ne 0 -or
-            -not (Test-ClcIisPoolSettings $resources.pool) -or $resources.pool.ProcessModel.IdentityType.ToString() -cne 'ApplicationPoolIdentity') {
-            Stop-ClcError Clc.IisInitializationFailed 'Could not verify the intended stopped, unbound IIS resources. Inspect the partial scaffold in IIS Manager.'
+        $bindings=$resources.site.Bindings
+        if ($null -eq $bindings -or $bindings.Count -ne 0) {
+            Stop-ClcError Clc.IisInitializationFailed 'Could not verify that the newly initialized IIS site has zero bindings.'
         }
+        $iis=Get-ClcIisState $manager $resources -UnboundInitialization
+        if ($iis.poolState -cne 'Stopped') {
+            Stop-ClcError Clc.IisStateUnknown 'Could not verify that the newly initialized IIS pool is stopped.'
+        }
+        if ($iis.siteState -cnotin @('Stopped','Unknown','Unavailable')) {
+            Stop-ClcError Clc.IisStateUnknown 'The newly initialized IIS site reported an unexpected runtime state.'
+        }
+        if ($iis.workerCount -ne 0) {
+            Stop-ClcError Clc.IisInitializationFailed 'The newly initialized IIS pool has unexpected worker processes.'
+        }
+        if ($iis.siteAutoStart -or $iis.poolAutoStart) {
+            Stop-ClcError Clc.IisInitializationFailed 'Automatic startup must be disabled on the newly initialized IIS site and pool.'
+        }
+        if (-not (Test-ClcIisPoolSettings $resources.pool) -or [string]$resources.pool.ProcessModel.IdentityType -cne 'ApplicationPoolIdentity') {
+            Stop-ClcError Clc.IisSettings 'Could not verify the newly initialized dedicated IIS pool settings and ApplicationPoolIdentity.'
+        }
+        $result.iis.siteState=$iis.siteState
+        $result.iis.poolState=$iis.poolState
         $target.siteId=[long]$resources.site.Id
         $state=[ordered]@{schemaVersion=1;recordKind='state';applicationId=$ApplicationId;targetId=$TargetId;current=$null;highWater=$null;pending=$null}
-        Write-ClcLocalRecord $layout.state $state
-        Write-ClcLocalRecord $layout.hostRecord $target
+        try {
+            Write-ClcLocalRecord $layout.state $state
+            Write-ClcLocalRecord $layout.hostRecord $target
+        } catch {
+            Stop-ClcError Clc.IisInitializationFailed 'Could not write the required initialization records. Check Deployment\state.json, Deployment\host.json and local storage access.'
+        }
         $result.status='InitializedNeedsConfiguration'
         $result.created=$result.planned
         $result.planned=@()
@@ -108,6 +129,12 @@ function Initialize-ClcDeploymentHost {
             $result.status='Blocked'
             $result.findings=@($finding)
             return [pscustomobject]$result
+        }
+        if ($committed) {
+            if ($finding.code -ceq 'Clc.OperationFailed') {
+                $finding=@{code='Clc.IisInitializationFailed';message='Could not verify the committed IIS configuration.'}
+            }
+            $finding.message+=' Preserve and inspect the partial scaffold locally using the failed initialization procedure in the setup guide.'
         }
         Stop-ClcError $finding.code $finding.message
     } finally {

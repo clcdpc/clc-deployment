@@ -17,7 +17,7 @@ Use `-SiteName` or `-ApplicationPoolName` independently for a new installation t
 
 Review Preview's planned paths and IIS settings. For a blocked Preview, inspect the reported findings and existing resources. `Clc.ExistingResources` protects a partial scaffold or previous manual installation without a matching completed record. The toolkit requires manual inspection of those resources before commissioning. Completed initialization returns `InitializedNeedsConfiguration`. A matching repeat returns `AlreadyInitialized`.
 
-The new site has zero bindings and the pool uses an inert ApplicationPoolIdentity. Both remain stopped and have automatic startup disabled. The initializer sets Integrated pipeline, No Managed Code, x64, one worker, Load User Profile, and disabled overlapping recycling.
+The new site has zero bindings and the pool uses an inert `ApplicationPoolIdentity`. Initialization leaves both automatic-start flags disabled. It verifies the dedicated pool is stopped and has zero workers. IIS can report an unbound site as `Unknown` or have no runtime object for it. Initialize accepts this only after verifying the committed site, its single root application and virtual directory, the canonical Application path, and the dedicated pool settings. The initializer sets Integrated pipeline, No Managed Code, x64, one worker, Load User Profile, and disabled overlapping recycling.
 
 ### Investigate a blocked Preview
 
@@ -31,6 +31,48 @@ Preview reports the `Clc.*` finding code and a short diagnostic. Workflow summar
 | Unsafe path or file identity | Check the named resource for an unexpected path spelling, volume mapping, reparse point, file type, link count, or named stream. `Get-Item -LiteralPath $path -Stream *` lists stream names for a file. If the reported identity changed between observation and opening, check for concurrent maintenance and retry after it finishes. Preserve deployment records and existing files. |
 
 Windows can maintain multiple NTFS hard links to one system file, such as a System32 path and its WinSxS component-store path. The toolkit accepts those links at the expected native IIS and Hosting Bundle paths. It accepts existing alternate data streams on those resources, the native ProgramData container and unrelated IIS physical paths. It still checks native path identity and rejects explicit stream-qualified paths. The `clc-<application-id>` directory and its contents remain subject to managed-storage checks, including the stream and file hard-link restrictions. Keep system link listings, IIS events, and configuration inspection on the server. [Filesystem policies](contracts.md#filesystem-policies) · [Microsoft Hosting Bundle documentation](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/iis/hosting-bundle?view=aspnetcore-10.0)
+
+### Reconcile a failed fresh initialization
+
+Keep the scaffold and local evidence when Initialize fails after creating resources. The toolkit refuses a repeat over a partial or manual installation. On DEVWEB, use a fresh elevated x64 PowerShell session to inspect the failed SSRS Web namespace. Keep the output on the server.
+
+```powershell
+$programData = [Environment]::GetFolderPath('CommonApplicationData')
+$root = Join-Path $programData 'clc-ssrs-web'
+$manual = Join-Path $programData 'clc-ssrs-web.manual'
+$appcmd = Join-Path ([Environment]::SystemDirectory) 'inetsrv\appcmd.exe'
+& $appcmd list site 'ssrs-web'
+& $appcmd list site 'ssrs-web' '/text:serverAutoStart'
+& $appcmd list apppool 'ssrs-web'
+& $appcmd list apppool 'ssrs-web' '/text:autoStart'
+& $appcmd list apppool 'ssrs-web' '/text:processModel.identityType'
+& $appcmd list apps '/site.name:ssrs-web'
+& $appcmd list apps '/apppool.name:ssrs-web'
+& $appcmd list wps '/apppool.name:ssrs-web'
+& $appcmd list vdirs '/app.name:ssrs-web/'
+& $appcmd list vdirs
+
+$scaffold = Get-Item -LiteralPath $root -Force -ErrorAction Stop
+$scaffold | Select-Object FullName, Attributes, CreationTimeUtc
+if ($scaffold.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Inspect the scaffold path manually.' }
+$children = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction Stop)
+$children | Select-Object FullName, Attributes, CreationTimeUtc
+foreach ($child in $children) {
+    if (-not $child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Inspect the unexpected entry manually.' }
+    Get-ChildItem -LiteralPath $child.FullName -Force -ErrorAction Stop | Select-Object FullName, Attributes
+}
+[pscustomobject]@{
+    HostRecordPresent = Test-Path -LiteralPath (Join-Path $root 'Deployment\host.json')
+    StateRecordPresent = Test-Path -LiteralPath (Join-Path $root 'Deployment\state.json')
+    ManualBackupPresent = Test-Path -LiteralPath $manual -PathType Container
+}
+```
+
+**Remediation requires explicit authorization from the DEVWEB owner.**
+
+1. Suspend the dedicated runner, wait for any active jobs to finish, and exclude concurrent IIS or filesystem changes. Retain the failure result, IIS observations and a local backup of the evidence.
+2. Confirm that no managed deployment or completed initialization ever existed there, both records are absent, and the `.manual` backup is intact. Confirm the failed attempt created the exact site and pool. Check for zero bindings and workers, disabled automatic startup, a stopped pool with the initial identity, and one root application and virtual directory pointing to the canonical `clc-ssrs-web\Application`. Verify no other IIS application uses the pool or maps into or over the failed namespace. Confirm the six directories are empty, administratively owned, and free of links and unexpected data, including named streams. If ownership or any of these facts is uncertain, preserve the resources for investigation.
+3. In IIS Manager, remove just the verified failed `ssrs-web` site and then its dedicated `ssrs-web` pool. Remove each of the six verified empty directories and then the now-empty `clc-ssrs-web` root. Preserve `clc-ssrs-web.manual` and unrelated IIS configuration. Use the reviewed toolkit revision to run Preview before retrying Initialize. Leave the failed scaffold intact if new evidence appears. The deployment records must come from a successful Initialize.
 
 ## 3. Configure the stopped site and pool
 
@@ -71,6 +113,6 @@ $hostInputs = @{
 Test-ClcDeploymentHost @hostInputs
 ```
 
-`Test-ClcDeploymentHost` is read-only. Resolve the reported findings until the result is `ReadyForFirstDeployment`. A protected DEV or stable tag pushed by a permitted release actor starts the GitHub workflow, which builds, publishes, verifies and deploys the release unattended. The deployment starts the site and pool for the readiness check and enables automatic startup after readiness succeeds. Subsequent releases use the same workflow.
+`Test-ClcDeploymentHost` is read-only. Once HTTPS and the application settings are configured, resolve the findings until the result is `ReadyForFirstDeployment` with a positively stopped site and pool. Deployment and recovery require positively verified IIS states at shutdown and readiness. A protected DEV or stable tag pushed by a permitted release actor starts the GitHub workflow, which builds, publishes, verifies and deploys the release unattended. The deployment starts the site and pool for the readiness check and enables automatic startup after readiness succeeds. Subsequent releases use the same workflow.
 
 If a deployment fails, preserve local evidence and follow the [recovery procedure](deployment.md). Use the [IIS verification checklist](iis-verification.md) before operational acceptance.
