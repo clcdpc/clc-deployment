@@ -46,11 +46,11 @@ Describe 'Runtime filesystem policy with Windows Authz and modeled IIS worker gr
         }
     }
     It 'accepts inherited Config file reads from a listable parent and still checks future directories' -Tag CommissioningPreflight {
-        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;CI;0x1200a9;;;$pool)(A;OIIO;0x120009;;;$pool)"
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;OICI;RC;;;OW)(A;CI;0x1200a9;;;$pool)(A;OIIO;0x120009;;;$pool)"
         Invoke-TestPrivate Assert-ClcRuntimeAccess @('Config',$sid,'Read',$batch)
         Invoke-TestPrivate Assert-ClcInheritedAccess @('Config',$global:ClcWorkerSecurity.bytes,$sid,$batch,'Config')
 
-        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;;0x1200a9;;;$pool)(A;OICINPIO;0x120009;;;$pool)"
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;OICI;RC;;;OW)(A;;0x1200a9;;;$pool)(A;OICINPIO;0x120009;;;$pool)"
         { Invoke-TestPrivate Assert-ClcInheritedAccess @('Config',$global:ClcWorkerSecurity.bytes,$sid,$batch,'Config') } |
             Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*'
     }
