@@ -133,7 +133,7 @@ function Assert-ClcTlsRegistrationAvailable {
         $address=$Binding.EndPoint.Address
         $ips=@($address,[ipaddress]::Any,[ipaddress]::IPv6Any)
         if ($address.Equals([ipaddress]::Any) -or $address.Equals([ipaddress]::IPv6Any)) { $ips+=@(Get-ClcLocalUnicastAddresses) }
-        $occupied=$Binding.SslFlags -eq 1 -and [Clc.Commissioning.Native]::HasTlsRegistration($address,$port,$Binding.Host)
+        $occupied=[Clc.Commissioning.Native]::HasTlsRegistration($address,$port,$Binding.Host)
         foreach ($ip in ($ips | Sort-Object -Property { $_.ToString() } -Unique)) {
             if ($occupied) { break }
             $occupied=[Clc.Commissioning.Native]::HasTlsRegistration($ip,$port,$null)

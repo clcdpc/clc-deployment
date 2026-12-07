@@ -158,11 +158,16 @@ Describe 'Commissioning workflow output' {
         $result.summary | Should -Match $fixture.action
     }
 
-    It 'reports successful Validate and the verified binding count' {
+    It 'reports successful Validate with password supplied set to <Supplied>' -ForEach @(
+        @{Supplied=$true},@{Supplied=$false}
+    ) {
+        if (-not $Supplied) { $env:CLC_RUNTIME_PASSWORD=$null }
         $result=Invoke-TestHostCommissioning Validate
         $result.failure | Should -BeNullOrEmpty
         $result.summary | Should -Match 'ReadyForFirstDeployment'
         $result.summary | Should -Match 'Valid HTTPS bindings 2 of 2'
+        $env:CLC_RUNTIME_PASSWORD | Should -BeNullOrEmpty
+        Should -Invoke Initialize-ClcDeploymentHost -Times 0 -Exactly
     }
 
     It 'prints actionable findings for a failed Validate on an initialized host' {
@@ -186,6 +191,18 @@ Describe 'Commissioning workflow output' {
         $result=Invoke-TestHostCommissioning Initialize
         $result.failure | Should -Match 'Host operation did not complete'
         $result.summary | Should -Match 'Clc\.DeploymentTrustBoundary.*Restrict write access'
+    }
+
+    It 'reports a password without an account during <Operation> and stops before the host operation' -ForEach @(
+        @{Operation='Preview'},@{Operation='Initialize'}
+    ) {
+        $env:CLC_RUNTIME_ACCOUNT=$null
+        $result=Invoke-TestHostCommissioning $Operation
+        $env:CLC_RUNTIME_PASSWORD | Should -BeNullOrEmpty
+        Should -Invoke Initialize-ClcDeploymentHost -Times 0 -Exactly
+        $result.summary | Should -Match 'Clc\.RuntimeCredential'
+        $result.summary | Should -Match 'Set CLC&#95;RUNTIME&#95;ACCOUNT in the selected commissioning environment before supplying CLC&#95;RUNTIME&#95;PASSWORD\.'
+        $result.failure | Should -Match 'Host operation did not complete'
     }
 
     It 'replaces unexpected native exception details with the safe finding' {

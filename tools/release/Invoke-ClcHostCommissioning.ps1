@@ -19,23 +19,23 @@ function ConvertTo-ClcSummaryText([string] $Value) {
 
 $credential=$null
 $password=$null
-try {
-    if ($env:CLC_RUNTIME_PASSWORD -and $Operation -cne 'Validate') {
-        if (-not $env:CLC_RUNTIME_ACCOUNT) { throw 'Configure the target runtime account before supplying credentials.' }
-        $password=[Security.SecureString]::new()
-        for ($i=0; $i -lt $env:CLC_RUNTIME_PASSWORD.Length; $i++) { $password.AppendChar($env:CLC_RUNTIME_PASSWORD[$i]) }
-        $password.MakeReadOnly()
-        $credential=[pscredential]::new($env:CLC_RUNTIME_ACCOUNT,$password)
-    }
-} catch {
-    if ($null -ne $password) { $password.Dispose() }
-    throw 'Could not prepare the protected target credential. Verify the target environment settings.'
-}
-finally { [Environment]::SetEnvironmentVariable('CLC_RUNTIME_PASSWORD',$null,'Process') }
-
+$credentialError='Could not prepare the protected target credential. Verify the selected commissioning environment settings.'
 $summary=@("## $Operation ($Target)",'')
 $canSanitize=$false
 try {
+    try {
+        if ($Operation -cne 'Validate' -and $env:CLC_RUNTIME_PASSWORD) {
+            if (-not $env:CLC_RUNTIME_ACCOUNT) {
+                $credentialError='Set CLC_RUNTIME_ACCOUNT in the selected commissioning environment before supplying CLC_RUNTIME_PASSWORD.'
+                throw $credentialError
+            }
+            $password=[Security.SecureString]::new()
+            for ($i=0; $i -lt $env:CLC_RUNTIME_PASSWORD.Length; $i++) { $password.AppendChar($env:CLC_RUNTIME_PASSWORD[$i]) }
+            $password.MakeReadOnly()
+            $credential=[pscredential]::new($env:CLC_RUNTIME_ACCOUNT,$password)
+        }
+    } finally { [Environment]::SetEnvironmentVariable('CLC_RUNTIME_PASSWORD',$null,'Process') }
+    $credentialError=$null
     . "$PSScriptRoot/Release.Common.ps1"
     $canSanitize=$true
     $configuration=Read-ClcConsumerConfiguration $ConfigurationPath
@@ -53,7 +53,7 @@ try {
         RuntimeEnvironment=$(if ($Target -ceq 'DEV') { $configuration.devRuntimeEnvironment } else { 'Production' })}
     if ($env:CLC_RUNTIME_ACCOUNT) { $parameters.ExpectedRuntimeAccount=$env:CLC_RUNTIME_ACCOUNT }
     if ($Operation -ceq 'Validate') {
-        if (-not $parameters.ContainsKey('ExpectedRuntimeAccount')) { Stop-ClcError Clc.RuntimeIdentity 'Set CLC_RUNTIME_ACCOUNT in the selected GitHub environment.' }
+        if (-not $parameters.ContainsKey('ExpectedRuntimeAccount')) { Stop-ClcError Clc.RuntimeIdentity 'Set CLC_RUNTIME_ACCOUNT in the selected commissioning environment.' }
         $result=Test-ClcDeploymentHost @parameters
         $success=$result.ready
     } else {
@@ -144,9 +144,10 @@ try {
     $findings=$result.findings
 } catch {
     $success=$false
-    $findings=if ($canSanitize) { Get-ClcSafeFinding $_ }
+    $findings=if ($credentialError) { @{code='Clc.RuntimeCredential';message=$credentialError} }
+        elseif ($canSanitize) { Get-ClcSafeFinding $_ }
         else { @{code='Clc.OperationFailed';message='Could not load the pinned toolkit. Check the selected checkout and PowerShell locally.'} }
-} finally { if ($null -ne $credential) { $credential.Password.Dispose() } }
+} finally { if ($null -ne $password) { $password.Dispose() } }
 
 if ($findings) {
     $summary+=@('','### Findings','')

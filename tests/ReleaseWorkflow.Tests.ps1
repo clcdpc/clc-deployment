@@ -12,6 +12,28 @@ BeforeAll {
 }
 
 Describe 'Shared release workflow permissions and artifact identity' {
+    It 'routes <Channel> commissioning to its protected environment with the existing target and runner labels' -ForEach @(
+        @{Channel='DEV';Suffix='dev'},@{Channel='Production';Suffix='production'}
+    ) {
+        $commissioning=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot 'docs/examples/shared-host-commissioning.yml') -Raw
+        $commissioning | Should -Match ([regex]::Escape(('{0}) target_id="$APPLICATION_ID-{1}" ;;' -f $Channel,$Suffix)))
+        $commissioning | Should -Match ([regex]::Escape('echo "target-id=$target_id" >> "$GITHUB_OUTPUT"'))
+        $commissioning | Should -Match '(?m)^    environment: \$\{\{ needs\.admit\.outputs\.target-id \}\}-commissioning\r?$'
+        $commissioning | Should -Match '(?m)^    runs-on: \[self-hosted, Windows, X64, "\$\{\{ needs\.admit\.outputs\.target-id \}\}"\]\r?$'
+        $commissioning | Should -Match '(?m)^          CLC_TARGET_ID: \$\{\{ needs\.admit\.outputs\.target-id \}\}\r?$'
+        $commissioning | Should -Match '\$GITHUB_EVENT_NAME" != ''workflow_dispatch'''
+        $commissioning | Should -Match '\$GITHUB_REF" != ''refs/heads/master'' \|\| "\$REF_PROTECTED" != ''true'''
+        $commissioning | Should -Match '\$GITHUB_WORKFLOW_REF" != "\$CONSUMER_REPOSITORY/\.github/workflows/initialize-deployment\.yml@refs/heads/master"'
+        $commissioning | Should -Match '\$GITHUB_WORKFLOW_SHA" != "\$GITHUB_SHA"'
+    }
+
+    It 'keeps the commissioning password out of the tagged release workflows' {
+        foreach ($workflowName in @('application-build.yml','application-release.yml','application-deploy.yml')) {
+            Get-Content -LiteralPath (Join-Path $script:RepositoryRoot ".github/workflows/$workflowName") -Raw |
+                Should -Not -Match 'CLC_RUNTIME_PASSWORD'
+        }
+    }
+
     It 'queues commissioning and tagged deployment in the same serialized target group' {
         $paths=@('.github/workflows/application-deploy.yml','docs/examples/shared-host-commissioning.yml')
         $sources=@('route','admit')

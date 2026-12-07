@@ -8,7 +8,7 @@ Use a dedicated Windows Server 2022 x64 IIS server with local IIS configuration 
 
 ### Minimal inputs
 
-Set `CLC_RUNTIME_ACCOUNT` in the target GitHub environment. Run the consumer commissioning workflow from protected `master`, choose the target and select **Preview**. Use **Initialize** with the same choices after reviewing the plan. The workflow uses `Production` for Production and the consumer's `devRuntimeEnvironment` for DEV. Both IIS names default to the application ID. [Commissioning workflow example](examples/shared-host-commissioning.yml)
+Create and protect the target's `-commissioning` environment and set `CLC_RUNTIME_ACCOUNT` there. Keep the account variable in the release environment for tagged deployment. Run the consumer commissioning workflow from protected `master`, choose the target and select **Preview**. Use **Initialize** with the same choices after reviewing the plan. The workflow uses `Production` for Production and the consumer's `devRuntimeEnvironment` for DEV. Both IIS names default to the application ID. [Commissioning environments](github-setup.md#commissioning-environments) · [Commissioning workflow example](examples/shared-host-commissioning.yml)
 
 For direct administration, supply the environment explicitly. This example uses the SSRS Web DEV settings.
 
@@ -33,7 +33,7 @@ Initialize provisions the grants for a supplied account, pins the requested envi
 
 ### Provision optional inputs in advance
 
-Set these values once per target and use the same Preview and Initialize workflow dispatch. Use the protected environment secret `CLC_RUNTIME_PASSWORD` for the password of `CLC_RUNTIME_ACCOUNT`. Put the binding array in the `CLC_HTTPS_BINDINGS` environment variable. Add shared lifecycle, ANCM and authentication settings under `commissioning` in `.clc/release.json`. [Configuration and precedence](contracts.md#consumer-release-configuration-contract-3)
+Set the optional binding array in `CLC_HTTPS_BINDINGS` and the optional `CLC_RUNTIME_PASSWORD` secret in the target's protected `-commissioning` environment. Apply the exact `master` branch rule before adding the password. Use the same settings for Preview and Initialize. Add shared lifecycle, ANCM and authentication settings under `commissioning` in `.clc/release.json`. [Configuration and precedence](contracts.md#consumer-release-configuration-contract-3)
 
 For direct administration, extend the same PowerShell inputs with a `PSCredential`, one or more existing certificate references, and, if available, a reviewed local UTF-8 configuration file. The two example DNS names must be covered by the selected certificate. A binding may choose a different certificate per hostname.
 

@@ -24,6 +24,16 @@ BeforeAll {
         $global:GitHubSetupTest.Api['/repos/example-org/example/rulesets?includes_parents=true&targets=tag&per_page=100&page=1'] += @{id=$Id;source_type=$Source;enforcement='active'}
         $global:GitHubSetupTest.Api["/repos/example-org/example/rulesets/$Id"] = @{id=$Id;target='tag';enforcement='active';bypass_actors=$Bypass;conditions=@{ref_name=@{include=$Include;exclude=$Exclude}};rules=@($Types | ForEach-Object { @{type=$_} })}
     }
+    function Add-CommissioningFixture([string] $Target = 'example-dev') {
+        $api=$global:GitHubSetupTest.Api
+        $inventory=$api['/repos/example-org/example/environments?per_page=100&page=1']
+        $environment=@{name="$Target-commissioning";deployment_branch_policy=@{protected_branches=$false;custom_branch_policies=$true}}
+        $inventory.environments+=@($environment)
+        $inventory.total_count++
+        $api["/repos/example-org/example/environments/$($environment.name)/deployment-branch-policies?per_page=100&page=1"] =
+            @{total_count=1;branch_policies=@(@{name='master';type='branch'})}
+        $environment
+    }
     function Invoke-Check([hashtable] $Overrides = @{}) {
         $parameters = @{ApplicationId='example'}
         foreach ($key in $Overrides.Keys) { $parameters[$key] = $Overrides[$key] }
@@ -73,6 +83,7 @@ Describe 'GitHub setup inspection' {
         $result.Outputs.manual_count | Should -Be '3'
         $result.File | Should -BeExactly $result.Summary
         @($result.Summary -split "`n" | Where-Object { $_ -match '^\| (CONFIGURED|NEEDS CONFIGURATION|CHECK MANUALLY) \|' }).Count | Should -Be 7
+        $result.Summary | Should -Not -Match '\[Commissioning environment\]'
         $result.Summary | Should -Not -Match 'PRIVATE-DO-NOT-PRINT|DEFAULT-TEST-TOKEN|"total_count"|DEPLOYMENT READY'
         Write-Host $result.Summary
     }
@@ -303,6 +314,52 @@ Describe 'GitHub setup inspection' {
             timer {$environment.protection_rules=@(@{type='wait_timer';wait_timer=10})}
         }
         Row (Invoke-Check) 'Environment' | Should -Match '^\| NEEDS CONFIGURATION'
+    }
+    It 'checks the separate <Channel> commissioning policy without changing release and runner checks' -ForEach @(
+        @{Channel='DEV';Target='example-dev'},@{Channel='Production';Target='example-production'}
+    ) {
+        $api['/repos/example-org/example/environments?per_page=100&page=1'].environments[0].name=$Target
+        $api['/repos/example-org/example/actions/runners?per_page=100&page=1'].runners[0].labels[3].name=$Target
+        $null=Add-CommissioningFixture $Target
+        $result=Invoke-Check @{Channel=$Channel}
+        Row $result 'Commissioning environment' | Should -Match "^\| CONFIGURED.*$Target-commissioning.*master branch"
+        Row $result 'Environment' | Should -Match '^\| CONFIGURED.*automatic version-tag deployment'
+        Row $result 'Runners' | Should -Match '^\| CONFIGURED'
+    }
+    It 'requires a selected branch policy for commissioning even with <Mode> enabled' -ForEach @(
+        @{Mode='no restrictions';Policy=$null},
+        @{Mode='protected branches only';Policy=@{protected_branches=$true;custom_branch_policies=$false}}
+    ) {
+        $environment=Add-CommissioningFixture
+        $environment.deployment_branch_policy=$Policy
+        Row (Invoke-Check) 'Commissioning environment' | Should -Match '^\| NEEDS CONFIGURATION.*Selected branches and tags'
+    }
+    It 'rejects <Policy> in the commissioning environment' -ForEach @(
+        @{Policy='an extra protected branch';Rules=@(@{name='master';type='branch'},@{name='release';type='branch'})},
+        @{Policy='a tag named master';Rules=@(@{name='master';type='tag'})},
+        @{Policy='an extra tag pattern';Rules=@(@{name='master';type='branch'},@{name='v*';type='tag'})},
+        @{Policy='a branch wildcard';Rules=@(@{name='master*';type='branch'})}
+    ) {
+        $null=Add-CommissioningFixture
+        $api['/repos/example-org/example/environments/example-dev-commissioning/deployment-branch-policies?per_page=100&page=1'] =
+            @{total_count=$Rules.Count;branch_policies=$Rules}
+        Row (Invoke-Check) 'Commissioning environment' | Should -Match '^\| NEEDS CONFIGURATION.*master.*no tag'
+    }
+    It 'leaves commissioning protection manual when <Evidence> is unavailable' -ForEach @(
+        @{Evidence='the policy endpoint'},@{Evidence='the ref type'},@{Evidence='the environment inventory'}
+    ) {
+        $null=Add-CommissioningFixture
+        $policyPath='/repos/example-org/example/environments/example-dev-commissioning/deployment-branch-policies?per_page=100&page=1'
+        $row='Commissioning environment'
+        switch ($Evidence) {
+            'the policy endpoint' { $httpStatus[$policyPath]=403 }
+            'the ref type' { $api[$policyPath].branch_policies[0].Remove('type') }
+            'the environment inventory' {
+                $httpStatus['/repos/example-org/example/environments?per_page=100&page=1']=403
+                $row='Environment'
+            }
+        }
+        Row (Invoke-Check) $row | Should -Match '^\| CHECK MANUALLY.*master.*no tag'
     }
     It 'requires all labels on one online repository-accessible runner' -ForEach @(@{Kind='offline'},@{Kind='labels'}) {
         $runner=$api['/repos/example-org/example/actions/runners?per_page=100&page=1'].runners[0]

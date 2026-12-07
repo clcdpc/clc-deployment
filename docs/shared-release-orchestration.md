@@ -22,11 +22,11 @@ The hosted routing job verifies the producer and GitHub Actions artifact digest,
 
 ## Commissioning workflow
 
-The commissioning example admits manual dispatches from protected `master` on a GitHub-hosted job. The dedicated Windows job shares the deployment concurrency group, reads consumer configuration from that exact dispatch commit, and invokes the commissioning script from the pinned toolkit checkout. Target selection maps to the same application target, environment and runner labels as release deployment. [Commissioning example](examples/shared-host-commissioning.yml) · [GitHub setup](github-setup.md)
+The commissioning example admits manual dispatches from protected `master` on a GitHub-hosted job. The dedicated Windows job shares the deployment target, runner labels, and concurrency group, reads consumer configuration from that exact dispatch commit, and invokes the commissioning script from the pinned toolkit checkout. It uses the target's `-commissioning` environment with a single Branch rule for `master` and no tag rules. Create and protect it before dispatching the workflow. [Commissioning example](examples/shared-host-commissioning.yml) · [Commissioning environments](github-setup.md#commissioning-environments)
 
 Both jobs use `queue: max` and `cancel-in-progress: false` for the shared per-application, per-target group. One operation runs at a time and up to 100 requests can wait. GitHub cancels additional requests when that queue fills. Deployments still use release sequencing checks because jobs can reach the queue in a different order from tag creation. Older immutable workflow revisions keep their original queue policy. [GitHub concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 
-Select Preview, Initialize or Validate. Preview and Initialize take application defaults from `.clc/release.json`. The target environment supplies the account, optional binding list and optional protected credential. Dispatch can override the IIS names or the complete binding list. Validate uses the recorded IIS names, expected account and routed environment. Password access is scoped to the Preview and Initialize step and cleared from that process environment after creating the credential. Summaries show planned or observed settings, each certificate selection, sanitized findings and remaining actions. [Settings and precedence](contracts.md#consumer-release-configuration-contract-3)
+Select Preview, Initialize or Validate. Preview and Initialize take application defaults from `.clc/release.json`. The commissioning environment supplies `CLC_RUNTIME_ACCOUNT`, optional `CLC_HTTPS_BINDINGS`, and the optional `CLC_RUNTIME_PASSWORD` secret. Tagged deployment still reads `CLC_RUNTIME_ACCOUNT` from its release environment. Dispatch can override the IIS names or the complete binding list. Validate uses the recorded IIS names, expected account and routed environment. The Preview and Initialize step clears the password from the process environment during credential preparation. Summaries show planned or observed settings, each certificate selection, sanitized findings and remaining actions. [Settings and precedence](contracts.md#consumer-release-configuration-contract-3)
 
 ### SSRS Web adoption
 
@@ -46,7 +46,14 @@ Update the three release workflow pins, the commissioning checkout and `orchestr
 }
 ```
 
-For installations without subscriptions, use the two ANCM settings and select other lifecycle settings as needed. Keep SSRS Web's application-host and Hangfire budgets at 45 and 30 seconds in the app. The published `web.config` must inherit the locked ANCM attribute. Install `Web-AppInit` on hosts that use preload and Application Initialization. In both `ssrs-web-dev` and `ssrs-web-production`, use `CLC_RUNTIME_ACCOUNT=clcdpc\ssrs-web`. Set `CLC_HTTPS_BINDINGS` independently for each target and optionally set the protected `CLC_RUNTIME_PASSWORD` secret. Provision reviewed `Config\application.json` locally, or supply its path to direct PowerShell initialization on a fresh host. SSRS, SQL, Entra, mail, DNS, certificates and application acceptance remain with the consumer and infrastructure owners.
+For installations without subscriptions, use the two ANCM settings and select other lifecycle settings as needed. Keep SSRS Web's application-host and Hangfire budgets at 45 and 30 seconds in the app. The published `web.config` must inherit the locked ANCM attribute. Install `Web-AppInit` on hosts that use preload and Application Initialization.
+
+| Target ID, runner label, and release environment | Commissioning environment |
+| --- | --- |
+| `ssrs-web-dev` | `ssrs-web-dev-commissioning` |
+| `ssrs-web-production` | `ssrs-web-production-commissioning` |
+
+Set `CLC_RUNTIME_ACCOUNT=clcdpc\ssrs-web` in all four environments. Restrict each commissioning environment to the `master` branch with no tag rules. Set optional `CLC_HTTPS_BINDINGS` independently for each commissioning environment and place the optional `CLC_RUNTIME_PASSWORD` only there. Follow the migration steps if a password was previously added to a release environment. Provision reviewed `Config\application.json` locally, or supply its path to direct PowerShell initialization on a fresh host. SSRS, SQL, Entra, mail, DNS, certificates and application acceptance remain with the consumer and infrastructure owners. [Commissioning environments and migration](github-setup.md#commissioning-environments)
 
 For a fresh target, invoke the installed workflow with the remaining override inputs blank. Use `Production` in place of `DEV` for the Production target.
 
