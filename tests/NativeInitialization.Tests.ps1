@@ -222,7 +222,8 @@ namespace Clc.Test {
         Write-Information 'Native Config preflight accepted direct or parent-provided Read Attributes and rejected traversal-only fallback, missing data read and worker writes. The disposable worker loaded application.json through the ASP.NET Core JSON provider.' -InformationAction Continue
     }
 
-    function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),[string] $ConfigHash) {
+    function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),[string] $ConfigHash,
+        [string[]] $ExpectedIdentities=@('ApplicationPoolIdentity')) {
         if ($Nonce -cnotmatch '^[a-f0-9]{32}$' -or $Target.ApplicationId -cne "iis-ci-$Nonce" -or
             $Target.TargetId -cne "dev-ci-$Nonce" -or $Target.SiteName -cne "site-ci-$Nonce" -or
             $Target.ApplicationPoolName -cne "pool-ci-$Nonce") { throw 'IIS qualification cleanup could not confirm the generated identifiers.' }
@@ -243,11 +244,12 @@ namespace Clc.Test {
                 Invoke-TestPrivate Assert-ClcIisOwnership @($manager,$Target,$resources)
                 $bindings=$site.Bindings
                 Assert-NativeProbeBindings $bindings $ExpectedBindings
-                $expectedIdentity=if ($RuntimeSid) { 'SpecificUser' } else { 'ApplicationPoolIdentity' }
+                $identity=[string]$pool.ProcessModel.IdentityType
                 if ($site.Name -cne $Target.siteName -or $pool.Name -cne $Target.applicationPoolName -or
                     $site.get_ServerAutoStart() -ne $false -or $pool.get_AutoStart() -ne $false -or
-                    [string]$pool.ProcessModel.IdentityType -cne $expectedIdentity -or -not (Invoke-TestPrivate Test-ClcIisPoolSettings @($pool)) -or
-                    ($RuntimeSid -and (Invoke-TestPrivate Resolve-ClcRuntimeSid @($pool.ProcessModel.UserName)) -cne $RuntimeSid)) {
+                    $identity -cnotin $ExpectedIdentities -or -not (Invoke-TestPrivate Test-ClcIisPoolSettings @($pool)) -or
+                    ($identity -ceq 'SpecificUser' -and (-not $RuntimeSid -or
+                        (Invoke-TestPrivate Resolve-ClcRuntimeSid @($pool.ProcessModel.UserName)) -cne $RuntimeSid))) {
                     throw 'IIS qualification cleanup could not confirm ownership of the dedicated site and pool.'
                 }
                 $workers=$manager.get_WorkerProcesses()
@@ -337,8 +339,9 @@ Describe 'Public native IIS initialization' {
     }
 
     It 'initializes, validates both records, repeats and cleans up <Scenario>' -ForEach @(
-        @{Scenario='the unbound native IIS regression probe';Configured=$false},
-        @{Scenario='a bound native IIS commissioning probe';Configured=$true}
+        @{Scenario='the unbound native IIS regression probe';Configured=$false;CredentialHandoff=$false},
+        @{Scenario='a bound native IIS commissioning probe';Configured=$true;CredentialHandoff=$false},
+        @{Scenario='the native IIS manual credential handoff';Configured=$true;CredentialHandoff=$true}
     ) {
         if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
             throw 'Native IIS Initialize requires the designated disposable GitHub-hosted runner.'
@@ -353,6 +356,9 @@ Describe 'Public native IIS initialization' {
         $planned=$paths+@($layout.hostRecord,$layout.state,"IIS site $($inputs.SiteName)","IIS pool $($inputs.ApplicationPoolName)")
         Assert-NativeProbeAbsent $layout $target
 
+        $directCredential=$Configured -and -not $CredentialHandoff
+        $expectedIdentity=if ($directCredential) { 'SpecificUser' } else { 'ApplicationPoolIdentity' }
+        $expectedIdentities=@($expectedIdentity)
         $settings=@{}
         $user=$null; $password=$null; $hasLogon=$false; $certificate=$null; $trust=$null
         $runtimeSid=''; $thumbprint=''; $configurationHash=''; $expectedBindings=@()
@@ -384,16 +390,20 @@ Describe 'Public native IIS initialization' {
                 $configSource=Join-Path $TestDrive "config-$nonce.json"
                 [IO.File]::WriteAllText($configSource,'{"fixture":"native-configuration-sentinel"}')
                 $configurationHash=(Get-FileHash -LiteralPath $configSource).Hash
-                $planned+=@($layout.config)
                 $httpsBindings=@(foreach ($name in $names) { @{hostname=$name;port=$port;certificateThumbprint=$thumbprint} })
                 $httpsBindings+=@(@{hostname=$names[0];address='127.0.0.1';port=$ipPort;sni=$false;certificateThumbprint=$thumbprint})
                 $expectedBindings=@(Invoke-TestPrivate Get-ClcCommissioningBinding (,$httpsBindings))
                 $expectedBindings.Count | Should -Be 3
                 Assert-NativeTlsRegistrations $expectedBindings $false
-                $settings=@{ ExpectedRuntimeAccount=$account; RuntimeEnvironment='Staging'; RuntimeCredential=[pscredential]::new($account,$password);
+                $settings=@{ ExpectedRuntimeAccount=$account; RuntimeEnvironment=$(if ($CredentialHandoff) { 'Production' } else { 'Staging' });
                     PoolShutdownSeconds=90; PoolIdleSeconds=0; PoolStartMode='AlwaysRunning'; PreloadEnabled=$true; ApplicationInitializationEnabled=$true;
-                    AncmShutdownSeconds=60; LockAncmShutdown=$true; ApplicationConfigurationPath=$configSource;
-                    HttpsBindings=$httpsBindings }
+                    AncmShutdownSeconds=60; LockAncmShutdown=$true; HttpsBindings=$httpsBindings }
+                $grants=@{Application='ReadAndExecute';Config='ReadAndExecute';Keys='Modify';Logs='Modify'}
+                if ($directCredential) {
+                    $settings.RuntimeCredential=[pscredential]::new($account,$password)
+                    $settings.ApplicationConfigurationPath=$configSource
+                    $planned+=@($layout.config)
+                }
             }
             $configPath=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
             $before=(Get-FileHash -LiteralPath $configPath).Hash
@@ -411,10 +421,22 @@ Describe 'Public native IIS initialization' {
             $preview[0].present | Should -BeNullOrEmpty
             $preview[0].planned.Count | Should -Be $planned.Count
             @($preview[0].planned | Sort-Object) | Should -Be @($planned | Sort-Object)
+            $preview[0].iis.initialIdentity | Should -BeExactly $expectedIdentity
+            $preview[0].credentialsSupplied | Should -Be $directCredential
+            if ($Configured) {
+                $preview[0].runtimeAccount | Should -BeExactly $account
+                $preview[0].runtimeRootAccess | Should -BeExactly 'Traverse'
+                $preview[0].runtimeGrants.Count | Should -Be $grants.Count
+                foreach ($grant in $grants.GetEnumerator()) { $preview[0].runtimeGrants[$grant.Key] | Should -BeExactly $grant.Value }
+            }
+            if ($CredentialHandoff) {
+                $preview[0].administratorActions | Should -Contain 'Set the dedicated pool to the expected specific Windows account using approved credentials.'
+            }
             (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $before
             Assert-NativeProbeAbsent $layout $target
+            Assert-NativeTlsRegistrations $expectedBindings $false
 
-            if ($Configured) {
+            if ($directCredential) {
                 $invalid=$settings.Clone()
                 $sentinel='fixture-invalid-credential-sentinel-56!'
                 $invalidPassword=[Security.SecureString]::new()
@@ -483,9 +505,8 @@ Describe 'Public native IIS initialization' {
             $initialized[0] | Should -BeOfType ([pscustomobject])
             $initialized[0].status | Should -BeExactly 'InitializedNeedsConfiguration'
             $initialized[0].created | Should -Be $preview[0].planned
-            $expectedIdentity=if ($Configured) { 'SpecificUser' } else { 'ApplicationPoolIdentity' }
             $initialized[0].iis.initialIdentity | Should -BeExactly $expectedIdentity
-            $initialized[0].credentialsSupplied | Should -Be $Configured
+            $initialized[0].credentialsSupplied | Should -Be $directCredential
             $manager=Invoke-TestPrivate Open-ClcIis
             try {
                 $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$target)
@@ -524,7 +545,6 @@ Describe 'Public native IIS initialization' {
                     Assert-NativeProbeAbsent $competingLayout $competing
                     (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $boundHash
                     Write-Information 'Native HTTP.sys queries found two SNI registrations and one IP registration. Listener checks refused the competing commissioning plan.' -InformationAction Continue
-                    $resources.pool.ProcessModel.Attributes['password'].IsProtected | Should -BeTrue
                     $resources.pool.ProcessModel.ShutdownTimeLimit.TotalSeconds | Should -Be 90
                     $resources.pool.ProcessModel.IdleTimeout.TotalSeconds | Should -Be 0
                     [string]$resources.pool.StartMode | Should -BeExactly 'AlwaysRunning'
@@ -589,29 +609,19 @@ Describe 'Public native IIS initialization' {
                     } finally { $copyManager.Dispose() }
                     (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $boundHash
                     Write-Information 'Native ANCM preflight checked whole-section locks, named attributes, exception lists, inheritance and configSource rejection.' -InformationAction Continue
-                    $environment=@($resources.pool.GetCollection('environmentVariables') | Where-Object { $_['value'] -ceq 'Staging' } | ForEach-Object { $_['name'] })
+                    $environment=@($resources.pool.GetCollection('environmentVariables') | Where-Object { $_['value'] -ceq $settings.RuntimeEnvironment } | ForEach-Object { $_['name'] })
                     $environment | Should -Contain 'ASPNETCORE_ENVIRONMENT'
                     $environment | Should -Contain 'DOTNET_ENVIRONMENT'
-                    (Get-FileHash -LiteralPath $layout.config).Hash | Should -BeExactly $configurationHash
-                    $validation=Test-ClcDeploymentHost -ApplicationId $inputs.ApplicationId -TargetId $inputs.TargetId -ExpectedRuntimeAccount $account -RuntimeEnvironment Staging
-                    $validation.status | Should -BeExactly 'ReadyForFirstDeployment' -Because (($validation.findings | ForEach-Object { $_.message }) -join ' ')
-                    Assert-NativeKeyRootAccess (Join-Path $TestDrive "key-access-$nonce") $user $password
-                    Assert-NativeConfigurationAccess (Join-Path $TestDrive "config-access-$nonce") $user $password
                 }
                 Write-Information "Native Initialize. Site ID $siteId, site getter $siteState (reported $expectedSiteState), pool getter $poolState, $($resources.site.Bindings.Count) bindings, both startup flags disabled and zero dedicated workers." -InformationAction Continue
             } finally { $manager.Dispose() }
 
             if ($Configured) {
                 Assert-NativeProbeDirectory $layout.root $runtimeSid Traverse None
-                Assert-NativeProbeDirectory $layout.application $runtimeSid ReadAndExecute
-                Assert-NativeProbeDirectory ([IO.Path]::GetDirectoryName($layout.config)) $runtimeSid ReadAndExecute
-                Assert-NativeProbeDirectory $layout.keys $runtimeSid Modify
-                Assert-NativeProbeDirectory $layout.logs $runtimeSid Modify
+                foreach ($grant in $grants.GetEnumerator()) {
+                    Assert-NativeProbeDirectory (Join-Path $layout.root $grant.Key) $runtimeSid $grant.Value
+                }
                 foreach ($path in @($layout.deployment,$layout.inbox)) { Assert-NativeProbeDirectory $path }
-                $runtimeRule=(Get-Acl -LiteralPath $layout.config).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
-                    Where-Object { $_.IdentityReference.Value -ceq $runtimeSid }
-                $runtimeRule.IsInherited | Should -BeTrue
-                Write-Information 'Native commissioning verified SID grants and inheritance, encrypted IIS credentials, site ANCM and authentication, lifecycle settings, three HTTPS bindings and first-deployment host validation.' -InformationAction Continue
             } else { foreach ($path in $paths) { Assert-NativeProbeDirectory $path } }
             $hostRecord=Invoke-TestPrivate Read-ClcLocalRecord @($layout.hostRecord,'host')
             $state=Invoke-TestPrivate Read-ClcLocalRecord @($layout.state,'state')
@@ -626,26 +636,78 @@ Describe 'Public native IIS initialization' {
             foreach ($key in 'current','highWater','pending') { ($null -eq $state[$key]) | Should -BeTrue }
 
             $records=@($layout.hostRecord,$layout.state)
-            $recordHashes=(Get-FileHash -LiteralPath $records).Hash
+            if ($CredentialHandoff) {
+                $recordHashes=(Get-FileHash -LiteralPath $records).Hash
+                $directoryAcls=(Get-Acl -LiteralPath $paths).Sddl
+                (Invoke-TestPrivate Test-ClcStorageEntry @($layout.config)) | Should -BeFalse
+                $manager=Invoke-TestPrivate Open-ClcIis
+                try {
+                    $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$target)
+                    Invoke-TestPrivate Assert-ClcIisOwnership @($manager,$target,$resources)
+                    $resources.site.Id | Should -Be $hostRecord.siteId
+                    $model=$resources.pool.ProcessModel
+                    [string]$model.IdentityType | Should -BeExactly 'ApplicationPoolIdentity'
+                    $model.IdentityType='SpecificUser'
+                    $model.UserName=$account
+                    if (-not [Clc.Commissioning.Native]::SetIisPassword($model,$password)) { throw 'IIS refused the disposable pool credential.' }
+                    # A failed commit can leave either of the two fixture-owned pool identities on disk.
+                    $expectedIdentities+='SpecificUser'
+                    if (-not [Clc.Commissioning.Native]::CommitIisWithCredential($manager)) { throw 'Could not commit the disposable pool identity.' }
+                } finally { $manager.Dispose() }
+                Invoke-TestPrivate Write-ClcLocalBytes @($layout.config,[IO.File]::ReadAllBytes($configSource))
+                (Get-FileHash -LiteralPath $records).Hash | Should -Be $recordHashes
+                (Get-Acl -LiteralPath $paths).Sddl | Should -Be $directoryAcls
+            }
+            $preservedFiles=$records
+            if ($Configured) {
+                $manager=Invoke-TestPrivate Open-ClcIis
+                try {
+                    $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$target)
+                    [string]$resources.pool.ProcessModel.IdentityType | Should -BeExactly 'SpecificUser'
+                    (Invoke-TestPrivate Resolve-ClcRuntimeSid @($resources.pool.ProcessModel.UserName)) | Should -BeExactly $runtimeSid
+                    $resources.pool.ProcessModel.Attributes['password'].IsProtected | Should -BeTrue
+                    Assert-NativeProbeBindings $resources.site.Bindings $expectedBindings
+                } finally { $manager.Dispose() }
+                (Get-FileHash -LiteralPath $layout.config).Hash | Should -BeExactly $configurationHash
+                $runtimeRule=(Get-Acl -LiteralPath $layout.config).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
+                    Where-Object { $_.IdentityReference.Value -ceq $runtimeSid }
+                $runtimeRule.IsInherited | Should -BeTrue
+                $validation=Test-ClcDeploymentHost -ApplicationId $inputs.ApplicationId -TargetId $inputs.TargetId -ExpectedRuntimeAccount $account -RuntimeEnvironment $settings.RuntimeEnvironment
+                $validation.status | Should -BeExactly 'ReadyForFirstDeployment' -Because (($validation.findings | ForEach-Object { $_.message }) -join ' ')
+                $validation.siteState | Should -BeExactly 'Stopped'
+                $validation.poolState | Should -BeExactly 'Stopped'
+                $validation.workerCount | Should -Be 0
+                $validation.validBindings | Should -Be $expectedBindings.Count
+                $preservedFiles+=@($layout.config)
+                if ($directCredential) {
+                    Assert-NativeKeyRootAccess (Join-Path $TestDrive "key-access-$nonce") $user $password
+                    Assert-NativeConfigurationAccess (Join-Path $TestDrive "config-access-$nonce") $user $password
+                    Write-Information 'Native direct credential commissioning verified runtime grants, protected IIS credentials and ReadyForFirstDeployment.' -InformationAction Continue
+                }
+            }
+
+            $preservedHashes=(Get-FileHash -LiteralPath $preservedFiles).Hash
+            $preservedAcls=(Get-Acl -LiteralPath ($paths+$preservedFiles)).Sddl
             $iisHash=(Get-FileHash -LiteralPath $configPath).Hash
             foreach ($operation in 'Preview','Initialize') {
                 $repeat=@(Initialize-ClcDeploymentHost -Operation $operation @inputs @settings)
                 $repeat.Count | Should -Be 1
                 $repeat[0].status | Should -BeExactly 'AlreadyInitialized'
-                (Get-FileHash -LiteralPath $records).Hash | Should -Be $recordHashes
+                (Get-FileHash -LiteralPath $preservedFiles).Hash | Should -Be $preservedHashes
+                (Get-Acl -LiteralPath ($paths+$preservedFiles)).Sddl | Should -Be $preservedAcls
                 (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisHash
             }
-            if ($Configured) {
+            if ($directCredential) {
                 $repeatSettings=$settings.Clone()
                 $repeatSettings.Remove('RuntimeCredential')
                 (Initialize-ClcDeploymentHost -Operation Initialize @inputs @repeatSettings).status | Should -BeExactly 'AlreadyInitialized'
-                (Get-FileHash -LiteralPath $records).Hash | Should -Be $recordHashes
+                (Get-FileHash -LiteralPath $preservedFiles).Hash | Should -Be $preservedHashes
                 (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisHash
             }
             Write-Information 'Native Initialize verified all protected directories and both record contracts, including the actual IIS site ID and empty state. Repeated Preview and Initialize returned AlreadyInitialized with unchanged records and IIS configuration.' -InformationAction Continue
         } finally {
             try {
-                Remove-NativeProbe $target $nonce $layout.root $runtimeSid $expectedBindings $configurationHash
+                Remove-NativeProbe $target $nonce $layout.root $runtimeSid $expectedBindings $configurationHash -ExpectedIdentities $expectedIdentities
                 Assert-NativeProbeAbsent $layout $target
                 Assert-NativeTlsRegistrations $expectedBindings $false
             } finally {
@@ -656,6 +718,9 @@ Describe 'Public native IIS initialization' {
                 if ($null -ne $password) { $password.Dispose() }
             }
             Write-Information 'Native IIS qualification cleanup verified the test site, pool, namespace and HTTP.sys registrations are absent.' -InformationAction Continue
+        }
+        if ($CredentialHandoff) {
+            Write-Information 'Native manual credential handoff verified HTTPS initialization with ApplicationPoolIdentity and runtime grants, locally configured protected SpecificUser credentials, ReadyForFirstDeployment, unchanged repeats, and scoped cleanup.' -InformationAction Continue
         }
     }
 

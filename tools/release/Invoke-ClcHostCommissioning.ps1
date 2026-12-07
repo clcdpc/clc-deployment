@@ -34,12 +34,12 @@ try {
             Stop-ClcError Clc.InvalidContract 'Select the same immutable toolkit revision in the commissioning workflow and the consumer configuration.'
         }
     }
+    $account=$env:CLC_RUNTIME_ACCOUNT
+    if ([string]::IsNullOrWhiteSpace($account)) { Stop-ClcError Clc.RuntimeIdentity 'Set CLC_RUNTIME_ACCOUNT in the selected target environment.' }
     Import-Module "$PSScriptRoot/../../src/Clc.Deployment/Clc.Deployment.psd1"
-    $parameters=@{ApplicationId=$configuration.applicationId;TargetId=$TargetId;
+    $parameters=@{ApplicationId=$configuration.applicationId;TargetId=$TargetId;ExpectedRuntimeAccount=$account;
         RuntimeEnvironment=$(if ($Target -ceq 'DEV') { $configuration.devRuntimeEnvironment } else { 'Production' })}
-    if ($env:CLC_RUNTIME_ACCOUNT) { $parameters.ExpectedRuntimeAccount=$env:CLC_RUNTIME_ACCOUNT }
     if ($Operation -ceq 'Validate') {
-        if (-not $parameters.ContainsKey('ExpectedRuntimeAccount')) { Stop-ClcError Clc.RuntimeIdentity 'Set CLC_RUNTIME_ACCOUNT in the selected target environment.' }
         $result=Test-ClcDeploymentHost @parameters
         $success=$result.ready
     } else {

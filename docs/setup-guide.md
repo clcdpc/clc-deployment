@@ -8,9 +8,9 @@ Use a dedicated Windows Server 2022 x64 IIS server with local IIS configuration 
 
 ### Minimal inputs
 
-Set `CLC_RUNTIME_ACCOUNT` in the selected deployment environment. Run the consumer commissioning workflow from protected `master`, choose the target and select **Preview**. Use **Initialize** with the same choices after reviewing the plan. The workflow uses `Production` for Production and the consumer's `devRuntimeEnvironment` for DEV. Both IIS names default to the application ID. [Deployment environments](github-setup.md#4-create-deployment-environments) · [Commissioning workflow example](examples/shared-host-commissioning.yml)
+Set `CLC_RUNTIME_ACCOUNT` in the selected deployment environment before running **Preview**, **Initialize**, or **Validate**. The workflow stops before calling IIS when this value is blank or missing. Run the consumer commissioning workflow from protected `master`, choose the target and select **Preview**. Use **Initialize** with the same choices after reviewing the plan. The workflow uses `Production` for Production and the consumer's `devRuntimeEnvironment` for DEV. Both IIS names default to the application ID. [Deployment environments](github-setup.md#4-create-deployment-environments) · [Commissioning workflow example](examples/shared-host-commissioning.yml)
 
-For direct administration, supply the environment explicitly. This example uses the SSRS Web DEV settings.
+For direct administration, supply the environment explicitly. You can omit `ExpectedRuntimeAccount` during direct PowerShell initialization and provision the worker permissions separately. This example uses the SSRS Web DEV settings.
 
 ```powershell
 $hostInputs = @{

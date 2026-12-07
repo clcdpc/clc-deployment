@@ -152,12 +152,15 @@ Describe 'Commissioning workflow output' {
         $result.summary | Should -Match $fixture.action
     }
 
-    It 'forwards the target environment bindings and an independent site name to Preview' {
+    It 'forwards the runtime account, bindings and an independent site name to <Target> Preview' -ForEach @(
+        @{Target='DEV';Runtime='Staging'},@{Target='Production';Runtime='Production'}
+    ) {
         $env:CLC_HTTPS_BINDINGS='[{"hostname":"environment.example.org"}]'
-        $result=Invoke-TestHostCommissioning Preview -Overrides @{SiteName='Preview Site'}
+        $fixture.runtimeEnvironment=$Runtime
+        $result=Invoke-TestHostCommissioning Preview -Target $Target -Overrides @{SiteName='Preview Site'}
         $result.failure | Should -BeNullOrEmpty
         Should -Invoke Initialize-ClcDeploymentHost -Times 1 -Exactly -ParameterFilter {
-            $Operation -ceq 'Preview' -and $TargetId -ceq 'example-dev' -and $SiteName -ceq 'Preview Site' -and
+            $Operation -ceq 'Preview' -and $TargetId -ceq ('example-'+$Target.ToLowerInvariant()) -and $SiteName -ceq 'Preview Site' -and
                 -not $ApplicationPoolName -and $HttpsBindings.Count -eq 1 -and $HttpsBindings[0].hostname -ceq 'environment.example.org'
         }
     }
@@ -231,9 +234,17 @@ Describe 'Commissioning workflow output' {
         Should -Invoke Initialize-ClcDeploymentHost -Times 0 -Exactly
     }
 
-    It 'reports the missing account in the selected target environment before Validate' {
-        $env:CLC_RUNTIME_ACCOUNT=$null
-        $result=Invoke-TestHostCommissioning Validate
+    It 'rejects a <Kind> runtime account before <Operation> calls the host' -ForEach @(
+        foreach ($operation in 'Preview','Initialize','Validate') {
+            @{Operation=$operation;Kind='missing';Account=$null}
+            @{Operation=$operation;Kind='empty';Account=''}
+            @{Operation=$operation;Kind='whitespace-only';Account=" `t "}
+        }
+    ) {
+        $env:CLC_RUNTIME_ACCOUNT=$Account
+        (Test-Path Env:CLC_RUNTIME_ACCOUNT) | Should -Be ($null -ne $Account)
+        $result=Invoke-TestHostCommissioning $Operation
+        Should -Invoke Initialize-ClcDeploymentHost -Times 0 -Exactly
         Should -Invoke Test-ClcDeploymentHost -Times 0 -Exactly
         $result.summary | Should -Match 'Clc\.RuntimeIdentity.*Set CLC&#95;RUNTIME&#95;ACCOUNT in the selected target environment\.'
         $result.failure | Should -Match 'Host operation did not complete'
