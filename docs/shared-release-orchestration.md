@@ -20,7 +20,41 @@ The tag selects the channel, which identifies the dedicated server target and th
 
 The hosted routing job verifies the producer and GitHub Actions artifact digest, inspects the package and matches its SHA-256 to the immutable GitHub release asset. The Windows deployment job repeats these checks and invokes Clc.Deployment with the authenticated release digest. Set `CLC_RUNTIME_ACCOUNT` as a target environment variable with the expected pool account name. Keep credentials and application configuration on the host. The checkout on the self-hosted deployment runner contains pinned shared toolkit code. Application build and test execution happens on GitHub-hosted runners.
 
-The consumer owns its initialization workflow. Use a manual dispatch from trusted workflow code, enforce the protected branch and runner access before scheduling a self-hosted job, and supply the application ID, target ID, IIS names and URI explicitly. The follow-up SSRS Web integration owns these inputs, runner routing, toolkit selection, application build/validator and environment configuration. Follow the [GitHub setup](github-setup.md).
+## Commissioning workflow
+
+The commissioning example admits manual dispatches from protected `master` on a GitHub-hosted job. The dedicated Windows job shares the deployment concurrency group, reads consumer configuration from that exact dispatch commit, and invokes the commissioning script from the pinned toolkit checkout. Target selection maps to the same application target, environment and runner labels as release deployment. [Commissioning example](examples/shared-host-commissioning.yml) · [GitHub setup](github-setup.md)
+
+Select Preview, Initialize or Validate. Preview and Initialize take application defaults from `.clc/release.json`. The target environment supplies the account, optional binding list and optional protected credential. Dispatch can override the IIS names or the complete binding list. Validate uses the recorded IIS names, expected account and routed environment. Password access is scoped to the Preview and Initialize step and cleared from that process environment after creating the credential. Summaries show safe findings and remaining actions. [Settings and precedence](contracts.md#consumer-release-configuration-contract-3)
+
+### SSRS Web adoption
+
+Update the three release workflow pins, the commissioning checkout and `orchestration.sharedRevision` together to the reviewed beta.14 commit. In the example's hosted admission step, set `APPLICATION_ID` to `ssrs-web` and `CONSUMER_REPOSITORY` to `clcdpc/ssrs-web`. Use `devRuntimeEnvironment: "Production"` in `.clc/release.json`. Production routing already selects `Production`. Add these commissioning defaults for subscriptions-enabled installations.
+
+```json
+{
+  "commissioning": {
+    "ancmShutdownSeconds": 60,
+    "lockAncmShutdown": true,
+    "poolShutdownSeconds": 90,
+    "poolIdleSeconds": 0,
+    "poolStartMode": "AlwaysRunning",
+    "preloadEnabled": true,
+    "applicationInitializationEnabled": true
+  }
+}
+```
+
+For installations without subscriptions, use the two ANCM settings and select other lifecycle settings as needed. Keep SSRS Web's application-host and Hangfire budgets at 45 and 30 seconds in the app. The published `web.config` must inherit the locked ANCM attribute. Install `Web-AppInit` on hosts that use preload and Application Initialization. In both `ssrs-web-dev` and `ssrs-web-production`, use `CLC_RUNTIME_ACCOUNT=clcdpc\ssrs-web`. Set `CLC_HTTPS_BINDINGS` independently for each target and optionally set the protected `CLC_RUNTIME_PASSWORD` secret. Provision reviewed `Config\application.json` locally, or supply its path to direct PowerShell initialization on a fresh host. SSRS, SQL, Entra, mail, DNS, certificates and application acceptance remain with the consumer and infrastructure owners.
+
+For a fresh target, invoke the installed workflow with the remaining override inputs blank. Use `Production` in place of `DEV` for the Production target.
+
+```powershell
+gh workflow run initialize-deployment.yml --repo clcdpc/ssrs-web --ref master -f target=DEV -f operation=Preview
+gh workflow run initialize-deployment.yml --repo clcdpc/ssrs-web --ref master -f target=DEV -f operation=Initialize
+gh workflow run initialize-deployment.yml --repo clcdpc/ssrs-web --ref master -f target=DEV -f operation=Validate
+```
+
+On the already initialized DEVWEB host, use the new **Validate** operation and its revised ACL policy. Apply any outstanding site-specific policy under the existing IIS maintenance procedure. The current host records, config, keys, logs and operational settings are preserved on a matching Initialize. A selective, previewable configuration operation for managed hosts is a follow-up. [Existing-host procedure](setup-guide.md#existing-managed-hosts)
 
 ## Retrying a tagged workflow
 

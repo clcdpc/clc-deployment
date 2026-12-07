@@ -64,6 +64,20 @@ Describe 'Authenticated consumer runtime configuration and deployment routing' {
     It 'loads the documented example with the Production runtime on DEV' {
         $configuration=Read-ClcConsumerConfiguration (Join-Path $PSScriptRoot '../docs/examples/shared-release.json')
         $configuration.devRuntimeEnvironment | Should -BeExactly 'Production'
+        $configuration.commissioning.ancmShutdownSeconds | Should -Be 60
+        $configuration.commissioning.lockAncmShutdown | Should -BeTrue
+    }
+
+    It 'rejects invalid durable commissioning policy before using the consumer configuration' -ForEach @(
+        @{ settings=@{ poolStartMode='AlwaysRunning'; preloadEnabled='true' } },
+        @{ settings=@{ preloadEnabled=$true } },
+        @{ settings=@{ lockAncmShutdown=$true } },
+        @{ settings=@{ ancmShutdownSeconds=601 } },
+        @{ settings=@{ applicationConfigurationPath='C:\unapproved.json' } }
+    ) {
+        $script:configuration.commissioning=$settings
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($script:configuration | ConvertTo-Json -Depth 6))
+        { Read-ClcConsumerConfiguration -Bytes $bytes } | Should -Throw -ErrorId 'Clc.InvalidContract*'
     }
     It 'routes <Tag> with configured <ConfiguredRuntime> to <Target> using <ExpectedRuntime>' -ForEach @(
         @{Tag='v1.2.3-dev.1';ConfiguredRuntime='Production';Target='ssrs-web-dev';ExpectedRuntime='Production'},

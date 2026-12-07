@@ -1,12 +1,13 @@
 # Windows Server 2022 and IIS acceptance
 
-Actual Windows Server 2022/IIS commissioning and SSRS Web integration and acceptance remain **NOT RUN**. The server and application owners coordinate permission and scope for live checks on an isolated server and application. Capture operating system and Hosting Bundle versions, toolkit version or commit, expected release identities, safe result codes, site and pool state, worker counts, and attempt IDs.
+Live target commissioning and SSRS Web integration and acceptance remain **NOT RUN**. The disposable hosted Windows Server 2022 foundation job exercises native commissioning separately. The server and application owners coordinate live checks on the approved isolated target. Capture operating system and Hosting Bundle versions, toolkit commit, expected release identities, safe result codes, site and pool state, worker counts, and attempt IDs. [Hosted qualification](testing.md)
 
 | Check | Required observation |
 | --- | --- |
 | Initialization Preview | Exact canonical root and IIS settings, with no filesystem or IIS changes |
-| Initialize | One dedicated unbound site reporting Stopped, Unknown or Unavailable. The pool reports Stopped, with zero workers and both auto-start flags disabled. Both deployment records exist. |
-| Manual configuration | Correct expected account, HTTPS certificate, runtime access, external configuration and the configured DEV runtime or fixed Production runtime for the target |
+| Initialize | One dedicated site with the requested bindings and `Stopped`, or an unbound site with the documented state allowance. The pool reports `Stopped`, zero workers and disabled automatic startup on both resources. Both deployment records exist. |
+| Commissioned settings | Verify account and effective worker access, HTTPS registrations and certificates, pool environment, site authentication, ANCM and requested lifecycle policy. Verify that repeated initialization preserves local customizations. |
+| Remaining provisioning | The administrator completes any deferred identity, bindings or configuration and configures external dependencies. |
 | Read-only validation | ReadyForFirstDeployment with the configured site and pool still stopped |
 | First tagged release | Correct source/target, readiness matching release and configuration, Started site and pool, one worker, both auto-start flags enabled |
 | Routine upgrade | Verified prior inventory in the retained backup and intact external configuration, keys and logs |

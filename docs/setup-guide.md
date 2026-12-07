@@ -2,22 +2,55 @@
 
 ## 1. Prepare the server and runner
 
-Use a dedicated Windows Server 2022 x64 IIS server for each target. Install IIS, IIS Management Scripts and Tools, and the x64 .NET 10 Hosting Bundle. Use stable PowerShell 7.6.6 or later within the 7.x major version. Run host commands with an enabled elevated local administrator token. Register the dedicated GitHub Actions runner according to the [GitHub setup](github-setup.md), and select a [trusted toolkit revision](installation.md).
+Use a dedicated Windows Server 2022 x64 IIS server with local IIS configuration for each target. Install IIS, IIS Management Scripts and Tools, and the x64 .NET 10 Hosting Bundle. Install the IIS Application Initialization role service (`Web-AppInit`) if the consumer requests preload or Application Initialization. Run host commands under an elevated local administrator token in stable x64 PowerShell 7.6.6 or later within 7.x. Register the dedicated runner and select a trusted toolkit revision. [GitHub setup](github-setup.md) · [Toolkit acquisition](installation.md) · [Application Initialization role service](https://learn.microsoft.com/en-us/iis/configuration/system.webserver/applicationinitialization/)
 
 ## 2. Preview and initialize
 
-Both IIS names default to the application ID. For SSRS Web on its DEV server, run:
+### Minimal inputs
 
-~~~powershell
-Initialize-ClcDeploymentHost -Operation Preview -ApplicationId ssrs-web -TargetId ssrs-web-dev
-Initialize-ClcDeploymentHost -Operation Initialize -ApplicationId ssrs-web -TargetId ssrs-web-dev
-~~~
+Set `CLC_RUNTIME_ACCOUNT` in the target GitHub environment. Run the consumer commissioning workflow from protected `master`, choose the target and select **Preview**. Use **Initialize** with the same choices after reviewing the plan. The workflow uses `Production` for Production and the consumer's `devRuntimeEnvironment` for DEV. Both IIS names default to the application ID. [Commissioning workflow example](examples/shared-host-commissioning.yml)
+
+For direct administration, supply the environment explicitly. This example uses the SSRS Web DEV settings.
+
+```powershell
+$hostInputs = @{
+    ApplicationId = 'ssrs-web'
+    TargetId = 'ssrs-web-dev'
+    ExpectedRuntimeAccount = 'clcdpc\ssrs-web'
+    RuntimeEnvironment = 'Production'
+    AncmShutdownSeconds = 60
+    LockAncmShutdown = $true
+}
+Initialize-ClcDeploymentHost -Operation Preview @hostInputs
+Initialize-ClcDeploymentHost -Operation Initialize @hostInputs
+```
 
 Use `-SiteName` or `-ApplicationPoolName` independently for a new installation that needs a different name. On an initialized host, omitted names reuse the recorded names and explicit names must match.
 
-Review Preview's planned paths and IIS settings. For a blocked Preview, inspect the reported findings and existing resources. `Clc.ExistingResources` protects a partial scaffold or previous manual installation without a matching completed record. The toolkit requires manual inspection of those resources before commissioning. Completed initialization returns `InitializedNeedsConfiguration`. A matching repeat returns `AlreadyInitialized`.
+Review Preview's planned resources, account and grants, site policy, binding and certificate choices, credential presence and remaining actions. Preview verifies prerequisites without committing IIS changes or testing the password with Windows logon. A successful Initialize returns `InitializedNeedsConfiguration` after verifying the scaffold and publishing both records. A matching repeat returns `AlreadyInitialized` and preserves existing operational configuration. `Clc.ExistingResources` protects partial or unmanaged installations.
 
-The new site has zero bindings and the pool uses an inert `ApplicationPoolIdentity`. Initialization leaves both automatic-start flags disabled. It verifies the dedicated pool is stopped and has zero workers. IIS can report an unbound site as `Unknown` or have no runtime object for it. Initialize accepts this only after verifying the committed site, its single root application and virtual directory, the canonical Application path, and the dedicated pool settings. The initializer sets Integrated pipeline, No Managed Code, x64, one worker, Load User Profile, and disabled overlapping recycling.
+Initialize provisions the grants for a supplied account, pins the requested environment at pool scope, enables site-level Anonymous Authentication using the pool identity, and applies the requested ANCM policy. It sets in-process hosting, Integrated pipeline, No Managed Code, x64, one worker, Load User Profile, profile environment, and disabled overlapping recycling. Both automatic-start flags stay disabled even with AlwaysRunning and preload requested. The pool must report `Stopped` with zero workers. A bound site must report `Stopped`. The narrowly scoped exception for an unbound site's `Unknown` or `Unavailable` state still applies.
+
+### Provision optional inputs in advance
+
+Set these values once per target and use the same Preview and Initialize workflow dispatch. Use the protected environment secret `CLC_RUNTIME_PASSWORD` for the password of `CLC_RUNTIME_ACCOUNT`. Put the binding array in the `CLC_HTTPS_BINDINGS` environment variable. Add shared lifecycle, ANCM and authentication settings under `commissioning` in `.clc/release.json`. [Configuration and precedence](contracts.md#consumer-release-configuration-contract-3)
+
+For direct administration, extend the same PowerShell inputs with a `PSCredential`, one or more existing certificate references, and, if available, a reviewed local UTF-8 configuration file. The two example DNS names must be covered by the selected certificate. A binding may choose a different certificate per hostname.
+
+```powershell
+$hostInputs.RuntimeCredential = Get-Credential -UserName $hostInputs.ExpectedRuntimeAccount
+$hostInputs.HttpsBindings = @(
+    @{ hostname = 'reports.example.org'; certificateThumbprint = $installedThumbprint }
+    @{ hostname = 'reports-alias.example.org'; certificateThumbprint = $installedThumbprint }
+)
+$hostInputs.ApplicationConfigurationPath = $reviewedLocalConfigurationPath
+Initialize-ClcDeploymentHost -Operation Preview @hostInputs
+Initialize-ClcDeploymentHost -Operation Initialize @hostInputs
+```
+
+IIS stores the password through its native encrypted configuration provider. Initialize tests account logon before creating resources. The account must already have the Batch or Service logon right required by the pool. For managed service accounts, configure the identity in IIS using the host's approved procedure. The initializer never starts the worker to check credentials.
+
+The config source is direct-administrator-only. Initialization copies its exact bytes into the protected `Config\application.json` after applying destination ACLs. An existing destination fails publication. The workflow exposes no filesystem path or configuration secret input. File contents, passwords and their raw errors stay off the workflow output.
 
 ### Investigate a blocked Preview
 
@@ -28,13 +61,18 @@ Preview reports the `Clc.*` finding code and a short diagnostic. Workflow summar
 | Native ProgramData or IIS configuration | Compare the `ProgramData` environment value with `[Environment]::GetFolderPath('CommonApplicationData')`. Use Advanced Security Settings in Explorer to check effective access for the elevated operator on ProgramData and the native `System32\inetsrv\config\applicationHost.config`. Initialization preflight checks create-directory and IIS configuration write access even during Preview. |
 | Native IIS management | Check that `System32\inetsrv\Microsoft.Web.Administration.dll` exists under Windows. Run `fsutil.exe hardlink list (Join-Path ([Environment]::SystemDirectory) 'inetsrv\Microsoft.Web.Administration.dll')` to inspect its links locally. For a loader or ServerManager error, use a fresh elevated x64 process and check IIS Management Scripts and Tools and local IIS events. |
 | Hosting runtime | In IIS Manager, inspect the `AspNetCoreModuleV2` global module registration. It must resolve to `IIS\Asp.Net Core Module\V2\aspnetcorev2.dll` under native Program Files. Check its file version and run `& (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'dotnet\dotnet.exe') --list-runtimes` locally for stable `Microsoft.NETCore.App` and `Microsoft.AspNetCore.App` 10.0 versions. |
+| `Clc.RuntimeIdentity`, `Clc.RuntimeCredential` | Verify name resolution, distinct nonadministrator identity, Batch or Service logon right, account status, and the approved password. Check WAS and Security events locally. |
+| `Clc.IisEnvironment`, `Clc.IisPrerequisite` | Check machine and pool default environment selectors, site ANCM variables and application `web.config`. Check that IIS Application Initialization is installed and enabled where requested. |
+| `Clc.HttpsBinding` | Check the exact binding address, hostname, port, SNI and any competing IIS or HTTP.sys registration. Verify the selected local machine certificate, matching SAN, private key, validity and installed server-authentication chain. |
 | Unsafe path or file identity | Check the named resource for an unexpected path spelling, volume mapping, reparse point, file type, link count, or named stream. `Get-Item -LiteralPath $path -Stream *` lists stream names for a file. If the reported identity changed between observation and opening, check for concurrent maintenance and retry after it finishes. Preserve deployment records and existing files. |
 
 Windows can maintain multiple NTFS hard links to one system file, such as a System32 path and its WinSxS component-store path. The toolkit accepts those links at the expected native IIS and Hosting Bundle paths. It accepts existing alternate data streams on those resources, the native ProgramData container and unrelated IIS physical paths. It still checks native path identity and rejects explicit stream-qualified paths. The `clc-<application-id>` directory and its contents remain subject to managed-storage checks, including the stream and file hard-link restrictions. Keep system link listings, IIS events, and configuration inspection on the server. [Filesystem policies](contracts.md#filesystem-policies) · [Microsoft Hosting Bundle documentation](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/iis/hosting-bundle?view=aspnetcore-10.0)
 
 ### Reconcile a failed fresh initialization
 
-Keep the scaffold and local evidence when Initialize fails after creating resources. The toolkit refuses a repeat over a partial or manual installation. On DEVWEB, use a fresh elevated x64 PowerShell session to inspect the failed SSRS Web namespace. Keep the output on the server.
+Keep the scaffold and local evidence when Initialize fails after creating resources. The toolkit refuses a repeat over a partial or manual installation. Check the reported stage, IIS configuration and HTTP.sys bindings, protected directories, any provisioned `application.json`, and both records. Handle the configuration file as sensitive evidence. In a configured attempt, compare the exact site, pool, bindings, certificate references and grants with Preview. Obtain the host owner's approval to reconcile resources individually and preserve any unverified changes. Keep results on the server.
+
+For the earlier unbound SSRS Web pilot scaffold, use the following read-only inspection in a fresh elevated x64 PowerShell session.
 
 ```powershell
 $programData = [Environment]::GetFolderPath('CommonApplicationData')
@@ -76,30 +114,22 @@ foreach ($child in $children) {
 
 ## 3. Configure the stopped site and pool
 
-In IIS Manager, configure the pool with the expected specific, distinct nonadministrator service account. Add one or more HTTPS bindings with explicit DNS hostnames and ports. Select a current hostname-matching certificate with a private key in a local machine store for each. Install the server-authentication chain so local machine trust can validate it offline. Use SNI for distinct names sharing an address and port. Each binding needs a reachable HTTPS listener on an address assigned to this server. Readiness connects directly to that address with the binding hostname for HTTP and TLS, even while public DNS points elsewhere.
+Complete the initializer's remaining actions. Keep the site and pool stopped with automatic startup disabled until first deployment. An administrator still owns Windows prerequisites, installation and renewal of the certificate and chain, DNS, the service account and its rights, the reviewed external configuration and its secrets, existing keys and application dependencies. Entra, SQL, SSRS permissions and mail credentials follow the consumer's runbooks.
 
-Set `ASPNETCORE_ENVIRONMENT` or `DOTNET_ENVIRONMENT` to `Production` on the Production target. On the DEV target, match `devRuntimeEnvironment` in the consumer's `.clc/release.json`. The example uses `Production`, as required for the SSRS Web DEV pilot. Applications that use `Staging` on DEV can select it explicitly. Leave the site and pool stopped with both auto-start flags disabled for the first deployment. [Shared workflow routing](shared-release-orchestration.md)
+| If this input was omitted | Manual alternative |
+| --- | --- |
+| `ExpectedRuntimeAccount` | Grant the expected worker inherited Read and Execute on Application and Config, Modify on Keys and Logs, and keep the protected paths administratively controlled. Check Effective Access and inheritance. |
+| `RuntimeCredential` | Set the dedicated pool to the expected SpecificUser identity in IIS Manager. |
+| `RuntimeEnvironment` | Set one or both of `ASPNETCORE_ENVIRONMENT` and `DOTNET_ENVIRONMENT` on the dedicated pool to the value expected by target routing. Resolve conflicting overrides. |
+| `HttpsBindings` | Assign existing trusted LocalMachine certificates to explicit HTTPS hostnames on the stopped site. Enable SNI for names sharing a listener. Use a local address or wildcard. |
+| `ApplicationConfigurationPath` | Provision `Config\application.json` locally after verifying its inherited ACL. Supply the consumer's configuration and secrets without putting them in the release or managed Application tree. |
+| Optional pool and ANCM settings | Review app-owned hosting and shutdown requirements. For a locked ANCM policy, keep the application's published `web.config` free of a child `shutdownTimeLimit` value. |
 
-The administrator provides the application dependencies and operational settings. The app root is always under the operating system's ProgramData known folder. Assign the following access to the service account SID. Keep Administrators and SYSTEM as the trusted owners of protected paths.
+Use Advanced Security Settings to resolve `Clc.InsufficientRuntimeAccess` and `Clc.KeyStoreAccess` findings. Check effective grants, deny entries and the parent grant's inheritance scope. `Clc.DeploymentTrustBoundary` identifies writes or ownership that would allow changes to protected resources. [Runtime access contract](contracts.md#runtime-access-policy)
 
-| Directory | Purpose | Runtime access |
-| --- | --- | --- |
-| Application | Managed release files | Inherited Read and Execute |
-| Config | External `application.json` and app configuration | Read and Execute |
-| Keys | Persistent Data Protection key ring | Inherited Modify |
-| Logs | Persistent application logs | Inherited Modify |
-| Inbox | Temporary package intake, when used | Exclude write access |
-| Deployment | Local control and retained attempts | Exclude write access |
+### Existing managed hosts
 
-Validation evaluates the configured account with its account groups, the pool SID (`IIS APPPOOL\<pool name>`), the configured Batch or Service logon group, and the `IIS_IUSRS` group IIS adds when `manualGroupMembership` is false. Both allows and denies apply to required reads, log and key access, and prohibited writes. Verify that new Application directories inherit read and execute, including beneath existing directories with custom ACLs. New worker-created files and subdirectories in Logs must inherit Modify. Keep write grants on Keys and Logs limited to Administrators, SYSTEM, the runtime account and applicable Creator Owner entries. Keep deployment storage and retained evidence under administrative control. Provision existing Data Protection material and permissions if the application requires it. Keep configuration and credentials on the server. The application owns their format and the readiness response.
-
-On `Keys`, grant the pool account Modify on **this folder, subfolders and files** for the usual setup. Each existing subdirectory must let the worker list, traverse and create files. The worker writes a new key through the handle returned at creation. The inherited file ACL can be read-only when the parent permits Delete subfolders and files for the rename. Delete on the new file also permits the rename.
-
-Existing administrator-provisioned keys need effective Read. Protected files can grant it directly or through a group, and List folder on the parent supplies Read attributes.
-
-Keep write grants on `Deployment\deployment.lock` limited to Administrators and SYSTEM. The elevated account running the toolkit can also own its existing lock file.
-
-If preflight reports `Clc.KeyStoreAccess`, inspect the named location in Advanced Security Settings. Check the owner, Effective Access for the configured pool account, deny entries and the **Applies to** scope on its parent. Correct the specific entry or inheritance scope and rerun host validation. Keep writable trustees limited to Administrators, SYSTEM, the runtime account and applicable Creator Owner entries. Preserve existing key material.
+Use the new toolkit's **Validate** operation with the expected account and environment. It uses the existing records and the revised access policy. Matching Initialize requests remain read-only. Make any desired IIS or ACL changes under the host's approved maintenance procedure, then validate again. The initializer's new options apply when commissioning a fresh namespace.
 
 ## 4. Validate and deploy
 

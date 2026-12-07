@@ -31,7 +31,7 @@ function Read-ClcConsumerConfiguration {
     try { $c=ConvertFrom-ClcJsonElement $document.RootElement } finally { $document.Dispose() }
     $keys=@('contractVersion','applicationId','repository','integrationBranch','devRuntimeEnvironment','producer','requiredToolkitContractVersion')
     if ($c.Contains('project')) { $keys+='project' }
-    foreach ($optional in @('testProject','orchestration')) { if ($c.Contains($optional)) { $keys+=$optional } }
+    foreach ($optional in @('testProject','orchestration','commissioning')) { if ($c.Contains($optional)) { $keys+=$optional } }
     Assert-ClcObject $c $keys
     Assert-ClcInteger $c.contractVersion 3 3
     Assert-ClcId $c.applicationId; Assert-ClcRepository $c.repository
@@ -53,6 +53,23 @@ function Read-ClcConsumerConfiguration {
     if ($c.Contains('orchestration')) {
         Assert-ClcObject $c.orchestration @('sharedRevision')
         Assert-ClcCommit $c.orchestration.sharedRevision
+    }
+    if ($c.Contains('commissioning')) {
+        $settings=$c.commissioning
+        $allowed=@('anonymousAuthentication','ancmShutdownSeconds','lockAncmShutdown','poolShutdownSeconds','poolIdleSeconds',
+            'poolStartMode','preloadEnabled','applicationInitializationEnabled')
+        Assert-ClcObject $settings @($allowed | Where-Object { $_ -cin $settings.Keys })
+        foreach ($name in @('anonymousAuthentication','lockAncmShutdown','preloadEnabled','applicationInitializationEnabled')) {
+            if ($settings.Contains($name)) { Assert-ClcBoolean $settings[$name] }
+        }
+        if ($settings.Contains('ancmShutdownSeconds')) { Assert-ClcInteger $settings.ancmShutdownSeconds 0 600 }
+        if ($settings.Contains('poolShutdownSeconds')) { Assert-ClcInteger $settings.poolShutdownSeconds 1 3600 }
+        if ($settings.Contains('poolIdleSeconds')) { Assert-ClcInteger $settings.poolIdleSeconds 0 86400 }
+        if ($settings.Contains('poolStartMode')) { Assert-ClcEnum $settings.poolStartMode @('OnDemand','AlwaysRunning') }
+        if (($settings['lockAncmShutdown'] -and -not $settings.Contains('ancmShutdownSeconds')) -or
+            ($settings['preloadEnabled'] -and $settings['poolStartMode'] -cne 'AlwaysRunning')) {
+            Stop-ClcError Clc.InvalidContract 'Commissioning requires a timeout to lock ANCM and AlwaysRunning to enable preload.'
+        }
     }
     return $c
 }

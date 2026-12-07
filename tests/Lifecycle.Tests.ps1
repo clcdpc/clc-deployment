@@ -9,6 +9,16 @@ namespace Clc.Test {
     public sealed class LifecycleApplications : List<Hashtable> {
         public Hashtable this[string path] => Find(app => (string)app["Path"] == path);
     }
+    public sealed class LifecycleBindings : List<Hashtable> {
+        public Hashtable Add(string information, byte[] hash, string store, int flags) {
+            var parts=information.Split(':');
+            var entry=new Hashtable { ["BindingInformation"]=information, ["CertificateHash"]=hash, ["CertificateStoreName"]=store,
+                ["SslFlags"]=flags, ["Protocol"]="https", ["Host"]=parts[2],
+                ["EndPoint"]=new System.Net.IPEndPoint(System.Net.IPAddress.Any,int.Parse(parts[1])) };
+            base.Add(entry);
+            return entry;
+        }
+    }
 }
 '@
     }
@@ -36,9 +46,9 @@ namespace Clc.Test {
         $site | Add-Member ScriptMethod get_State { $this.State }
         $pool | Add-Member ScriptMethod get_State { $this.State }
         $manager=[pscustomobject]@{Sites=@($site);WorkerProcesses=@()}
-        $manager | Add-Member ScriptMethod Dispose {}
+        $manager | Add-Member ScriptMethod Dispose { $global:ClcTestLifecycle.staged=$false }
         $global:ClcTestLifecycle=@{parent=$parent;layout=$layout;init=$init;identity=$identity;manager=$manager;site=$site;pool=$pool;
-            responses=@{};aliasHealthy=$false;created=$false;conflict=$false;stoppedScaffold=$true;environment=$false;unusableWebConfig=$false;acl=$true;health=$true;operations=[Collections.Generic.List[string]]::new()}
+            responses=@{};aliasHealthy=$false;staged=$false;created=$false;conflict=$false;stoppedScaffold=$true;environment=$false;unusableWebConfig=$false;acl=$true;health=$true;operations=[Collections.Generic.List[string]]::new()}
         $manager | Add-Member ScriptMethod CommitChanges { $global:ClcTestLifecycle.created=$true }
         return $global:ClcTestLifecycle
     }
@@ -55,11 +65,21 @@ namespace Clc.Test {
         Mock Get-ClcHostingRuntime -ModuleName Clc.Deployment { 'mock-dotnet' }
         Mock Get-ClcIisResources -ModuleName Clc.Deployment {
             $fixture=$global:ClcTestLifecycle
-            if ($fixture.created) { return @{site=$fixture.site;pool=$fixture.pool} }
+            if ($fixture.staged -or $fixture.created) { return @{site=$fixture.site;pool=$fixture.pool} }
             if ($fixture.conflict) { return @{site=$fixture.site;pool=$null} }
             return @{site=$null;pool=$null}
         }
-        Mock Add-ClcIisResources -ModuleName Clc.Deployment {}
+        Mock Add-ClcIisResources -ModuleName Clc.Deployment { $global:ClcTestLifecycle.staged=$true }
+        Mock Set-ClcIisCommissioning -ModuleName Clc.Deployment {}
+        Mock Assert-ClcIisCommissioning -ModuleName Clc.Deployment {
+            & (Get-Module Clc.Deployment) {
+                param($Observed,$Expected)
+                if ([string]$Observed.pool.ProcessModel.IdentityType -cne $Expected.initialIdentity -or -not (Test-ClcIisPoolSettings $Observed.pool)) {
+                    Stop-ClcError Clc.IisSettings 'Could not verify the new pool settings, site authentication or ASP.NET Core Module policy.'
+                }
+            } $Resources $Plan
+        }
+        Mock Assert-ClcRuntimeIisStorage -ModuleName Clc.Deployment {}
         Mock Assert-ClcIisPhysicalIsolation -ModuleName Clc.Deployment {}
         Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment {
             if ($Account -ieq 'example\probe-service') { return 'S-1-5-21-1-2-3-42' }
@@ -76,7 +96,7 @@ namespace Clc.Test {
             return $fixture.environment
         }
         Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment { @{bytes=[byte[]]@();ownerSid='S-1-5-18';sha256='fixture'} }
-        Mock Get-ClcEffectiveAccess -ModuleName Clc.Deployment { 0 }
+        Mock Get-ClcEffectiveAccess -ModuleName Clc.Deployment { 0x1301bf -band (-bnot 0x000D0040) }
         Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment {}
         Mock Assert-ClcAccess -ModuleName Clc.Deployment {}
         Mock Assert-ClcApplicationAcl -ModuleName Clc.Deployment {}
@@ -218,6 +238,87 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         { Initialize-ClcDeploymentHost -Operation Preview -ApplicationId probe -TargetId probe-dev -ApplicationPoolName 'bad/pool' } | Should -Throw
     }
 
+    It 'plans and provisions external configuration without exposing it or reconfiguring a matching host' {
+        Mock Get-ClcIisWorkerGroups -ModuleName Clc.Deployment { 'S-1-5-82-1-2-3-4-5'; 'S-1-5-3' }
+        $source=Join-Path $fixture.parent 'prepared.json'
+        [IO.File]::WriteAllText($source,'{"credential":"private-configuration-sentinel"}')
+        $options=@{ExpectedRuntimeAccount=$identity.ExpectedRuntimeAccount;RuntimeEnvironment='Production';ApplicationConfigurationPath=$source;
+            AncmShutdownSeconds=60;LockAncmShutdown=$true;PoolShutdownSeconds=90;PoolIdleSeconds=0}
+        $preview=Initialize-ClcDeploymentHost -Operation Preview @initialize @options
+        $preview.status | Should -BeExactly 'Preview'
+        $preview.runtimeAccount | Should -BeExactly $identity.ExpectedRuntimeAccount
+        $preview.runtimeGrants.Logs | Should -BeExactly 'Modify'
+        $preview.runtimeRootAccess | Should -BeExactly 'Traverse'
+        $preview.iis.runtimeEnvironment | Should -BeExactly 'Production'
+        $preview.iis.ancmShutdownSeconds | Should -Be 60
+        $preview.iis.poolIdleSeconds | Should -Be 0
+        $preview.provisionApplicationConfiguration | Should -BeTrue
+        $preview.configurationProvisioned | Should -BeFalse
+        $preview.credentialsSupplied | Should -BeFalse
+        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 0 -Exactly
+        $result=@(Initialize-ClcDeploymentHost -Operation Initialize @initialize @options)
+        $result.Count | Should -Be 1
+        $result[0].configurationProvisioned | Should -BeTrue
+        $result[0].administratorActions -join ' ' | Should -Match 'approved credentials'
+        $result[0].administratorActions -join ' ' | Should -Not -Match 'Grant|runtime environment|application.json'
+        (Get-FileHash -LiteralPath $fixture.layout.config).Hash | Should -BeExactly (Get-FileHash -LiteralPath $source).Hash
+        if ((ConvertTo-Json -InputObject @($preview,$result[0]) -Depth 8).Contains('private-configuration-sentinel')) { throw 'Configuration contents leaked.' }
+        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 2 -Exactly -ParameterFilter { $RuntimeRights -eq 'Modify' -and $InheritRuntimeRights }
+        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 2 -Exactly -ParameterFilter { $RuntimeRights -eq 'ReadAndExecute' -and $InheritRuntimeRights }
+        [IO.File]::WriteAllText($source,'{"changed":true}')
+        $before=Get-TestTreeHashes $fixture.layout.root
+        (Initialize-ClcDeploymentHost -Operation Initialize @initialize @options).status | Should -BeExactly 'AlreadyInitialized'
+        (Get-TestTreeHashes $fixture.layout.root) | Should -BeExactly $before
+    }
+
+    It 'blocks an unresolved account before touching the scaffold' {
+        Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment {
+            & (Get-Module Clc.Deployment) { Stop-ClcError Clc.RuntimeIdentity 'Verify the requested Windows service account.' }
+        }
+        $result=Initialize-ClcDeploymentHost -Operation Preview @initialize -ExpectedRuntimeAccount 'missing\worker'
+        $result.findings.code | Should -BeExactly 'Clc.RuntimeIdentity'
+        { Initialize-ClcDeploymentHost -Operation Initialize @initialize -ExpectedRuntimeAccount 'missing\worker' } |
+            Should -Throw -ErrorId 'Clc.RuntimeIdentity*'
+        Should -Invoke Add-ClcIisResources -ModuleName Clc.Deployment -Times 0 -Exactly
+        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
+
+    It 'requires a positively stopped site for supplied HTTPS when IIS reports <Reported>' -ForEach @(
+        @{ reported='Stopped'; succeeds=$true },@{ reported='Unknown'; succeeds=$false },@{ reported=$null; succeeds=$false }
+    ) {
+        $fixture.site.State=$reported
+        $fixture.site.Bindings=[Clc.Test.LifecycleBindings]::new()
+        Mock Assert-ClcTlsRegistrationAvailable -ModuleName Clc.Deployment {}
+        $bindings=@(@{hostname='unit.invalid';port=8443;certificateThumbprint='7'*40})
+        $preview=Initialize-ClcDeploymentHost -Operation Preview @initialize -HttpsBindings $bindings
+        $preview.status | Should -BeExactly 'Preview'
+        $preview.iis.bindings[0].bindingInformation | Should -BeExactly '*:8443:unit.invalid'
+        $preview.iis.bindings[0].sni | Should -BeTrue
+        $fixture.site.Bindings.Count | Should -Be 0
+        if ($succeeds) {
+            $result=Initialize-ClcDeploymentHost -Operation Initialize @initialize -HttpsBindings $bindings
+            $result.status | Should -BeExactly 'InitializedNeedsConfiguration'
+            $result.iis.siteState | Should -BeExactly 'Stopped'
+            $result.administratorActions -join ' ' | Should -Not -Match 'Configure dedicated HTTPS'
+        } else {
+            { Initialize-ClcDeploymentHost -Operation Initialize @initialize -HttpsBindings $bindings } | Should -Throw -ErrorId 'Clc.IisStateUnknown*'
+            [IO.File]::Exists($fixture.layout.hostRecord) | Should -BeFalse
+            [IO.File]::Exists($fixture.layout.state) | Should -BeFalse
+        }
+    }
+
+    It 'rejects untrusted certificates and competing planned names before mutation' -ForEach @(
+        @{ failTrust=$true; expected='*trusted server certificate*' },@{ failTrust=$false; expected='*duplicate hostname*' }
+    ) {
+        if ($failTrust) { Mock Test-ClcBindingCertificate -ModuleName Clc.Deployment { $false } }
+        $bindings=@(@{hostname='unit.invalid';certificateThumbprint='7'*40})
+        if (-not $failTrust) { $bindings+=@{hostname='UNIT.invalid';certificateThumbprint='8'*40} }
+        $preview=Initialize-ClcDeploymentHost -Operation Preview @initialize -HttpsBindings $bindings
+        $preview.findings.code | Should -BeExactly 'Clc.HttpsBinding'
+        $preview.findings.message | Should -BeLike $expected
+        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
+
     It 'writes both records and repeats idempotently with an unbound <ObservedSiteState> site' -ForEach @(
         @{SiteState='Stopped';ObservedSiteState='Stopped'},
         @{SiteState='Unknown';ObservedSiteState='Unknown'},
@@ -263,7 +364,7 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
     }
 
     It 'rejects <Case> during post-commit initialization and preserves the partial scaffold' -ForEach @(
-        @{Case='a bound unknown site';Code='Clc.IisInitializationFailed';Message='*zero bindings*'},
+        @{Case='a bound unknown site';Code='Clc.IisInitializationFailed';Message='*site binding count*'},
         @{Case='unknown pool';Code='Clc.IisStateUnknown';Message='*pool is stopped*'},
         @{Case='unavailable pool';Code='Clc.IisStateUnknown';Message='*pool is stopped*'},
         @{Case='started site';Code='Clc.IisStateUnknown';Message='*unexpected runtime state*'},
@@ -276,9 +377,9 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         @{Case='unexpected worker';Code='Clc.IisInitializationFailed';Message='*unexpected worker*'},
         @{Case='wrong physical path';Code='Clc.IisConflict';Message='*canonical Application directory*'},
         @{Case='unexpected virtual directory';Code='Clc.IisConflict';Message='*canonical Application directory*'},
-        @{Case='wrong identity';Code='Clc.IisSettings';Message='*ApplicationPoolIdentity*'},
-        @{Case='wrong pool settings';Code='Clc.IisSettings';Message='*dedicated IIS pool settings*'},
-        @{Case='unknown pool settings';Code='Clc.IisSettings';Message='*dedicated IIS pool settings*'},
+        @{Case='wrong identity';Code='Clc.IisSettings';Message='*new pool settings*'},
+        @{Case='wrong pool settings';Code='Clc.IisSettings';Message='*new pool settings*'},
+        @{Case='unknown pool settings';Code='Clc.IisSettings';Message='*new pool settings*'},
         @{Case='failed configuration observation';Code='Clc.IisInitializationFailed';Message='*verify the committed IIS configuration*'}
     ) {
         $fixture.site.State='Unknown'

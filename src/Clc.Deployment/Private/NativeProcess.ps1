@@ -134,6 +134,22 @@ namespace Clc.Host {
         }
 
         private static uint Access(byte[] sd, string sid, bool current, string[] workerGroups) {
+            var descriptor=new RawSecurityDescriptor(sd,0);
+            bool mapped=false;
+            foreach (var ace in descriptor.DiscretionaryAcl) {
+                if (!(ace is CommonAce rule) || (rule.AccessMask & unchecked((int)0xf0000000))==0) continue;
+                int rights=rule.AccessMask & 0x0fffffff;
+                if ((rule.AccessMask & unchecked((int)0x80000000))!=0) rights|=0x120089;
+                if ((rule.AccessMask & 0x40000000)!=0) rights|=0x120116;
+                if ((rule.AccessMask & 0x20000000)!=0) rights|=0x1200a0;
+                if ((rule.AccessMask & 0x10000000)!=0) rights|=0x1f01ff;
+                rule.AccessMask=rights;
+                mapped=true;
+            }
+            if (mapped) {
+                sd=new byte[descriptor.BinaryLength];
+                descriptor.GetBinaryForm(sd,0);
+            }
             IntPtr rm=IntPtr.Zero, context=IntPtr.Zero, granted=IntPtr.Zero, error=IntPtr.Zero;
             using (var identity=WindowsIdentity.GetCurrent()) {
                 try {

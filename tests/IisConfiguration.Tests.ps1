@@ -52,6 +52,8 @@ namespace Clc.Test {
         public void Stop() { StopCalls++; }
     }
     public sealed class ProcessModel {
+        private readonly Dictionary<string,object> fields = new();
+        public object this[string key] {get => fields[key];set => fields[key]=value;}
         public int MaxProcesses {get;set;} = 3;
         public bool LoadUserProfile {get;set;}
         public string IdentityType {get;set;} = "LocalSystem";
@@ -102,12 +104,14 @@ Describe 'IIS scaffold configuration construction' {
         $app=$site.GetCollection()[0]
         $app['path'] | Should -Be '/'
         $app['applicationPool'] | Should -Be 'Probe.Dev'
+        $app['serviceAutoStartEnabled'] | Should -BeFalse
         $root=$app.GetCollection()[0]
         $root['path'] | Should -Be '/'
         $root['physicalPath'] | Should -BeExactly $target.applicationRoot
         $pool=$manager.ApplicationPools['Probe.Dev']
         $pool.AutoStart | Should -BeFalse
         $pool.ProcessModel.IdentityType | Should -Be 'ApplicationPoolIdentity'
+        $pool.ProcessModel['setProfileEnvironment'] | Should -BeTrue
         (Invoke-TestPrivate Test-ClcIisPoolSettings @($pool)) | Should -BeTrue
         $manager.Sites[0].Name | Should -Be 'Unrelated site'
         $manager.ApplicationPools['Unrelated.Pool'].AutoStart | Should -BeTrue
@@ -207,6 +211,7 @@ Describe 'IIS physical isolation during public Preview' {
         Mock Assert-ClcInitializationAccess -ModuleName Clc.Deployment {}
         Mock Open-ClcIis -ModuleName Clc.Deployment { $manager }
         Mock Get-ClcHostingRuntime -ModuleName Clc.Deployment { 'mock-dotnet' }
+        Mock Set-ClcIisCommissioning -ModuleName Clc.Deployment {}
     }
     AfterEach { Remove-TestWorkspace $workspace }
 

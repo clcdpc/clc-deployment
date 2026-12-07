@@ -88,6 +88,17 @@ jobs:
         run: |
           & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tests/Test-ConventionalPackage.ps1 -DotnetPath $env:CLC_PINNED_DOTNET -Work (Join-Path $env:CLC_HOSTED_SCRATCH 'conventional')
           if ($LASTEXITCODE -ne 0) { throw 'Application package qualification failed' }
+      - name: Provision IIS qualification prerequisites on the disposable runner
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_ACTIONS -cne 'true') {
+            throw 'IIS qualification requires a disposable GitHub-hosted runner.'
+          }
+          if (-not (Get-WindowsFeature Web-AppInit).Installed) {
+            $feature = Install-WindowsFeature Web-AppInit
+            if (-not $feature.Success -or $feature.RestartNeeded -ne 'No') { throw 'IIS Application Initialization is unavailable.' }
+          }
       - name: Install the verified .NET 10 Hosting Bundle for native IIS qualification
         shell: pwsh
         run: |

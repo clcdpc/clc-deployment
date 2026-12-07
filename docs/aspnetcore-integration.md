@@ -4,6 +4,8 @@
 
 The consuming application still owns external configuration loading and semantics, configuration revisions, key-store compatibility and validation, database compatibility, required startup checks, and all business services. The package does not load application configuration, create or protect keys, probe remote services, or alter the PowerShell module's IIS, backup, or recovery behavior.
 
+The deployment runner executes the validator elevated. Treat the worker-writable key ring as untrusted application data. Limit elevated validation of key files to bounded, read-only checks that avoid activating types or loading executable content from those files.
+
 ## Application integration
 
 Supply exactly one value for each of the four `Clc.*` release identity fields. Unrelated assembly metadata keys may repeat. Use the consuming assembly explicitly in both early validation and normal startup:

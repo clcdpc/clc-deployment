@@ -14,7 +14,7 @@ Use status checks and branch protections on master. Stable production releases r
 
 ## 4. Create deployment environments
 
-Create separate DEV and Production environments. Set the nonsecret `CLC_RUNTIME_ACCOUNT` variable to each target's expected IIS account name. Configure the environments to let eligible tagged releases deploy unattended.
+Create separate DEV and Production environments. Set the nonsecret `CLC_RUNTIME_ACCOUNT` variable to each target's expected IIS account name. For automated HTTPS, set `CLC_HTTPS_BINDINGS` to the target's binding JSON array, including the thumbprint of an installed certificate for each hostname. For automated SpecificUser commissioning, place the matching password in the protected environment secret `CLC_RUNTIME_PASSWORD`. Keep secret access limited to trusted workflows and eligible targets. Configure the environments to allow eligible tagged releases to deploy unattended. [Commissioning options](contracts.md#consumer-release-configuration-contract-3)
 
 ## 5. Register deployment runners
 
@@ -22,6 +22,6 @@ Use separate dedicated Windows servers and runner labels for DEV and Production.
 
 ## 6. Configure the release workflow
 
-Use the [shared release chain](shared-release-orchestration.md) and minimal workflow token permissions. For manual initialization, enforce the trusted protected branch before scheduling the Windows job. GitHub dispatch allows ref selection.
+Copy the commissioning example to `.github/workflows/initialize-deployment.yml`. Set the expected repository and application identity in the hosted admission step and pin the toolkit checkout to the reviewed shared revision. The job admits the protected `master` workflow before scheduling the self-hosted runner and uses the same target concurrency group as deployment. Routine dispatch uses just the target and operation. [Shared release chain](shared-release-orchestration.md) · [Commissioning workflow example](examples/shared-host-commissioning.yml)
 
 The optional diagnostic reports GitHub settings. The server and application owners coordinate permission and scope for live IIS acceptance on an isolated target. [GitHub setup diagnostic](github-setup-check.md) · [IIS acceptance](iis-verification.md)

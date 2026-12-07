@@ -87,8 +87,16 @@ function Open-ClcIis {
             -not $type.Assembly.Location.Equals($path,[StringComparison]::OrdinalIgnoreCase)) {
             Stop-ClcError Clc.IisUnavailable 'The IIS ServerManager type has an unexpected assembly identity or location. Use a fresh x64 PowerShell process.'
         }
-        try { return [Activator]::CreateInstance($type) }
+        try { $manager=[Activator]::CreateInstance($type) }
         catch { Stop-ClcError Clc.IisUnavailable 'Could not initialize IIS ServerManager. Check local IIS configuration access and IIS diagnostics.' }
+        try {
+            $redirection=$manager.GetRedirectionConfiguration().GetSection('configurationRedirection')
+            if ($redirection['enabled'] -ne $false) { throw 'Shared IIS configuration.' }
+            return $manager
+        } catch {
+            $manager.Dispose()
+            Stop-ClcError Clc.IisSettings 'Use verifiable local IIS configuration on the dedicated host. Check IIS Shared Configuration.'
+        }
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 
@@ -134,8 +142,12 @@ function Test-ClcIisPoolSettings {
 }
 
 function Get-ClcIisWorkerGroups {
-    param($Pool)
-    $poolSid=Resolve-ClcRuntimeSid ('IIS APPPOOL\'+$Pool.Name)
+    param($Pool,[switch] $Prospective)
+    $poolSid=if ($Prospective) {
+        # IIS virtual account SIDs use the five DWORDs of the uppercase UTF-16 pool name hash.
+        $digest=[Security.Cryptography.SHA1]::HashData([Text.Encoding]::Unicode.GetBytes($Pool.Name.ToUpperInvariant()))
+        'S-1-5-82-'+ ((0..4 | ForEach-Object { [BitConverter]::ToUInt32($digest,4*$_) }) -join '-')
+    } else { Resolve-ClcRuntimeSid ('IIS APPPOOL\'+$Pool.Name) }
     $manual=$Pool.ProcessModel['manualGroupMembership']
     if ($poolSid -notlike 'S-1-5-82-*' -or $manual -isnot [bool]) {
         Stop-ClcError Clc.RuntimeIdentity 'Verify the IIS pool identity and its manualGroupMembership setting.'
@@ -163,6 +175,7 @@ function Add-ClcIisResources {
     $pool.Enable32BitAppOnWin64=$false
     $pool.ProcessModel.MaxProcesses=1
     $pool.ProcessModel.LoadUserProfile=$true
+    $pool.ProcessModel['setProfileEnvironment']=$true
     $pool.ProcessModel.IdentityType='ApplicationPoolIdentity'
     $pool.Recycling.DisallowOverlappingRotation=$true
 
@@ -183,6 +196,7 @@ function Add-ClcIisResources {
     $app=$apps.CreateElement('application')
     $app['path']='/'
     $app['applicationPool']=$Target.applicationPoolName
+    $app['serviceAutoStartEnabled']=$false
     $directories=$app.GetCollection()
     $directory=$directories.CreateElement('virtualDirectory')
     $directory['path']='/'
@@ -292,7 +306,7 @@ function Get-ClcLocalUnicastAddresses {
 }
 
 function Get-ClcIisBindingSnapshot {
-    param($Manager,$Site)
+    param($Manager,$Site,[switch] $Planning)
     $count=$Site.Bindings.Count
     $endpoints=[Collections.Generic.SortedDictionary[string,ipaddress[]]]::new([StringComparer]::Ordinal)
     $result=@{configured=$count;valid=0;endpoints=$endpoints;signature='';findings=@()}
@@ -335,7 +349,9 @@ function Get-ClcIisBindingSnapshot {
         # Keep hostname/port routes unique even across disjoint addresses.
         # On overlapping listeners require distinct SNI names for TLS isolation.
         $inspected=0
-        foreach ($other in $Manager.Sites) {
+        $sites=@($Manager.Sites)
+        if ($Planning) { $sites+=@($Site) }
+        foreach ($other in $sites) {
             Assert-ClcDeadline $clock 30
             foreach ($binding in $other.Bindings) {
                 if (++$inspected -gt 4096) { throw 'Binding inspection limit.' }
@@ -434,24 +450,35 @@ function Wait-ClcIisState {
 
 
 function Test-ClcIisEnvironment {
-    param($Manager,$Resources,[string] $Environment,[switch] $SkipApplicationConfiguration)
+    param($Manager,$Resources,[string] $Environment,[switch] $SkipApplicationConfiguration,[switch] $AllowUnset,
+        [switch] $InspectSiteConfiguration)
     $seen=0
     $values=[Collections.Generic.List[object]]::new()
     $machine=[Environment]::GetEnvironmentVariables('Machine')
     foreach ($key in $machine.Keys) {
         if ($key -imatch '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)') { $values.Add(@{name=$key;value=$machine[$key]}) }
     }
-    foreach ($element in $Resources.pool.GetCollection('environmentVariables')) {
-        $values.Add(@{name=$element['name'];value=$element['value']})
+    $pools=@($Resources.pool)
+    if ($Manager.PSObject.Properties['ApplicationPoolDefaults']) { $pools+=@($Manager.ApplicationPoolDefaults) }
+    foreach ($pool in $pools) {
+        foreach ($element in $pool.GetCollection('environmentVariables')) {
+            $values.Add(@{name=$element['name'];value=$element['value']})
+        }
     }
     # Observe effective application-level selectors only once a web.config exists.
     $root=$Resources.site.Applications['/'].VirtualDirectories['/'].PhysicalPath
     $webConfig=Join-Path $root 'web.config'
-    if (-not $SkipApplicationConfiguration -and (Test-ClcStorageEntry $webConfig)) {
-        Assert-ClcStoragePath $webConfig
-        $config=$Manager.GetWebConfiguration($Resources.site.Name)
-        $ancm=$config.GetSection('system.webServer/aspNetCore')
-        if ($ancm['hostingModel'].ToString() -ine 'inprocess') { return $false }
+    if (-not $SkipApplicationConfiguration) {
+        $ancm=$null
+        if (Test-ClcStorageEntry $webConfig) {
+            Assert-ClcStoragePath $webConfig
+            $ancm=$Manager.GetWebConfiguration($Resources.site.Name).GetSection('system.webServer/aspNetCore')
+            if ($ancm['hostingModel'].ToString() -ine 'inprocess') { return $false }
+        } elseif ($InspectSiteConfiguration) {
+            $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Resources.site.Name)
+        }
+    }
+    if (-not $SkipApplicationConfiguration -and $null -ne $ancm) {
         foreach ($element in $ancm.GetCollection('environmentVariables')) {
             $values.Add(@{name=$element['name'];value=$element['value']})
         }
@@ -462,5 +489,5 @@ function Test-ClcIisEnvironment {
             if ($entry.value -cne $Environment) { return $false }
         } elseif ($entry.name -imatch '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)') { return $false }
     }
-    return $seen -gt 0 -or $Environment -ceq 'Production'
+    return $seen -gt 0 -or $AllowUnset -or $Environment -ceq 'Production'
 }
