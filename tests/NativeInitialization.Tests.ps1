@@ -52,8 +52,7 @@ namespace Clc.Test {
             ($null -eq $resources.site) | Should -BeTrue
             ($null -eq $resources.pool) | Should -BeTrue
             $locations=@($manager.GetApplicationHostConfiguration().GetLocationPaths())
-            if ($RetainedLocation) { $locations | Should -Contain $Target.SiteName }
-            else { $locations | Should -Not -Contain $Target.SiteName }
+            ($locations -icontains $Target.SiteName) | Should -Be ([bool]$RetainedLocation)
         } finally { $manager.Dispose() }
     }
 
@@ -105,8 +104,7 @@ namespace Clc.Test {
         }
     }
 
-    function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),
-        [string] $ConfigHash,[switch] $RetainLocation) {
+    function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),[string] $ConfigHash) {
         if ($Nonce -cnotmatch '^[a-f0-9]{32}$' -or $Target.ApplicationId -cne "iis-ci-$Nonce" -or
             $Target.TargetId -cne "dev-ci-$Nonce" -or $Target.SiteName -cne "site-ci-$Nonce" -or
             $Target.ApplicationPoolName -cne "pool-ci-$Nonce") { throw 'IIS qualification cleanup could not confirm the generated identifiers.' }
@@ -175,7 +173,7 @@ namespace Clc.Test {
                 foreach ($binding in @($site.Bindings)) { $null=$site.Bindings.Remove($binding) }
                 $null=$manager.Sites.Remove($site)
                 $null=$manager.ApplicationPools.Remove($pool)
-                if (-not $RetainLocation) { $manager.GetApplicationHostConfiguration().RemoveLocationPath($Target.SiteName) }
+                $manager.GetApplicationHostConfiguration().RemoveLocationPath($Target.SiteName)
                 $manager.CommitChanges()
             }
             foreach ($file in $files) { [IO.File]::Delete($file) }
@@ -280,35 +278,6 @@ Describe 'Public native IIS initialization' {
                     HttpsBindings=$httpsBindings }
             }
             $configPath=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
-            if (-not $Configured) {
-                $manager=Invoke-TestPrivate Open-ClcIis
-                try {
-                    # IIS only stages a site-specific section for a registered or staged site.
-                    $null=Invoke-TestPrivate Add-ClcIisResources @($manager,$target)
-                    $section=$manager.GetApplicationHostConfiguration().GetSection('system.webServer/security/authentication/anonymousAuthentication',$inputs.SiteName)
-                    $section['enabled']=-not [bool]$section['enabled']
-                    $manager.CommitChanges()
-                } finally { $manager.Dispose() }
-                Remove-NativeProbe $target $nonce $layout.root -RetainLocation
-                $retainedHash=(Get-FileHash -LiteralPath $configPath).Hash
-                try {
-                    Assert-NativeProbeAbsent $layout $target -RetainedLocation
-                    $blocked=Initialize-ClcDeploymentHost -Operation Preview @inputs
-                    $blocked.status | Should -BeExactly 'Blocked'
-                    $blocked.findings.code | Should -BeExactly 'Clc.ExistingResources'
-                    { Initialize-ClcDeploymentHost -Operation Initialize @inputs } | Should -Throw -ErrorId 'Clc.ExistingResources*'
-                } finally {
-                    Assert-NativeProbeAbsent $layout $target -RetainedLocation
-                    (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $retainedHash
-                    $manager=Invoke-TestPrivate Open-ClcIis
-                    try {
-                        $manager.GetApplicationHostConfiguration().RemoveLocationPath($inputs.SiteName)
-                        $manager.CommitChanges()
-                    } finally { $manager.Dispose() }
-                }
-                Assert-NativeProbeAbsent $layout $target
-                Write-Information 'Native retained IIS location blocked Preview and Initialize with unchanged IIS configuration and no scaffold.' -InformationAction Continue
-            }
             $before=(Get-FileHash -LiteralPath $configPath).Hash
             $preview=@(Initialize-ClcDeploymentHost -Operation Preview @inputs @settings)
             $preview.Count | Should -Be 1
@@ -454,5 +423,42 @@ Describe 'Public native IIS initialization' {
             }
             Write-Information 'Native IIS qualification cleanup verified the test site, pool, namespace and HTTP.sys registrations are absent.' -InformationAction Continue
         }
+    }
+
+    It 'blocks an orphan location observed by the native IIS API in an isolated configuration copy' {
+        if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'Native IIS qualification requires the designated disposable GitHub-hosted runner.'
+        }
+        Invoke-TestPrivate Assert-ClcPlatform
+        $nonce=[guid]::NewGuid().ToString('N')
+        $target=@{ApplicationId="location-ci-$nonce";TargetId="location-ci-$nonce";
+            SiteName="orphan-ci-$nonce";ApplicationPoolName="orphan-ci-$nonce"}
+        $layout=Invoke-TestPrivate Get-ClcHostLayout @($target.ApplicationId)
+        Assert-NativeProbeAbsent $layout $target
+
+        # The native site removal API also removes its location. Model a retained entry in scratch.
+        $nativePath=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
+        $nativeHash=(Get-FileHash -LiteralPath $nativePath).Hash
+        $copyPath=Join-Path $TestDrive 'applicationHost.config'
+        $document=[xml]::new()
+        $document.XmlResolver=$null
+        $document.Load($nativePath)
+        $location=$document.CreateElement('location')
+        $location.SetAttribute('path',$target.SiteName)
+        $location.InnerXml='<system.webServer><security><authentication><anonymousAuthentication enabled="false" /></authentication></security></system.webServer>'
+        $null=$document.DocumentElement.AppendChild($location)
+        $document.Save($copyPath)
+        $copyHash=(Get-FileHash -LiteralPath $copyPath).Hash
+        Mock Open-ClcIis -ModuleName Clc.Deployment { [Microsoft.Web.Administration.ServerManager]::new($copyPath) }
+
+        Assert-NativeProbeAbsent $layout $target -RetainedLocation
+        $blocked=Initialize-ClcDeploymentHost -Operation Preview @target
+        $blocked.status | Should -BeExactly 'Blocked' -Because ($blocked.findings.message -join ' ')
+        $blocked.findings.code | Should -BeExactly 'Clc.ExistingResources'
+        { Initialize-ClcDeploymentHost -Operation Initialize @target } | Should -Throw -ErrorId 'Clc.ExistingResources*'
+        Assert-NativeProbeAbsent $layout $target -RetainedLocation
+        (Get-FileHash -LiteralPath $copyPath).Hash | Should -BeExactly $copyHash
+        (Get-FileHash -LiteralPath $nativePath).Hash | Should -BeExactly $nativeHash
+        Write-Information 'Native retained IIS location blocked Preview and Initialize with unchanged IIS configuration and no scaffold.' -InformationAction Continue
     }
 }
