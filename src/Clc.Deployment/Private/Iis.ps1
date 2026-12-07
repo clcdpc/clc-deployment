@@ -179,31 +179,23 @@ function Add-ClcIisResources {
     $pool.ProcessModel.IdentityType='ApplicationPoolIdentity'
     $pool.Recycling.DisallowOverlappingRotation=$true
 
-    # The IIS site schema allows an omitted bindings collection. The typed
-    # Add overloads require a binding, so add the site configuration element.
+    # Create the typed configuration element without the binding required by the string Add overloads.
     $id=1L
     $used=[Collections.Generic.HashSet[long]]::new()
     foreach ($existing in $Manager.Sites) { $null=$used.Add([long]$existing.Id) }
     while ($used.Contains($id)) { $id++ }
-    $sites=$Manager.GetApplicationHostConfiguration().GetSection('system.applicationHost/sites').GetCollection()
+    $sites=$Manager.Sites
     $site=$sites.CreateElement('site')
-    $site['name']=$Target.siteName
-    $site['id']=$id
-    $site['serverAutoStart']=$false
+    $site.Name=$Target.siteName
+    $site.Id=$id
+    $site.ServerAutoStart=$false
     # Clear inherited siteDefaults bindings before this element is committed.
     $site.GetCollection('bindings').Clear()
-    $apps=$site.GetCollection()
-    $app=$apps.CreateElement('application')
-    $app['path']='/'
-    $app['applicationPool']=$Target.applicationPoolName
+    $app=$site.Applications.Add('/',$Target.applicationRoot)
+    $app.ApplicationPoolName=$Target.applicationPoolName
     $app['serviceAutoStartEnabled']=$false
-    $directories=$app.GetCollection()
-    $directory=$directories.CreateElement('virtualDirectory')
-    $directory['path']='/'
-    $directory['physicalPath']=$Target.applicationRoot
-    $null=$directories.Add($directory)
-    $null=$apps.Add($app)
     $null=$sites.Add($site)
+    return @{site=$site;pool=$pool}
 }
 function Get-ClcIisRuntimeState {
     param($Resource,[ValidateSet('site','pool')][string] $Kind,[switch] $UnboundInitialization)
@@ -343,7 +335,7 @@ function Get-ClcIisBindingSnapshot {
                 $valid=$false
                 $null=$messages.Add('Configure each binding with an active local unicast address or a wildcard with a local address in its family.')
             }
-            $signature="$uri|$address|$allUnassigned|$([int]$binding.SslFlags)|$($binding.CertificateStoreName)|$thumbprint"
+            $signature="$uri|$address|$allUnassigned|$([int]$binding.SslFlags)|$(([string]$binding.CertificateStoreName).ToUpperInvariant())|$thumbprint"
             $entries.Add(@{name=$name;port=$port;address=$address;local=$addresses;sni=([int]$binding.SslFlags -eq 1);uri=$uri;signature=$signature;valid=$valid})
         }
         # Keep hostname/port routes unique even across disjoint addresses.
@@ -451,7 +443,7 @@ function Wait-ClcIisState {
 
 function Test-ClcIisEnvironment {
     param($Manager,$Resources,[string] $Environment,[switch] $SkipApplicationConfiguration,[switch] $AllowUnset,
-        [switch] $InspectSiteConfiguration)
+        [switch] $InspectSiteConfiguration,[string] $RuntimeSid,[string[]] $WorkerGroups=@())
     $seen=0
     $values=[Collections.Generic.List[object]]::new()
     $machine=[Environment]::GetEnvironmentVariables('Machine')
@@ -472,6 +464,7 @@ function Test-ClcIisEnvironment {
         $ancm=$null
         if (Test-ClcStorageEntry $webConfig) {
             Assert-ClcStoragePath $webConfig
+            $null=Assert-ClcAccess $webConfig $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups
             $ancm=$Manager.GetWebConfiguration($Resources.site.Name).GetSection('system.webServer/aspNetCore')
             if ($ancm['hostingModel'].ToString() -ine 'inprocess') { return $false }
         } elseif ($InspectSiteConfiguration) {

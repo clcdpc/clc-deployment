@@ -426,7 +426,8 @@ function Open-ClcHostContext {
             }
         }
 
-        if (-not (Test-ClcIisEnvironment $manager $resources $RuntimeEnvironment -SkipApplicationConfiguration:$Recovery -InspectSiteConfiguration)) {
+        if (-not (Test-ClcIisEnvironment $manager $resources $RuntimeEnvironment -SkipApplicationConfiguration:($Recovery -or -not $sid) `
+                -InspectSiteConfiguration -RuntimeSid $sid -WorkerGroups $workerGroups)) {
             $findings.Add(@{code='Clc.IisEnvironment';message='Set the expected ASP.NET Core environment on the dedicated pool. Remove conflicting .NET environment overrides.'})
         }
         $iis=Get-ClcIisState $manager $resources

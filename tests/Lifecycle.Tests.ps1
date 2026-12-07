@@ -69,7 +69,10 @@ namespace Clc.Test {
             if ($fixture.conflict) { return @{site=$fixture.site;pool=$null} }
             return @{site=$null;pool=$null}
         }
-        Mock Add-ClcIisResources -ModuleName Clc.Deployment { $global:ClcTestLifecycle.staged=$true }
+        Mock Add-ClcIisResources -ModuleName Clc.Deployment {
+            $global:ClcTestLifecycle.staged=$true
+            return @{site=$global:ClcTestLifecycle.site;pool=$global:ClcTestLifecycle.pool}
+        }
         Mock Set-ClcIisCommissioning -ModuleName Clc.Deployment {}
         Mock Assert-ClcIisCommissioning -ModuleName Clc.Deployment {
             & (Get-Module Clc.Deployment) {

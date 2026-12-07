@@ -265,7 +265,8 @@ Describe 'Public native IIS initialization' {
             if ($Configured) {
                 $invalid=$settings.Clone()
                 $sentinel='fixture-invalid-credential-sentinel-56!'
-                $invalidPassword=ConvertTo-SecureString -String $sentinel -AsPlainText -Force
+                $invalidPassword=[Security.SecureString]::new()
+                foreach ($character in $sentinel.ToCharArray()) { $invalidPassword.AppendChar($character) }
                 try {
                     $invalid.RuntimeCredential=[pscredential]::new($account,$invalidPassword)
                     $failure=$null

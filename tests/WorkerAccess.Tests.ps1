@@ -30,7 +30,9 @@ Describe 'Runtime filesystem policy with Windows Authz and modeled IIS worker gr
         { Invoke-TestPrivate Assert-ClcRuntimeAccess @('Config',$sid,'Read',$batch) } | Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*'
     }
     It 'rejects a worker-group writer on <Path>' -ForEach @(
-        @{Path='Config';Role='Read'},@{Path='Deployment';Role='Protected'},@{Path='attempt.json';Role='Protected'}
+        @{Path='Application';Role='Read'},@{Path='Config';Role='Read'},@{Path='Inbox';Role='Protected'},
+        @{Path='Deployment';Role='Protected'},@{Path='attempt.json';Role='Protected'},@{Path='stage';Role='Protected'},
+        @{Path='backup';Role='Protected'}
     ) {
         $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;;0x1200a9;;;$sid)(A;;0x1301bf;;;$pool)"
         { Invoke-TestPrivate Assert-ClcRuntimeAccess @($Path,$sid,$Role,$batch) } | Should -Throw -ErrorId 'Clc.DeploymentTrustBoundary*'

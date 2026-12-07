@@ -18,7 +18,8 @@ namespace Clc.Commissioning {
             try {
                 if (!LogonUser(user,domain,secret,logonType,0,out var token)) return false;
                 using (token)
-                using (var identity=new WindowsIdentity(token.DangerousGetHandle())) return identity.User.Value==sid;
+                using (var identity=new WindowsIdentity(token.DangerousGetHandle()))
+                    return identity.User.Value==sid && !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
             } finally { Marshal.ZeroFreeGlobalAllocUnicode(secret); }
         }
 
@@ -146,8 +147,8 @@ function Set-ClcIisCommissioning {
     $hostConfig=$Manager.GetApplicationHostConfiguration()
     $site=$Resources.site
     $pool=$Resources.pool
-    $app=$site.Applications['/']
     try {
+        $app=$site.Applications['/']
         $pool.StartMode=$Plan.poolStartMode
         $app['preloadEnabled']=$Plan.preloadEnabled
         if ($null -ne $Plan.poolShutdownSeconds) { $pool.ProcessModel.ShutdownTimeLimit=[TimeSpan]::FromSeconds($Plan.poolShutdownSeconds) }
@@ -165,7 +166,10 @@ function Set-ClcIisCommissioning {
                 if ($locks -inotcontains 'shutdownTimeLimit') { $ancm.SetMetadata('lockAttributes',(($locks+@('shutdownTimeLimit')) -join ',')) }
             }
         }
-    } catch { Stop-ClcError Clc.IisSettings 'Could not prepare the pool, site authentication or ASP.NET Core Module policy. Check IIS feature registration and site configuration locks.' }
+    } catch {
+        $cause=$_.Exception.GetBaseException()
+        Stop-ClcError Clc.IisSettings ('Could not prepare the pool, site authentication or ASP.NET Core Module policy (0x{0:X8}). Check IIS feature registration and site configuration locks.' -f $cause.HResult)
+    }
     if ($Plan.preloadEnabled -or $null -ne $Plan.applicationInitializationEnabled) {
         try {
             $modules=$hostConfig.GetSection('system.webServer/modules',$site.Name).GetCollection()

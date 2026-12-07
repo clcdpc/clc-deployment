@@ -158,8 +158,14 @@ namespace Clc.Host {
                         if (identity.User.Value!=sid || !AuthzInitializeContextFromToken(0,identity.Token,rm,IntPtr.Zero,new Luid(),IntPtr.Zero,out context)) throw Failure();
                     } else {
                         var user=new SecurityIdentifier(sid); byte[] data=new byte[user.BinaryLength]; user.GetBinaryForm(data,0);
-                        // Require S4U group evidence. Never silently omit groups or downgrade to SID-only.
-                        if (!AuthzInitializeContextFromSid(4,data,rm,IntPtr.Zero,new Luid(),IntPtr.Zero,out context)) throw Failure();
+                        // A local SAM account can use Authz's account group lookup on workgroup hosts without S4U.
+                        // Require S4U for other identities and never request a SID-only context.
+                        uint flags=4;
+                        try {
+                            var name=user.Translate(typeof(NTAccount)).Value;
+                            if (name.StartsWith(Environment.MachineName+"\\",StringComparison.OrdinalIgnoreCase)) flags=0;
+                        } catch (IdentityNotMappedException) { }
+                        if (!AuthzInitializeContextFromSid(flags,data,rm,IntPtr.Zero,new Luid(),IntPtr.Zero,out context)) throw Failure();
                     }
                     if (workerGroups.Length != 0) {
                         // Discard membership specific to the observation logon. IIS uses Batch or Service.

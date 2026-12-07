@@ -28,7 +28,8 @@ function Assert-ClcEffectContext {
             (Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne $Context.runtimeSid -or
             ((Get-ClcIisWorkerGroups $resources.pool) -join ',') -cne ($Context.workerGroups -join ',') -or
             $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature -or
-            -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig -InspectSiteConfiguration)) {
+            -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig `
+                -InspectSiteConfiguration -RuntimeSid $Context.runtimeSid -WorkerGroups $Context.workerGroups)) {
             Stop-ClcError Clc.IisSettings 'The site, pool, worker identity or group settings, or HTTPS binding changed during deployment.'
         }
     } finally { $manager.Dispose() }

@@ -111,8 +111,12 @@ function Initialize-ClcDeploymentHost {
         }
 
         # Preview uses the same in-memory configuration, without a password write or TLS registration.
-        Add-ClcIisResources $manager $target
-        $resources=Get-ClcIisResources $manager $target
+        try { $resources=Add-ClcIisResources $manager $target }
+        catch {
+            if ($_.FullyQualifiedErrorId -like 'Clc.*') { throw }
+            $cause=$_.Exception.GetBaseException()
+            Stop-ClcError Clc.IisSettings ('Could not stage the dedicated IIS site and pool (0x{0:X8}). Check native IIS diagnostics.' -f $cause.HResult)
+        }
         $result.planned=@($layout.root)+@($script:ClcHostDirectories | ForEach-Object { Join-Path $layout.root $_ })+
             @($layout.state,$layout.hostRecord,('IIS site '+$SiteName),('IIS pool '+$ApplicationPoolName))
         if ($null -ne $configuration) { $result.planned+=@($layout.config) }

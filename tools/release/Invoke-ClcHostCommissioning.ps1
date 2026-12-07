@@ -12,20 +12,33 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 
 $credential=$null
+$password=$null
 try {
     if ($env:CLC_RUNTIME_PASSWORD -and $Operation -cne 'Validate') {
         if (-not $env:CLC_RUNTIME_ACCOUNT) { throw 'Configure the target runtime account before supplying credentials.' }
-        $credential=[pscredential]::new($env:CLC_RUNTIME_ACCOUNT,(ConvertTo-SecureString -AsPlainText -Force $env:CLC_RUNTIME_PASSWORD))
+        $password=[Security.SecureString]::new()
+        for ($i=0; $i -lt $env:CLC_RUNTIME_PASSWORD.Length; $i++) { $password.AppendChar($env:CLC_RUNTIME_PASSWORD[$i]) }
+        $password.MakeReadOnly()
+        $credential=[pscredential]::new($env:CLC_RUNTIME_ACCOUNT,$password)
     }
-} catch { throw 'Could not prepare the protected target credential. Verify the target environment settings.' }
+} catch {
+    if ($null -ne $password) { $password.Dispose() }
+    throw 'Could not prepare the protected target credential. Verify the target environment settings.'
+}
 finally { [Environment]::SetEnvironmentVariable('CLC_RUNTIME_PASSWORD',$null,'Process') }
 
-$summary=@("## $Operation · $Target",'')
+$summary=@("## $Operation ($Target)",'')
 try {
     . "$PSScriptRoot/Release.Common.ps1"
     $configuration=Read-ClcConsumerConfiguration $ConfigurationPath
     if ($configuration.repository -cne $env:GITHUB_REPOSITORY -or $TargetId -cne ($configuration.applicationId+'-'+$Target.ToLowerInvariant())) {
         Stop-ClcError Clc.TargetMismatch 'The admitted environment differs from the protected consumer configuration.'
+    }
+    if ($configuration.Contains('orchestration')) {
+        $sharedCommit=git -C (Join-Path $PSScriptRoot '../..') rev-parse HEAD
+        if ($LASTEXITCODE -ne 0 -or $sharedCommit -cne $configuration.orchestration.sharedRevision) {
+            Stop-ClcError Clc.InvalidContract 'Select the same immutable toolkit revision in the commissioning workflow and the consumer configuration.'
+        }
     }
     Import-Module "$PSScriptRoot/../../src/Clc.Deployment/Clc.Deployment.psd1"
     $parameters=@{ApplicationId=$configuration.applicationId;TargetId=$TargetId;
