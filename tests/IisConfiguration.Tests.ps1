@@ -4,27 +4,43 @@ BeforeAll {
     if ($null -eq ('Clc.Test.IisConfiguration' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
+using System.Collections;
 using System.Collections.Generic;
 namespace Clc.Test {
     public sealed class IisConfiguration {
         public readonly NamedSites Sites = new();
         public readonly NamedPools ApplicationPools = new();
-        public readonly Elements SiteElements = new();
+        private readonly Dictionary<string,Element> locations = new();
+        public Element ApplicationPoolDefaults {get;} = new("applicationPoolDefaults");
         public IisConfiguration GetApplicationHostConfiguration() => this;
-        public IisConfiguration GetSection(string name) {
-            if (name != "system.applicationHost/sites") throw new ArgumentException();
-            return this;
+        public string[] GetLocationPaths() => Array.Empty<string>();
+        public Element GetSection(string name,string site) {
+            var key = site + "/" + name;
+            if (!locations.TryGetValue(key, out var section)) locations[key] = section = new Element(name);
+            return section;
         }
-        public Elements GetCollection() => SiteElements;
         public void Dispose() { }
     }
     public sealed class NamedSites : List<Site> {
         public Site this[string name] => Find(site => site.Name.Equals(name,StringComparison.OrdinalIgnoreCase));
+        public Site CreateElement(string name) => name == "site" ? new Site() : throw new ArgumentException();
     }
     public sealed class Site {
         public string Name {get;set;}
         public long Id {get;set;}
-        public object[] Applications {get;set;} = Array.Empty<object>();
+        public bool ServerAutoStart {get;set;} = true;
+        public object Applications {get;set;} = new Applications();
+        private readonly Element element = new("site");
+        public Elements GetCollection(string name) => element.GetCollection(name);
+    }
+    public sealed class Applications : List<Hashtable> {
+        public Hashtable Add(string path,string physicalPath) {
+            var app=new Hashtable { ["Path"]=path, ["ApplicationPoolName"]="",
+                ["VirtualDirectories"]=new Hashtable { ["/"]=new Hashtable { ["Path"]="/", ["PhysicalPath"]=physicalPath } } };
+            base.Add(app);
+            return app;
+        }
+        public Hashtable this[string path] => Find(app => (string)app["Path"] == path);
     }
     public sealed class NamedPools : List<Pool> {
         public Pool this[string name] => Find(pool => pool.Name.Equals(name,StringComparison.OrdinalIgnoreCase));
@@ -36,8 +52,11 @@ namespace Clc.Test {
         public string ManagedRuntimeVersion {get;set;} = "v4.0";
         public string ManagedPipelineMode {get;set;} = "Classic";
         public bool Enable32BitAppOnWin64 {get;set;} = true;
+        public string StartMode {get;set;} = "OnDemand";
         public ProcessModel ProcessModel {get;} = new();
         public Recycling Recycling {get;} = new();
+        private readonly Elements variables = new();
+        public Elements GetCollection(string name) => variables;
     }
     public enum RuntimeState { Starting, Started, Stopping, Stopped, Unknown }
     public sealed class RuntimeObject {
@@ -52,9 +71,13 @@ namespace Clc.Test {
         public void Stop() { StopCalls++; }
     }
     public sealed class ProcessModel {
+        private readonly Dictionary<string,object> fields = new();
+        public object this[string key] {get => fields[key];set => fields[key]=value;}
         public int MaxProcesses {get;set;} = 3;
         public bool LoadUserProfile {get;set;}
         public string IdentityType {get;set;} = "LocalSystem";
+        public TimeSpan IdleTimeout {get;set;}
+        public TimeSpan ShutdownTimeLimit {get;set;}
     }
     public sealed class Recycling { public bool DisallowOverlappingRotation {get;set;} }
     public sealed class Elements : List<Element> {
@@ -72,17 +95,141 @@ namespace Clc.Test {
                 bindings.Add(inherited);
             }
         }
-        public object this[string name] {get => fields[name];set => fields[name]=value;}
+        public object this[string name] {get => fields.TryGetValue(name,out var value) ? value : null;set => fields[name]=value;}
+        public string OverrideMode {get;set;} = "Inherit";
+        public bool IsLocallyStored => true;
+        public object GetMetadata(string name) => this[name];
+        public void SetMetadata(string name,object value) { this[name]=value; }
         public Elements GetCollection() => children;
         public Elements GetCollection(string name) {
-            if (name != "bindings") throw new ArgumentException();
-            return bindings;
+            return name switch { "bindings" => bindings, "environmentVariables" => children, _ => throw new ArgumentException() };
         }
     }
 }
 '@
     }
 }
+
+Describe 'Site-specific commissioning policy' {
+    BeforeEach {
+        $manager=[Clc.Test.IisConfiguration]::new()
+        $siteName='Custom Site Name'
+        $app=@{serviceAutoStartEnabled=$false;VirtualDirectories=@{'/'=@{PhysicalPath=$TestDrive}}}
+        $site=@{Name=$siteName;Applications=@{'/'=$app}}
+        $pool=$manager.ApplicationPools.Add('Dedicated.Pool')
+        $pool.Enable32BitAppOnWin64=$false
+        $pool.ManagedRuntimeVersion=''
+        $pool.ManagedPipelineMode='Integrated'
+        $pool.ProcessModel.MaxProcesses=1
+        $pool.ProcessModel.LoadUserProfile=$true
+        $pool.ProcessModel['setProfileEnvironment']=$true
+        $pool.ProcessModel.IdentityType='ApplicationPoolIdentity'
+        $pool.Recycling.DisallowOverlappingRotation=$true
+        $resources=@{site=$site;pool=$pool}
+        $plan=@{runtimeEnvironment='Staging';initialIdentity='ApplicationPoolIdentity';anonymousAuthentication=$true;
+            poolStartMode='AlwaysRunning';poolShutdownSeconds=90;poolIdleSeconds=0;preloadEnabled=$true;applicationInitializationEnabled=$true;
+            ancmShutdownSeconds=60;lockAncmShutdown=$true}
+        $unrelated=$manager.GetSection('system.webServer/aspNetCore','Unrelated Site')
+        $unrelated['shutdownTimeLimit']=15
+        $ancm=$manager.GetSection('system.webServer/aspNetCore',$siteName)
+        $ancm['stdoutLogEnabled']=$false
+        $ancm.SetMetadata('lockAttributes','stdoutLogEnabled')
+        $otherPool=$manager.ApplicationPools.Add('Unrelated.Pool')
+        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment { $false }
+        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment {
+            @{DOTNET_NOLOGO='1'; DOTNET_MULTILEVEL_LOOKUP='0'; DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1'}
+        }
+    }
+
+    It 'configures and verifies <Environment> without replacing unrelated site policy or pool values' -ForEach @(
+        @{ Environment='Production' },@{ Environment='Staging' }
+    ) {
+        $plan.runtimeEnvironment=$Environment
+        $modules=$manager.GetSection('system.webServer/modules',$siteName).GetCollection()
+        $module=$modules.CreateElement('add')
+        $module['name']='ApplicationInitializationModule'
+        $null=$modules.Add($module)
+        Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan)
+        Invoke-TestPrivate Assert-ClcIisCommissioning @($manager,$resources,$plan)
+        $ancm['shutdownTimeLimit'] | Should -Be 60
+        $ancm['stdoutLogEnabled'] | Should -BeFalse
+        ([string]$ancm.GetMetadata('lockAttributes')).Split(',') | Should -Be @('stdoutLogEnabled','shutdownTimeLimit')
+        $unrelated['shutdownTimeLimit'] | Should -Be 15
+        $otherPool.GetCollection('environmentVariables').Count | Should -Be 0
+        $pool.GetCollection('environmentVariables').Count | Should -Be 2
+        $app['preloadEnabled'] | Should -BeTrue
+        $app['serviceAutoStartEnabled'] | Should -BeFalse
+    }
+
+    It 'rejects requested preload when the server lacks Application Initialization' {
+        { Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan) } | Should -Throw -ErrorId 'Clc.IisPrerequisite*'
+    }
+
+    It 'rejects a document type in staged web.config under the shutdown lock' {
+        $ancm.SetMetadata('lockAttributes','shutdownTimeLimit')
+        $ancm | Add-Member -NotePropertyName OverrideModeEffective -NotePropertyValue 'Allow'
+        $ancm | Add-Member -NotePropertyName Schema -NotePropertyValue @{AttributeSchemas=@(@{Name='shutdownTimeLimit'})}
+        $path=Join-Path $TestDrive 'web.config'
+        [IO.File]::WriteAllText($path,'<!DOCTYPE configuration><configuration />')
+        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment -ParameterFilter { $Path -eq $path } { $true }
+        { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($manager,$site,$TestDrive) } |
+            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*well-formed XML without a document type*'
+    }
+
+    It 'observes the configured logon groups before the pool SID becomes available' {
+        $pool.ProcessModel['manualGroupMembership']=$false
+        $pool.ProcessModel['logonType']='LogonService'
+        Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment { 'S-1-5-82-1-2-3-4-5' }
+        $planned=& (Get-Module Clc.Deployment) { param($Pool) Get-ClcIisWorkerGroups $Pool -Prospective } $pool
+        $planned | Should -Be @('S-1-5-32-568','S-1-5-6')
+        Should -Invoke Resolve-ClcRuntimeSid -ModuleName Clc.Deployment -Times 0 -Exactly
+        $committed=@(Invoke-TestPrivate Get-ClcIisWorkerGroups @($pool))
+        $committed | Should -Be @('S-1-5-82-1-2-3-4-5','S-1-5-32-568','S-1-5-6')
+    }
+
+    It 'rejects machine overrides that can select another runtime' -ForEach @(
+        @{Machine=@{ASPNETCORE_ENVIRONMENT='Development'}}, @{Machine=@{DOTNET_ROOT='C:\unapproved-runtime'}}
+    ) {
+        $plan.preloadEnabled=$false
+        $plan.applicationInitializationEnabled=$null
+        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { $Machine }
+        { Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan) } | Should -Throw -ErrorId 'Clc.IisEnvironment*'
+        $pool.GetCollection('environmentVariables').Count | Should -Be 0
+    }
+
+    It 'rejects a conflicting runtime selector in <Source>' -ForEach @(@{Source='pool defaults'},@{Source='site ANCM'}) {
+        $plan.preloadEnabled=$false
+        $plan.applicationInitializationEnabled=$null
+        $collection=if ($Source -ceq 'pool defaults') { $manager.ApplicationPoolDefaults } else { $ancm }
+        $variables=$collection.GetCollection('environmentVariables')
+        $variable=$variables.CreateElement('add')
+        $variable['name']='DOTNET_ENVIRONMENT'
+        $variable['value']='Development'
+        $null=$variables.Add($variable)
+        { Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan) } | Should -Throw -ErrorId 'Clc.IisEnvironment*'
+        $variable['value'] | Should -BeExactly 'Development'
+        $pool.GetCollection('environmentVariables').Count | Should -Be 0
+    }
+
+    It 'checks site-level selectors during <Mode>' -ForEach @(
+        @{Mode='ordinary validation';Skip=$false},@{Mode='recovery';Skip=$true}
+    ) {
+        $variables=$ancm.GetCollection('environmentVariables')
+        $variable=$variables.CreateElement('add')
+        $variable['name']='ASPNETCORE_ENVIRONMENT'
+        $variable['value']='Development'
+        $null=$variables.Add($variable)
+        $inspect={
+            param($Manager,$Resources,$Skip)
+            Test-ClcIisEnvironment $Manager $Resources Staging -InspectSiteConfiguration -SkipApplicationConfiguration:$Skip
+        }
+        (& (Get-Module Clc.Deployment) $inspect $manager $resources $Skip) | Should -BeFalse
+        $variable['value']='Staging'
+        (& (Get-Module Clc.Deployment) $inspect $manager $resources $Skip) | Should -BeTrue
+        if ($Skip) { Should -Invoke Test-ClcStorageEntry -ModuleName Clc.Deployment -Times 0 -Exactly }
+    }
+}
+
 Describe 'IIS scaffold configuration construction' {
     BeforeEach {
         $manager=[Clc.Test.IisConfiguration]::new()
@@ -93,21 +240,23 @@ Describe 'IIS scaffold configuration construction' {
     }
 
     It 'creates one stopped-by-configuration site and pool with inherited bindings cleared' {
-        @(Invoke-TestPrivate Add-ClcIisResources @($manager,$target)).Count | Should -Be 0
-        $site=$manager.SiteElements[0]
-        $site['id'] | Should -Be 2
-        $site['name'] | Should -Be 'Probe Dev'
-        $site['serverAutoStart'] | Should -BeFalse
+        $resources=Invoke-TestPrivate Add-ClcIisResources @($manager,$target)
+        $site=$resources.site
+        $site.Id | Should -Be 2
+        $site.Name | Should -Be 'Probe Dev'
+        $site.ServerAutoStart | Should -BeFalse
         $site.GetCollection('bindings').Count | Should -Be 0
-        $app=$site.GetCollection()[0]
-        $app['path'] | Should -Be '/'
-        $app['applicationPool'] | Should -Be 'Probe.Dev'
-        $root=$app.GetCollection()[0]
-        $root['path'] | Should -Be '/'
-        $root['physicalPath'] | Should -BeExactly $target.applicationRoot
+        $app=$site.Applications['/']
+        $app.Path | Should -Be '/'
+        $app.ApplicationPoolName | Should -Be 'Probe.Dev'
+        $app['serviceAutoStartEnabled'] | Should -BeFalse
+        $root=$app.VirtualDirectories['/']
+        $root.Path | Should -Be '/'
+        $root.PhysicalPath | Should -BeExactly $target.applicationRoot
         $pool=$manager.ApplicationPools['Probe.Dev']
         $pool.AutoStart | Should -BeFalse
         $pool.ProcessModel.IdentityType | Should -Be 'ApplicationPoolIdentity'
+        $pool.ProcessModel['setProfileEnvironment'] | Should -BeTrue
         (Invoke-TestPrivate Test-ClcIisPoolSettings @($pool)) | Should -BeTrue
         $manager.Sites[0].Name | Should -Be 'Unrelated site'
         $manager.ApplicationPools['Unrelated.Pool'].AutoStart | Should -BeTrue
@@ -116,7 +265,7 @@ Describe 'IIS scaffold configuration construction' {
     It 'does not build a scaffold over an existing site or pool name' {
         $target.siteName='Unrelated site'
         { Invoke-TestPrivate Add-ClcIisResources @($manager,$target) } | Should -Throw -ErrorId 'Clc.IisConflict*'
-        $manager.SiteElements.Count | Should -Be 0
+        $manager.Sites.Count | Should -Be 1
         $manager.ApplicationPools.Count | Should -Be 1
     }
 }
@@ -207,6 +356,7 @@ Describe 'IIS physical isolation during public Preview' {
         Mock Assert-ClcInitializationAccess -ModuleName Clc.Deployment {}
         Mock Open-ClcIis -ModuleName Clc.Deployment { $manager }
         Mock Get-ClcHostingRuntime -ModuleName Clc.Deployment { 'mock-dotnet' }
+        Mock Set-ClcIisCommissioning -ModuleName Clc.Deployment {}
     }
     AfterEach { Remove-TestWorkspace $workspace }
 
@@ -232,7 +382,7 @@ Describe 'IIS physical isolation during public Preview' {
         $results[0].planned.Count | Should -Be 11
         $results[0].findings | Should -BeNullOrEmpty
         $results[0].created | Should -BeNullOrEmpty
-        $manager.SiteElements.Count | Should -Be 1
+        $manager.Sites.Count | Should -Be 2
         [IO.Directory]::Exists($root) | Should -BeFalse
     }
 
@@ -246,7 +396,7 @@ Describe 'IIS physical isolation during public Preview' {
         $results.Count | Should -Be 1
         $results[0].status | Should -BeExactly 'Blocked'
         $results[0].findings.code | Should -BeExactly $Code
-        $manager.SiteElements.Count | Should -Be 0
+        $manager.Sites.Count | Should -Be 1
     }
 
     It 'rejects a junction in the existing ancestry of an external reference' {

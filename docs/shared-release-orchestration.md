@@ -20,7 +20,50 @@ The tag selects the channel, which identifies the dedicated server target and th
 
 The hosted routing job verifies the producer and GitHub Actions artifact digest, inspects the package and matches its SHA-256 to the immutable GitHub release asset. The Windows deployment job repeats these checks and invokes Clc.Deployment with the authenticated release digest. Set `CLC_RUNTIME_ACCOUNT` as a target environment variable with the expected pool account name. Keep credentials and application configuration on the host. The checkout on the self-hosted deployment runner contains pinned shared toolkit code. Application build and test execution happens on GitHub-hosted runners.
 
-The consumer owns its initialization workflow. Use a manual dispatch from trusted workflow code, enforce the protected branch and runner access before scheduling a self-hosted job, and supply the application ID, target ID, IIS names and URI explicitly. The follow-up SSRS Web integration owns these inputs, runner routing, toolkit selection, application build/validator and environment configuration. Follow the [GitHub setup](github-setup.md).
+## Commissioning workflow
+
+The commissioning example admits manual dispatches from protected `master` on a GitHub-hosted job. The dedicated Windows job shares the deployment target, runner labels, and concurrency group, reads consumer configuration from that exact dispatch commit, and invokes the commissioning script from the pinned toolkit checkout. It uses the target's `-commissioning` environment with a single Branch rule for `master` and no tag rules. Create and protect it before dispatching the workflow. [Commissioning example](examples/shared-host-commissioning.yml) · [Commissioning environments](github-setup.md#commissioning-environments)
+
+Both jobs use `queue: max` and `cancel-in-progress: false` for the shared per-application, per-target group. One operation runs at a time and up to 100 requests can wait. GitHub cancels additional requests when that queue fills. Deployments still use release sequencing checks because jobs can reach the queue in a different order from tag creation. Older immutable workflow revisions keep their original queue policy. [GitHub concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+
+Select Preview, Initialize or Validate. Preview and Initialize take application defaults from `.clc/release.json`. The commissioning environment supplies `CLC_RUNTIME_ACCOUNT`, optional `CLC_HTTPS_BINDINGS`, and the optional `CLC_RUNTIME_PASSWORD` secret. Tagged deployment still reads `CLC_RUNTIME_ACCOUNT` from its release environment. Dispatch can override the IIS names or the complete binding list. Validate uses the recorded IIS names, expected account and routed environment. The Preview and Initialize step clears the password from the process environment during credential preparation. Summaries show planned or observed settings, each certificate selection, sanitized findings and remaining actions. [Settings and precedence](contracts.md#consumer-release-configuration-contract-3)
+
+### SSRS Web adoption
+
+Update the three release workflow pins, the commissioning checkout and `orchestration.sharedRevision` together to the reviewed beta.14 commit. Copy the commissioning example's `host.concurrency` block with its existing per-target group, `cancel-in-progress: false`, and `queue: max`. In the example's hosted admission step, set `APPLICATION_ID` to `ssrs-web` and `CONSUMER_REPOSITORY` to `clcdpc/ssrs-web`. Use `devRuntimeEnvironment: "Production"` in `.clc/release.json`. Production routing already selects `Production`. Add these commissioning defaults for subscriptions-enabled installations.
+
+```json
+{
+  "commissioning": {
+    "ancmShutdownSeconds": 60,
+    "lockAncmShutdown": true,
+    "poolShutdownSeconds": 90,
+    "poolIdleSeconds": 0,
+    "poolStartMode": "AlwaysRunning",
+    "preloadEnabled": true,
+    "applicationInitializationEnabled": true
+  }
+}
+```
+
+For installations without subscriptions, use the two ANCM settings and select other lifecycle settings as needed. Keep SSRS Web's application-host and Hangfire budgets at 45 and 30 seconds in the app. The published `web.config` must inherit the locked ANCM attribute. Install `Web-AppInit` on hosts that use preload and Application Initialization.
+
+| Target ID, runner label, and release environment | Commissioning environment |
+| --- | --- |
+| `ssrs-web-dev` | `ssrs-web-dev-commissioning` |
+| `ssrs-web-production` | `ssrs-web-production-commissioning` |
+
+Set `CLC_RUNTIME_ACCOUNT=clcdpc\ssrs-web` in all four environments. Restrict each commissioning environment to the `master` branch with no tag rules. Set optional `CLC_HTTPS_BINDINGS` independently for each commissioning environment and place the optional `CLC_RUNTIME_PASSWORD` only there. Follow the migration steps if a password was previously added to a release environment. Provision reviewed `Config\application.json` locally, or supply its path to direct PowerShell initialization on a fresh host. SSRS, SQL, Entra, mail, DNS, certificates and application acceptance remain with the consumer and infrastructure owners. [Commissioning environments and migration](github-setup.md#commissioning-environments)
+
+For a fresh target, invoke the installed workflow with the remaining override inputs blank. Use `Production` in place of `DEV` for the Production target.
+
+```powershell
+gh workflow run initialize-deployment.yml --repo clcdpc/ssrs-web --ref master -f target=DEV -f operation=Preview
+gh workflow run initialize-deployment.yml --repo clcdpc/ssrs-web --ref master -f target=DEV -f operation=Initialize
+gh workflow run initialize-deployment.yml --repo clcdpc/ssrs-web --ref master -f target=DEV -f operation=Validate
+```
+
+On the already initialized DEVWEB host, use the new **Validate** operation and its revised ACL policy. Apply any outstanding site-specific policy under the existing IIS maintenance procedure. The current host records, config, keys, logs and operational settings are preserved on a matching Initialize. A selective, previewable configuration operation for managed hosts is a follow-up. [Existing-host procedure](setup-guide.md#existing-managed-hosts)
 
 ## Retrying a tagged workflow
 

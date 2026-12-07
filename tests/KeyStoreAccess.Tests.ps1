@@ -52,6 +52,21 @@ Describe 'Key-store preflight with NTFS ACLs and Windows Authz for the current t
         Assert-FixtureKeyStore $root $sid
         [IO.File]::ReadAllBytes($key) | Should -Be 42
     }
+    It 'rechecks namespace listing when the worker lacks Read Attributes on the key root' {
+        $poolSid='S-1-5-82-1-2-3-4-5'
+        $cache=[Collections.Generic.HashSet[string]]::new()
+        $parameters=@($root,$sid,'Root',$cache,@($poolSid))
+        Set-FixtureDacl $root "(D;;0x80;;;$poolSid)(A;OICI;0x1301bf;;;$sid)"
+        Set-FixtureDacl $workspace "(A;OICI;FA;;;$sid)"
+        Invoke-TestPrivate Assert-ClcKeyAccess $parameters
+
+        Set-FixtureDacl $workspace "(D;;0x1;;;$poolSid)(A;OICI;FA;;;$sid)"
+        { Invoke-TestPrivate Assert-ClcKeyAccess $parameters } |
+            Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage '*Read Attributes*'
+
+        Set-FixtureDacl $root "(A;OICI;0x1301bf;;;$sid)"
+        Invoke-TestPrivate Assert-ClcKeyAccess $parameters
+    }
     It 'applies an injected pool SID to <Location> for both allow and deny' -ForEach @(
         @{Location='existing file'},@{Location='future file'}
     ) {
@@ -87,9 +102,9 @@ Describe 'Key-store preflight with NTFS ACLs and Windows Authz for the current t
         $pool='S-1-5-82-1-2-3-4-5'
         Set-FixtureDacl $root "(D;;0x2;;;$pool)(A;OICI;0x1301bf;;;$sid)"
         Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Write',@('S-1-5-6'))
-        { Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Write',@($pool,'S-1-5-3')) } | Should -Throw -ErrorId 'Clc.HostPreflightFailed*'
+        { Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Write',@($pool,'S-1-5-3')) } | Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*'
         Set-FixtureDacl $root "(D;OIIO;0x4;;;$pool)(A;OICI;0x1301bf;;;$sid)"
-        { Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Write',@($pool,'S-1-5-3')) } | Should -Throw -ErrorId 'Clc.RuntimeAccess*'
+        { Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Write',@($pool,'S-1-5-3')) } | Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*'
     }
     It 'does not reuse cached key read access after IIS group membership changes' {
         $pool='S-1-5-82-1-2-3-4-5'
@@ -105,12 +120,12 @@ Describe 'Key-store preflight with NTFS ACLs and Windows Authz for the current t
             Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage "*'$nested'*"
     }
     It 'identifies a protected file with <Reason>' -ForEach @(
-        @{Reason='no effective data read';Aces='(A;;0x120088;;;WD)'}
-        @{Reason='explicit group deny of data read';Aces='(D;;0x1;;;WD)(A;;FR;;;WD)'}
-        @{Reason='an unapproved writer';Aces='(A;;FRFW;;;WD)'}
+        @{Reason='no effective data read';Aces='(A;;0x120088;;;WD)';Code='Clc.KeyStoreAccess'}
+        @{Reason='explicit group deny of data read';Aces='(D;;0x1;;;WD)(A;;FR;;;WD)';Code='Clc.KeyStoreAccess'}
+        @{Reason='an unapproved writer';Aces='(A;;FRFW;;;WD)';Code='Clc.DeploymentTrustBoundary'}
     ) {
         Set-FixtureDacl $key $Aces
-        { Assert-FixtureKeyStore $root $sid } | Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage "*'$key'*"
+        { Assert-FixtureKeyStore $root $sid } | Should -Throw -ErrorId "$Code*" -ExpectedMessage "*'$key'*"
     }
     It 'rejects a nested directory with a deny of <Right>' -ForEach @(
         @{Right='traverse';Bit='0x20'}

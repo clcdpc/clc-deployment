@@ -1,6 +1,50 @@
 BeforeAll {
     . "$PSScriptRoot/Support.ps1"
 
+    if ($null -eq ('Clc.Test.BatchLogon' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
+namespace Clc.Test {
+    public static class BatchLogon {
+        [StructLayout(LayoutKind.Sequential)] struct Attributes { public uint Length; public IntPtr Root, Name; public uint Flags; public IntPtr Security, Quality; }
+        [StructLayout(LayoutKind.Sequential)] struct Unicode { public ushort Length, Max; public IntPtr Data; }
+        [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref Attributes attributes, uint access, out IntPtr policy);
+        [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(IntPtr policy, byte[] sid, ref Unicode right, uint count);
+        [DllImport("advapi32.dll")] static extern uint LsaRemoveAccountRights(IntPtr policy, byte[] sid, bool all, ref Unicode right, uint count);
+        [DllImport("advapi32.dll")] static extern uint LsaNtStatusToWinError(uint status);
+        [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern bool LogonUser(string user, string domain, IntPtr password, int type, int provider, out SafeAccessTokenHandle token);
+        public static SafeAccessTokenHandle Open(string user, SecureString password) {
+            var secret=Marshal.SecureStringToGlobalAllocUnicode(password);
+            try {
+                if (!LogonUser(user,Environment.MachineName,secret,4,0,out var token))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                return token;
+            } finally { Marshal.ZeroFreeGlobalAllocUnicode(secret); }
+        }
+        public static void Set(SecurityIdentifier sid, bool enable) {
+            var attributes=new Attributes { Length=(uint)Marshal.SizeOf<Attributes>() };
+            uint result=LsaOpenPolicy(IntPtr.Zero,ref attributes,0x810,out var policy);
+            if (result!=0) throw new Win32Exception((int)LsaNtStatusToWinError(result));
+            var name=Marshal.StringToHGlobalUni("SeBatchLogonRight");
+            try {
+                var right=new Unicode { Data=name, Length=34, Max=36 };
+                var bytes=new byte[sid.BinaryLength]; sid.GetBinaryForm(bytes,0);
+                result=enable ? LsaAddAccountRights(policy,bytes,ref right,1) : LsaRemoveAccountRights(policy,bytes,false,ref right,1);
+                if (result!=0) throw new Win32Exception((int)LsaNtStatusToWinError(result));
+            } finally { Marshal.FreeHGlobal(name); LsaClose(policy); }
+        }
+    }
+}
+'@
+    }
+
     function Get-NativeProbeState($Resource) {
         if ($null -eq $Resource) { return 'Absent' }
         try { $state=$Resource.get_State() }
@@ -12,22 +56,49 @@ BeforeAll {
         return [string]$state
     }
 
-    function Assert-NativeProbeAbsent($Layout,$Target) {
+    function Assert-NativeProbeAbsent($Layout,$Target,[switch] $RetainedLocation) {
         (Invoke-TestPrivate Test-ClcStorageEntry @($Layout.root)) | Should -BeFalse
         $manager=Invoke-TestPrivate Open-ClcIis
         try {
             $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$Target)
             ($null -eq $resources.site) | Should -BeTrue
             ($null -eq $resources.pool) | Should -BeTrue
+            $locations=@($manager.GetApplicationHostConfiguration().GetLocationPaths())
+            ($locations -icontains $Target.SiteName) | Should -Be ([bool]$RetainedLocation)
         } finally { $manager.Dispose() }
     }
 
-    function Assert-NativeProbeDirectory([string] $Path) {
+    function Assert-NativeProbeBindings($Bindings,[object[]] $Expected) {
+        if ($null -eq $Bindings -or $Bindings.Count -ne $Expected.Count) { throw 'The native IIS probe has an unexpected binding count.' }
+        foreach ($binding in $Bindings) {
+            $planned=@($Expected | Where-Object BindingInformation -CEQ $binding.BindingInformation)
+            if ($planned.Count -ne 1 -or $binding.SslFlags -ne $planned[0].SslFlags -or
+                $binding.CertificateStoreName -ine $planned[0].CertificateStoreName -or
+                [Convert]::ToHexString($binding.CertificateHash) -cne [Convert]::ToHexString($planned[0].CertificateHash)) {
+                throw 'The native IIS probe has an unexpected binding or certificate.'
+            }
+        }
+    }
+
+    function Assert-NativeTlsRegistrations($Bindings,[bool] $Present) {
+        foreach ($binding in $Bindings) {
+            $hostname=if ($binding.SslFlags -eq 1) { $binding.Host }
+            [Clc.Commissioning.Native]::HasTlsRegistration($binding.EndPoint.Address,$binding.EndPoint.Port,$hostname) |
+                Should -Be $Present -Because "the HTTP.sys registration should match probe binding $($binding.BindingInformation)"
+            if ($Present) {
+                { Invoke-TestPrivate Assert-ClcTlsRegistrationAvailable @($binding) } |
+                    Should -Throw -ErrorId 'Clc.HttpsBinding*' -ExpectedMessage '*already has an HTTP.sys TLS registration*'
+            }
+        }
+    }
+
+    function Assert-NativeProbeDirectory([string] $Path,[string] $RuntimeSid,[string] $Rights,[string] $Inheritance='ContainerInherit, ObjectInherit') {
         & (Get-Module Clc.Deployment) { param($Path) Assert-ClcStoragePath $Path -Directory } $Path
         $acl=Get-Acl -LiteralPath $Path
         $sidType=[Security.Principal.SecurityIdentifier]
         $rules=@($acl.GetAccessRules($true,$true,$sidType))
-        if ($acl.GetOwner($sidType).Value -cne 'S-1-5-32-544' -or -not $acl.AreAccessRulesProtected -or $rules.Count -ne 2) {
+        $expected=2+[int][bool]$Rights
+        if ($acl.GetOwner($sidType).Value -cne 'S-1-5-32-544' -or -not $acl.AreAccessRulesProtected -or $rules.Count -ne $expected) {
             throw 'The probe directory lacks the expected protected administrator ownership or access rules.'
         }
         foreach ($sid in 'S-1-5-18','S-1-5-32-544') {
@@ -37,9 +108,121 @@ BeforeAll {
                 $_.PropagationFlags -eq 'None' -and -not $_.IsInherited })
             if ($matching.Count -ne 1) { throw 'The probe directory lacks inheritable Full Control for Administrators or SYSTEM.' }
         }
+        if ($Rights) {
+            $matching=@($rules | Where-Object { $_.IdentityReference.Value -ceq $RuntimeSid -and -not $_.IsInherited -and
+                $_.AccessControlType -eq 'Allow' -and $_.InheritanceFlags -eq [Security.AccessControl.InheritanceFlags]$Inheritance -and
+                ($_.FileSystemRights -band (-bnot [Security.AccessControl.FileSystemRights]::Synchronize)) -eq [Security.AccessControl.FileSystemRights]$Rights })
+            if ($matching.Count -ne 1) { throw 'The probe directory lacks the intended SID-based runtime grant.' }
+        }
     }
 
-    function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root) {
+    function Import-NativeProbeRuntimeAssemblies([string[]] $Names) {
+        $runtimeRoot=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'dotnet\shared\Microsoft.AspNetCore.App'
+        $runtime=Get-ChildItem -LiteralPath $runtimeRoot -Directory | Where-Object Name -CMatch '^10\.0\.[0-9]+$' |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+        foreach ($assembly in $Names) {
+            if ($assembly -notin [AppDomain]::CurrentDomain.GetAssemblies().GetName().Name) {
+                $null=[Runtime.Loader.AssemblyLoadContext]::Default.LoadFromAssemblyPath((Join-Path $runtime.FullName ($assembly+'.dll')))
+            }
+        }
+    }
+
+    function Assert-NativeKeyRootAccess([string] $Root,$User,[Security.SecureString] $Password) {
+        $sid=$User.SID.Value
+        $keys=[IO.DirectoryInfo]::new((Join-Path $Root 'Keys'))
+        Invoke-TestPrivate New-ClcHostDirectory @($Root,$sid,'Traverse')
+        Invoke-TestPrivate New-ClcHostDirectory @($keys.FullName)
+        Assert-NativeProbeDirectory $Root $sid Traverse None
+
+        Import-NativeProbeRuntimeAssemblies @('Microsoft.Extensions.Logging.Abstractions','Microsoft.Extensions.DependencyInjection.Abstractions',
+            'Microsoft.AspNetCore.Cryptography.Internal','Microsoft.AspNetCore.DataProtection.Abstractions','Microsoft.AspNetCore.DataProtection')
+        $repository=[Microsoft.AspNetCore.DataProtection.Repositories.FileSystemXmlRepository]::new(
+            $keys,[Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory]::Instance)
+        $entry=[Xml.Linq.XElement]::Parse('<key>native-key-fixture</key>')
+        $token=[Clc.Test.BatchLogon]::Open($User.Name,$Password)
+        try {
+            $security=[IO.FileSystemAclExtensions]::GetAccessControl($keys)
+            $cache=[Collections.Generic.HashSet[string]]::new()
+            foreach ($grant in @(
+                @{Mode='MissingAttributes';Aces="(A;;0x100023;;;$sid)(A;OIIO;0x130009;;;$sid)"},
+                @{Mode='Minimum';Aces="(A;;0x1000a3;;;$sid)(A;OIIO;0x130009;;;$sid)"},
+                @{Mode='Modify';Aces="(A;OICI;0x1301bf;;;$sid)"},
+                @{Mode='FullControl';Aces="(A;OICI;FA;;;$sid)"}
+            )) {
+                $security.SetSecurityDescriptorSddlForm(('D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)'+$grant.Aces),'Access')
+                [IO.FileSystemAclExtensions]::SetAccessControl($keys,$security)
+                $parameters=@($keys.FullName,$sid,'Root',$cache,@('S-1-5-3'))
+                if ($grant.Mode -ceq 'MissingAttributes') {
+                    { Invoke-TestPrivate Assert-ClcKeyAccess $parameters } |
+                        Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage '*Read Attributes*'
+                    continue
+                }
+                Invoke-TestPrivate Assert-ClcKeyAccess $parameters
+                if ($grant.Mode -ceq 'Minimum') {
+                    [Security.Principal.WindowsIdentity]::RunImpersonated($token,[Action]{
+                        $repository.StoreElement($entry,'qualification')
+                        $reopened=$repository.GetAllElements()
+                        if ($reopened.Count -ne 1 -or $reopened[0].Value -cne 'native-key-fixture') {
+                            throw 'The native key fixture was not reopened under the runtime identity.'
+                        }
+                    })
+                }
+            }
+        } finally { $token.Dispose() }
+        Write-Information 'Native key preflight rejected missing Read Attributes. The disposable worker wrote and reopened a key with the corrected minimum. Modify and Full Control also passed.' -InformationAction Continue
+    }
+
+    function Assert-NativeConfigurationAccess([string] $Root,$User,[Security.SecureString] $Password) {
+        $sid=$User.SID.Value
+        $directory=[IO.DirectoryInfo]::new($Root)
+        $file=[IO.FileInfo]::new((Join-Path $Root 'application.json'))
+        Invoke-TestPrivate New-ClcHostDirectory @($Root)
+        Invoke-TestPrivate Write-ClcLocalBytes @($file.FullName,[Text.Encoding]::UTF8.GetBytes('{"fixture":"configuration access"}'))
+        $directoryAcl=[IO.FileSystemAclExtensions]::GetAccessControl($directory)
+        $fileAcl=[IO.FileSystemAclExtensions]::GetAccessControl($file)
+        $cache=[Collections.Generic.HashSet[string]]::new()
+        $parameters=@($file.FullName,$sid,'ReadFile',@('S-1-5-3'),$cache)
+        foreach ($grant in @(
+            @{Parent='0x1200a0';File='0x120089';Finding=''},
+            @{Parent='0x1200a9';File='0x120009';Finding=''},
+            @{Parent='0x1200a0';File='';Finding='Clc.InsufficientRuntimeAccess*'},
+            @{Parent='0x1200a9';File='0x120088';Finding='Clc.InsufficientRuntimeAccess*'},
+            @{Parent='0x1200a9';File='0x12008b';Finding='Clc.DeploymentTrustBoundary*'}
+        )) {
+            $directoryAcl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;$($grant.Parent);;;$sid)",'Access')
+            [IO.FileSystemAclExtensions]::SetAccessControl($directory,$directoryAcl)
+            # Keep the file descriptor and cache intact when removing parent listing.
+            if ($grant.File) {
+                $fileAcl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;$($grant.File);;;$sid)",'Access')
+                [IO.FileSystemAclExtensions]::SetAccessControl($file,$fileAcl)
+            }
+            if ($grant.Finding) {
+                { Invoke-TestPrivate Assert-ClcRuntimeAccess $parameters } | Should -Throw -ErrorId $grant.Finding
+            } else { Invoke-TestPrivate Assert-ClcRuntimeAccess $parameters }
+        }
+
+        $fileAcl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x120009;;;$sid)",'Access')
+        [IO.FileSystemAclExtensions]::SetAccessControl($file,$fileAcl)
+        Invoke-TestPrivate Assert-ClcRuntimeAccess $parameters
+        Import-NativeProbeRuntimeAssemblies @('Microsoft.Extensions.Primitives','Microsoft.Extensions.Configuration.Abstractions',
+            'Microsoft.Extensions.Configuration','Microsoft.Extensions.FileProviders.Abstractions','Microsoft.Extensions.FileSystemGlobbing',
+            'Microsoft.Extensions.FileProviders.Physical','Microsoft.Extensions.Configuration.FileExtensions','Microsoft.Extensions.Configuration.Json')
+        $token=[Clc.Test.BatchLogon]::Open($User.Name,$Password)
+        try {
+            [Security.Principal.WindowsIdentity]::RunImpersonated($token,[Action]{
+                $builder=[Microsoft.Extensions.Configuration.ConfigurationBuilder]::new()
+                $null=[Microsoft.Extensions.Configuration.FileConfigurationExtensions]::SetBasePath($builder,$Root)
+                $null=[Microsoft.Extensions.Configuration.JsonConfigurationExtensions]::AddJsonFile($builder,'application.json',$false,$false)
+                $configuration=$builder.Build()
+                try {
+                    if ($configuration['fixture'] -cne 'configuration access') { throw 'The disposable worker could not read the JSON configuration fixture.' }
+                } finally { $configuration.Dispose() }
+            })
+        } finally { $token.Dispose() }
+        Write-Information 'Native Config preflight accepted direct or parent-provided Read Attributes and rejected traversal-only fallback, missing data read and worker writes. The disposable worker loaded application.json through the ASP.NET Core JSON provider.' -InformationAction Continue
+    }
+
+    function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),[string] $ConfigHash) {
         if ($Nonce -cnotmatch '^[a-f0-9]{32}$' -or $Target.ApplicationId -cne "iis-ci-$Nonce" -or
             $Target.TargetId -cne "dev-ci-$Nonce" -or $Target.SiteName -cne "site-ci-$Nonce" -or
             $Target.ApplicationPoolName -cne "pool-ci-$Nonce") { throw 'IIS qualification cleanup could not confirm the generated identifiers.' }
@@ -59,10 +242,13 @@ BeforeAll {
             if ($null -ne $site -or $null -ne $pool) {
                 Invoke-TestPrivate Assert-ClcIisOwnership @($manager,$Target,$resources)
                 $bindings=$site.Bindings
+                Assert-NativeProbeBindings $bindings $ExpectedBindings
+                $expectedIdentity=if ($RuntimeSid) { 'SpecificUser' } else { 'ApplicationPoolIdentity' }
                 if ($site.Name -cne $Target.siteName -or $pool.Name -cne $Target.applicationPoolName -or
-                    $null -eq $bindings -or $bindings.Count -ne 0 -or $site.get_ServerAutoStart() -ne $false -or $pool.get_AutoStart() -ne $false -or
-                    [string]$pool.ProcessModel.IdentityType -cne 'ApplicationPoolIdentity' -or -not (Invoke-TestPrivate Test-ClcIisPoolSettings @($pool))) {
-                    throw 'IIS qualification cleanup could not confirm ownership of the unbound site and dedicated pool.'
+                    $site.get_ServerAutoStart() -ne $false -or $pool.get_AutoStart() -ne $false -or
+                    [string]$pool.ProcessModel.IdentityType -cne $expectedIdentity -or -not (Invoke-TestPrivate Test-ClcIisPoolSettings @($pool)) -or
+                    ($RuntimeSid -and (Invoke-TestPrivate Resolve-ClcRuntimeSid @($pool.ProcessModel.UserName)) -cne $RuntimeSid)) {
+                    throw 'IIS qualification cleanup could not confirm ownership of the dedicated site and pool.'
                 }
                 $workers=$manager.get_WorkerProcesses()
                 if ($null -eq $workers -or $workers.Count -gt 4096 -or @($workers | Where-Object { -not $_.AppPoolName -or $_.AppPoolName -ieq $pool.Name }).Count -ne 0) {
@@ -76,22 +262,25 @@ BeforeAll {
             $directories=[Collections.Generic.List[string]]::new()
             $files=[Collections.Generic.List[string]]::new()
             if ($rootPresent) {
-                Assert-NativeProbeDirectory $Root
+                $grants=@{}
+                if ($RuntimeSid) { $grants=@{ Application='ReadAndExecute';Config='ReadAndExecute';Keys='Modify';Logs='Modify' } }
+                if ($RuntimeSid) { Assert-NativeProbeDirectory $Root $RuntimeSid Traverse None } else { Assert-NativeProbeDirectory $Root }
                 foreach ($child in [IO.DirectoryInfo]::new($Root).EnumerateFileSystemInfos()) {
                     if ($child.Name -cnotin @('Application','Config','Deployment','Inbox','Keys','Logs')) {
                         throw 'IIS qualification cleanup found an unexpected namespace entry.'
                     }
-                    Assert-NativeProbeDirectory $child.FullName
+                    Assert-NativeProbeDirectory $child.FullName $RuntimeSid $grants[$child.Name]
                     foreach ($file in $child.EnumerateFileSystemInfos()) {
                         # The record writer generates this GUID independently of the probe.
                         if ($child.Name -ceq 'Deployment' -and $file.Name -cmatch '\A\.clc-record-[a-f0-9]{32}\.tmp\z') {
                             Invoke-TestPrivate Stop-ClcError @('Clc.RecordTemporaryPreserved',
                                 'IIS qualification cleanup preserved the scaffold because it could not verify ownership of a record-publication temporary file.')
                         }
-                        if ($child.Name -cne 'Deployment' -or $file.FullName -cnotin @($layout.hostRecord,$layout.state)) {
+                        Invoke-TestPrivate Assert-ClcStoragePath @($file.FullName)
+                        $provisioned=$ConfigHash -and $file.FullName -ceq $layout.config -and (Get-FileHash -LiteralPath $file.FullName).Hash -ceq $ConfigHash
+                        if ($file.FullName -cnotin @($layout.hostRecord,$layout.state) -and -not $provisioned) {
                             throw 'IIS qualification cleanup found unexpected scaffold data.'
                         }
-                        Invoke-TestPrivate Assert-ClcStoragePath @($file.FullName)
                         $files.Add($file.FullName)
                     }
                     $directories.Add($child.FullName)
@@ -99,8 +288,10 @@ BeforeAll {
                 $directories.Add($Root)
             }
             if ($null -ne $site) {
+                foreach ($binding in @($site.Bindings)) { $null=$site.Bindings.Remove($binding) }
                 $null=$manager.Sites.Remove($site)
                 $null=$manager.ApplicationPools.Remove($pool)
+                $manager.GetApplicationHostConfiguration().RemoveLocationPath($Target.SiteName)
                 $manager.CommitChanges()
             }
             foreach ($file in $files) { [IO.File]::Delete($file) }
@@ -145,7 +336,10 @@ Describe 'Public native IIS initialization' {
         return
     }
 
-    It 'initializes, validates both records, repeats and cleans up an unbound native IIS site' {
+    It 'initializes, validates both records, repeats and cleans up <Scenario>' -ForEach @(
+        @{Scenario='the unbound native IIS regression probe';Configured=$false},
+        @{Scenario='a bound native IIS commissioning probe';Configured=$true}
+    ) {
         if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
             throw 'Native IIS Initialize requires the designated disposable GitHub-hosted runner.'
         }
@@ -159,23 +353,132 @@ Describe 'Public native IIS initialization' {
         $planned=$paths+@($layout.hostRecord,$layout.state,"IIS site $($inputs.SiteName)","IIS pool $($inputs.ApplicationPoolName)")
         Assert-NativeProbeAbsent $layout $target
 
+        $settings=@{}
+        $user=$null; $password=$null; $hasLogon=$false; $certificate=$null; $trust=$null
+        $runtimeSid=''; $thumbprint=''; $configurationHash=''; $expectedBindings=@()
+        $names=@("site-$nonce.example.invalid","alias-$nonce.example.invalid")
         try {
+            if ($Configured) {
+                $userName='ci-'+$nonce.Substring(0,14)
+                $password=[Security.SecureString]::new()
+                foreach ($character in ('30!Xz'+[guid]::NewGuid().ToString('N')).ToCharArray()) { $password.AppendChar($character) }
+                $user=New-LocalUser -Name $userName -Password $password
+                $runtimeSid=$user.SID.Value
+                [Clc.Test.BatchLogon]::Set($user.SID,$true)
+                $hasLogon=$true
+                $account="$env:COMPUTERNAME\$userName"
+                (Invoke-TestPrivate Resolve-ClcRuntimeSid @($account)) | Should -BeExactly $runtimeSid
+                $sniListener=[Net.Sockets.TcpListener]::new([ipaddress]::Loopback,0)
+                $ipListener=[Net.Sockets.TcpListener]::new([ipaddress]::Loopback,0)
+                try {
+                    $sniListener.Start(); $ipListener.Start()
+                    $port=$sniListener.LocalEndpoint.Port
+                    $ipPort=$ipListener.LocalEndpoint.Port
+                } finally { $sniListener.Stop(); $ipListener.Stop() }
+                $certificate=New-SelfSignedCertificate -DnsName $names -CertStoreLocation Cert:\LocalMachine\My -NotAfter ([datetime]::Now.AddDays(1))
+                $thumbprint=$certificate.Thumbprint
+                $trust=[Security.Cryptography.X509Certificates.X509Store]::new('Root','LocalMachine')
+                $trust.Open('ReadWrite, OpenExistingOnly')
+                $public=[Security.Cryptography.X509Certificates.X509CertificateLoader]::LoadCertificate($certificate.RawData)
+                try { $trust.Add($public) } finally { $public.Dispose() }
+                $configSource=Join-Path $TestDrive "config-$nonce.json"
+                [IO.File]::WriteAllText($configSource,'{"fixture":"native-configuration-sentinel"}')
+                $configurationHash=(Get-FileHash -LiteralPath $configSource).Hash
+                $planned+=@($layout.config)
+                $httpsBindings=@(foreach ($name in $names) { @{hostname=$name;port=$port;certificateThumbprint=$thumbprint} })
+                $httpsBindings+=@(@{hostname=$names[0];address='127.0.0.1';port=$ipPort;sni=$false;certificateThumbprint=$thumbprint})
+                $expectedBindings=@(Invoke-TestPrivate Get-ClcCommissioningBinding (,$httpsBindings))
+                $expectedBindings.Count | Should -Be 3
+                Assert-NativeTlsRegistrations $expectedBindings $false
+                $settings=@{ ExpectedRuntimeAccount=$account; RuntimeEnvironment='Staging'; RuntimeCredential=[pscredential]::new($account,$password);
+                    PoolShutdownSeconds=90; PoolIdleSeconds=0; PoolStartMode='AlwaysRunning'; PreloadEnabled=$true; ApplicationInitializationEnabled=$true;
+                    AncmShutdownSeconds=60; LockAncmShutdown=$true; ApplicationConfigurationPath=$configSource;
+                    HttpsBindings=$httpsBindings }
+            }
             $configPath=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
             $before=(Get-FileHash -LiteralPath $configPath).Hash
-            $preview=@(Initialize-ClcDeploymentHost -Operation Preview @inputs)
+            $preview=@(Initialize-ClcDeploymentHost -Operation Preview @inputs @settings)
             $preview.Count | Should -Be 1
             $preview[0] | Should -BeOfType ([pscustomobject])
-            $codes=($preview[0].findings | ForEach-Object { $_.code }) -join ', '
-            $preview[0].status | Should -BeExactly 'Preview' -Because "the unused probe should pass Preview. Findings $codes"
+            $findings=($preview[0].findings | ForEach-Object { "$($_.code) $($_.message)" }) -join ', '
+            if ($Configured -and 'Clc.IisEnvironment' -in @($preview[0].findings | ForEach-Object { $_.code })) {
+                $namesOnImage=@([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -match '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)' })
+                Write-Information "Native fixture machine .NET variable names $($namesOnImage -join ', ')." -InformationAction Continue
+            }
+            $preview[0].status | Should -BeExactly 'Preview' -Because "the unused probe should pass Preview. Findings $findings"
             $preview[0].findings | Should -BeNullOrEmpty
             $preview[0].created | Should -BeNullOrEmpty
             $preview[0].present | Should -BeNullOrEmpty
-            $preview[0].planned.Count | Should -Be 11
+            $preview[0].planned.Count | Should -Be $planned.Count
             @($preview[0].planned | Sort-Object) | Should -Be @($planned | Sort-Object)
             (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $before
             Assert-NativeProbeAbsent $layout $target
 
-            $initialized=@(Initialize-ClcDeploymentHost -Operation Initialize @inputs)
+            if ($Configured) {
+                $invalid=$settings.Clone()
+                $sentinel='fixture-invalid-credential-sentinel-56!'
+                $invalidPassword=[Security.SecureString]::new()
+                foreach ($character in $sentinel.ToCharArray()) { $invalidPassword.AppendChar($character) }
+                try {
+                    $invalid.RuntimeCredential=[pscredential]::new($account,$invalidPassword)
+                    $failure=$null
+                    try { $null=Initialize-ClcDeploymentHost -Operation Initialize @inputs @invalid } catch { $failure=$_ }
+                    if ($null -eq $failure -or $failure.FullyQualifiedErrorId -cnotlike 'Clc.RuntimeCredential*' -or $failure.ToString().Contains($sentinel)) {
+                        throw 'The invalid native credential did not fail preflight with a sanitized finding.'
+                    }
+                } finally { $invalidPassword.Dispose() }
+                (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $before
+                Assert-NativeProbeAbsent $layout $target
+                Assert-NativeTlsRegistrations $expectedBindings $false
+
+                $orphanBinding=$httpsBindings[0].Clone()
+                $orphanSettings=$settings.Clone()
+                $orphanSettings.HttpsBindings=@($orphanBinding)
+                $hostname=$orphanBinding.hostname
+                $netsh=Join-Path ([Environment]::SystemDirectory) 'netsh.exe'
+                foreach ($kind in 'hostname','CCS') {
+                    $appId=[guid]::NewGuid().ToString('B')
+                    $certificateArguments=@()
+                    if ($kind -ceq 'hostname') {
+                        $selector="hostnameport=$($hostname):$port"
+                        $certificateArguments=@("certhash=$thumbprint",'certstorename=MY')
+                    } else { $selector="ccs=$port" }
+                    $null=& $netsh http add sslcert $selector "appid=$appId" @certificateArguments
+                    if ($LASTEXITCODE -ne 0) { throw "Could not create the disposable HTTP.sys $kind registration." }
+                    $registration=$null
+                    try {
+                        $registration=(& $netsh http show sslcert $selector) -join [Environment]::NewLine
+                        if ($LASTEXITCODE -ne 0) { throw "Could not inspect the disposable HTTP.sys $kind registration." }
+                        [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,$port,$hostname) | Should -BeTrue
+                        foreach ($sni in $true,$false) {
+                            $orphanBinding.sni=$sni
+                            $blocked=Initialize-ClcDeploymentHost -Operation Preview @inputs @orphanSettings
+                            $blocked.status | Should -BeExactly 'Blocked' -Because "the orphan $kind registration conflicts with SNI=$sni"
+                            $blocked.findings.code | Should -BeExactly 'Clc.HttpsBinding'
+                            $blocked.findings.message | Should -Match 'already has an HTTP.sys TLS registration'
+                        }
+                        { Initialize-ClcDeploymentHost -Operation Initialize @inputs @orphanSettings } |
+                            Should -Throw -ErrorId 'Clc.HttpsBinding*' -ExpectedMessage '*already has an HTTP.sys TLS registration*'
+                        Assert-NativeProbeAbsent $layout $target
+                        (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $before
+                    } finally {
+                        $currentRegistration=(& $netsh http show sslcert $selector) -join [Environment]::NewLine
+                        if ($LASTEXITCODE -ne 0 -or $currentRegistration -cne $registration -or
+                            -not $currentRegistration.Contains($appId,[StringComparison]::OrdinalIgnoreCase) -or
+                            ($kind -ceq 'hostname' -and -not $currentRegistration.Contains($thumbprint,[StringComparison]::OrdinalIgnoreCase))) {
+                            throw "Cleanup could not confirm the unchanged fixture-owned HTTP.sys $kind registration."
+                        }
+                        $null=& $netsh http delete sslcert $selector
+                        if ($LASTEXITCODE -ne 0) { throw "Could not remove the fixture-owned HTTP.sys $kind registration." }
+                    }
+                    [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,$port,$hostname) | Should -BeFalse
+                    (Initialize-ClcDeploymentHost -Operation Preview @inputs @orphanSettings).status | Should -BeExactly 'Preview'
+                    Assert-NativeProbeAbsent $layout $target
+                    (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $before
+                    Write-Information "Native orphan HTTP.sys $kind registration blocked SNI and non-SNI Preview and non-SNI Initialize before scaffold changes. The owned registration was unchanged and Preview passed after removal." -InformationAction Continue
+                }
+            }
+            $initialized=@(Initialize-ClcDeploymentHost -Operation Initialize @inputs @settings)
             $initialized.Count | Should -Be 1
             $initialized[0] | Should -BeOfType ([pscustomobject])
             $initialized[0].status | Should -BeExactly 'InitializedNeedsConfiguration'
@@ -187,21 +490,125 @@ Describe 'Public native IIS initialization' {
                 $siteState=Get-NativeProbeState $resources.site
                 $poolState=Get-NativeProbeState $resources.pool
                 $siteId=[long]$resources.site.Id
-                $siteState | Should -BeIn @('Stopped','Unknown','Null','COMException 0x800710D8')
+                $allowed=if ($Configured) { @('Stopped') } else { @('Stopped','Unknown','Null','COMException 0x800710D8') }
+                $siteState | Should -BeIn $allowed
                 $poolState | Should -BeExactly 'Stopped'
                 $expectedSiteState=if ($siteState -cin @('Stopped','Unknown')) { $siteState } else { 'Unavailable' }
                 $initialized[0].iis.siteState | Should -BeExactly $expectedSiteState
                 $initialized[0].iis.poolState | Should -BeExactly $poolState
-                $resources.site.Bindings.Count | Should -Be 0
+                Assert-NativeProbeBindings $resources.site.Bindings $expectedBindings
                 $resources.site.get_ServerAutoStart() | Should -BeFalse
                 $resources.pool.get_AutoStart() | Should -BeFalse
                 $workers=$manager.get_WorkerProcesses()
                 ($null -ne $workers) | Should -BeTrue
                 @($workers | Where-Object AppPoolName -IEQ $inputs.ApplicationPoolName).Count | Should -Be 0
-                Write-Information "Native Initialize. Site ID $siteId, site getter $siteState (reported $expectedSiteState), pool getter $poolState, zero bindings, both startup flags disabled and zero dedicated workers." -InformationAction Continue
+                $nativeConfig=$manager.GetApplicationHostConfiguration()
+                $anonymous=$nativeConfig.GetSection('system.webServer/security/authentication/anonymousAuthentication',$inputs.SiteName)
+                $anonymous['enabled'] | Should -BeTrue
+                $anonymous['userName'] | Should -BeNullOrEmpty
+                if ($Configured) {
+                    $snapshot=Invoke-TestPrivate Get-ClcIisBindingSnapshot @($manager,$resources.site)
+                    $snapshot.valid | Should -Be $expectedBindings.Count
+                    Assert-NativeTlsRegistrations $expectedBindings $true
+                    $competing=@{ApplicationId="tls-ci-$nonce";TargetId="tls-ci-$nonce";SiteName="tls-ci-$nonce";ApplicationPoolName="tls-ci-$nonce"}
+                    $competingLayout=Invoke-TestPrivate Get-ClcHostLayout @($competing.ApplicationId)
+                    $boundHash=(Get-FileHash -LiteralPath $configPath).Hash
+                    $blocked=Initialize-ClcDeploymentHost -Operation Preview @competing -HttpsBindings $httpsBindings
+                    $blocked.status | Should -BeExactly 'Blocked'
+                    $blocked.findings.code | Should -BeExactly 'Clc.HttpsBinding'
+                    $blocked.findings.message | Should -Match 'competing host or port bindings'
+                    Assert-NativeProbeAbsent $competingLayout $competing
+                    (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $boundHash
+                    Write-Information 'Native HTTP.sys queries found two SNI registrations and one IP registration. Listener checks refused the competing commissioning plan.' -InformationAction Continue
+                    $resources.pool.ProcessModel.Attributes['password'].IsProtected | Should -BeTrue
+                    $resources.pool.ProcessModel.ShutdownTimeLimit.TotalSeconds | Should -Be 90
+                    $resources.pool.ProcessModel.IdleTimeout.TotalSeconds | Should -Be 0
+                    [string]$resources.pool.StartMode | Should -BeExactly 'AlwaysRunning'
+                    $resources.site.Applications['/']['preloadEnabled'] | Should -BeTrue
+                    $nativeConfig.GetSection('system.webServer/applicationInitialization',$inputs.SiteName)['doAppInitAfterRestart'] | Should -BeTrue
+                    $ancm=$nativeConfig.GetSection('system.webServer/aspNetCore',$inputs.SiteName)
+                    $ancm['shutdownTimeLimit'] | Should -Be 60
+                    [string]$ancm.OverrideModeEffective | Should -BeExactly 'Allow'
+                    ([string]$ancm.GetMetadata('lockAttributes')).Split(',').Trim() | Should -Contain 'shutdownTimeLimit'
+                    $stage=[IO.Directory]::CreateDirectory((Join-Path $TestDrive "stage-$nonce")).FullName
+                    $webConfig=Join-Path $stage 'web.config'
+                    $explicitTimeout='<configuration><system.webServer><aspNetCore shutdownTimeLimit="60" /></system.webServer></configuration>'
+                    [IO.File]::WriteAllText($webConfig,$explicitTimeout)
+                    { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($manager,$resources.site,$stage) } |
+                        Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*site-locked ANCM attribute 'shutdownTimeLimit'*"
+                    [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore configSource="ancm.config" /></system.webServer></configuration>')
+                    { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($manager,$resources.site,$stage) } |
+                        Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*declare its ANCM configuration inline*Remove configSource*'
+                    [IO.File]::WriteAllText($webConfig,(Get-TestWebConfig))
+                    Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($manager,$resources.site,$stage)
+                    # IIS allows one lock form per section, so use a private copy for the exception list.
+                    $copyPath=Join-Path $stage 'applicationHost.config'
+                    $document=[xml]::new()
+                    $document.XmlResolver=$null
+                    $document.Load($configPath)
+                    $copiedAncm=$document.SelectSingleNode("/configuration/location[@path='$($inputs.SiteName)']/system.webServer/aspNetCore")
+                    $copiedAncm.RemoveAttribute('lockAttributes')
+                    $copiedAncm.SetAttribute('lockAllAttributesExcept','stdoutLogEnabled')
+                    $document.Save($copyPath)
+                    [IO.File]::WriteAllText($webConfig,$explicitTimeout)
+                    $copyManager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
+                    try {
+                        $copySite=$copyManager.Sites[$inputs.SiteName]
+                        { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($copyManager,$copySite,$stage) } |
+                            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*site-locked ANCM attribute 'shutdownTimeLimit'*"
+                        $copyAncm=$copyManager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$copySite.Name)
+                        $copyAncm.SetMetadata('lockAllAttributesExcept','stdoutLogEnabled,shutdownTimeLimit')
+                        Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($copyManager,$copySite,$stage)
+                        [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore processPath="dotnet" /></system.webServer></configuration>')
+                        { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($copyManager,$copySite,$stage) } |
+                            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*site-locked ANCM attribute 'processPath'*"
+                    } finally { $copyManager.Dispose() }
+                    $copiedAncm.RemoveAttribute('lockAllAttributesExcept')
+                    $copiedAncm.ParentNode.ParentNode.SetAttribute('overrideMode','Deny')
+                    $document.Save($copyPath)
+                    $copyManager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
+                    try {
+                        $copySite=$copyManager.Sites[$inputs.SiteName]
+                        $copyAncm=$copyManager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$copySite.Name)
+                        Write-Information "Native ANCM whole-section lock at site scope reported OverrideModeEffective=$($copyAncm.OverrideModeEffective) and IsLocked=$($copyAncm.IsLocked)." -InformationAction Continue
+                        [string]$copyAncm.OverrideModeEffective | Should -BeExactly 'Deny'
+                        [string]$copyAncm.GetMetadata('lockAttributes') | Should -BeNullOrEmpty
+                        [string]$copyAncm.GetMetadata('lockAllAttributesExcept') | Should -BeNullOrEmpty
+                        $published=Get-TestWebConfig
+                        foreach ($candidate in @($published,($published -creplace '<aspNetCore [^>]+ />','<aspNetCore />'))) {
+                            [IO.File]::WriteAllText($webConfig,$candidate)
+                            { Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($copyManager,$copySite,$stage) } |
+                                Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*locks the entire ANCM section*Remove the aspNetCore declaration*'
+                        }
+                        [IO.File]::WriteAllText($webConfig,($published -creplace '<aspNetCore [^>]+ />',''))
+                        Invoke-TestPrivate Assert-ClcAncmAttributeLocks @($copyManager,$copySite,$stage)
+                    } finally { $copyManager.Dispose() }
+                    (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $boundHash
+                    Write-Information 'Native ANCM preflight checked whole-section locks, named attributes, exception lists, inheritance and configSource rejection.' -InformationAction Continue
+                    $environment=@($resources.pool.GetCollection('environmentVariables') | Where-Object { $_['value'] -ceq 'Staging' } | ForEach-Object { $_['name'] })
+                    $environment | Should -Contain 'ASPNETCORE_ENVIRONMENT'
+                    $environment | Should -Contain 'DOTNET_ENVIRONMENT'
+                    (Get-FileHash -LiteralPath $layout.config).Hash | Should -BeExactly $configurationHash
+                    $validation=Test-ClcDeploymentHost -ApplicationId $inputs.ApplicationId -TargetId $inputs.TargetId -ExpectedRuntimeAccount $account -RuntimeEnvironment Staging
+                    $validation.status | Should -BeExactly 'ReadyForFirstDeployment' -Because (($validation.findings | ForEach-Object { $_.message }) -join ' ')
+                    Assert-NativeKeyRootAccess (Join-Path $TestDrive "key-access-$nonce") $user $password
+                    Assert-NativeConfigurationAccess (Join-Path $TestDrive "config-access-$nonce") $user $password
+                }
+                Write-Information "Native Initialize. Site ID $siteId, site getter $siteState (reported $expectedSiteState), pool getter $poolState, $($resources.site.Bindings.Count) bindings, both startup flags disabled and zero dedicated workers." -InformationAction Continue
             } finally { $manager.Dispose() }
 
-            foreach ($path in $paths) { Assert-NativeProbeDirectory $path }
+            if ($Configured) {
+                Assert-NativeProbeDirectory $layout.root $runtimeSid Traverse None
+                Assert-NativeProbeDirectory $layout.application $runtimeSid ReadAndExecute
+                Assert-NativeProbeDirectory ([IO.Path]::GetDirectoryName($layout.config)) $runtimeSid ReadAndExecute
+                Assert-NativeProbeDirectory $layout.keys $runtimeSid Modify
+                Assert-NativeProbeDirectory $layout.logs $runtimeSid Modify
+                foreach ($path in @($layout.deployment,$layout.inbox)) { Assert-NativeProbeDirectory $path }
+                $runtimeRule=(Get-Acl -LiteralPath $layout.config).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
+                    Where-Object { $_.IdentityReference.Value -ceq $runtimeSid }
+                $runtimeRule.IsInherited | Should -BeTrue
+                Write-Information 'Native commissioning verified SID grants and inheritance, encrypted IIS credentials, site ANCM and authentication, lifecycle settings, three HTTPS bindings and first-deployment host validation.' -InformationAction Continue
+            } else { foreach ($path in $paths) { Assert-NativeProbeDirectory $path } }
             $hostRecord=Invoke-TestPrivate Read-ClcLocalRecord @($layout.hostRecord,'host')
             $state=Invoke-TestPrivate Read-ClcLocalRecord @($layout.state,'state')
             $hostRecord.schemaVersion | Should -Be 2
@@ -218,7 +625,7 @@ Describe 'Public native IIS initialization' {
             $recordHashes=(Get-FileHash -LiteralPath $records).Hash
             $iisHash=(Get-FileHash -LiteralPath $configPath).Hash
             foreach ($operation in 'Preview','Initialize') {
-                $repeat=@(Initialize-ClcDeploymentHost -Operation $operation @inputs)
+                $repeat=@(Initialize-ClcDeploymentHost -Operation $operation @inputs @settings)
                 $repeat.Count | Should -Be 1
                 $repeat[0].status | Should -BeExactly 'AlreadyInitialized'
                 (Get-FileHash -LiteralPath $records).Hash | Should -Be $recordHashes
@@ -226,9 +633,55 @@ Describe 'Public native IIS initialization' {
             }
             Write-Information 'Native Initialize verified all protected directories and both record contracts, including the actual IIS site ID and empty state. Repeated Preview and Initialize returned AlreadyInitialized with unchanged records and IIS configuration.' -InformationAction Continue
         } finally {
-            Remove-NativeProbe $target $nonce $layout.root
-            Assert-NativeProbeAbsent $layout $target
-            Write-Information 'Native IIS qualification cleanup verified the test site, pool and namespace are absent.' -InformationAction Continue
+            try {
+                Remove-NativeProbe $target $nonce $layout.root $runtimeSid $expectedBindings $configurationHash
+                Assert-NativeProbeAbsent $layout $target
+                Assert-NativeTlsRegistrations $expectedBindings $false
+            } finally {
+                if ($null -ne $trust) { if ($null -ne $certificate) { $trust.Remove($certificate) }; $trust.Dispose() }
+                if ($null -ne $certificate) { Remove-Item -LiteralPath "Cert:\LocalMachine\My\$thumbprint" -DeleteKey; $certificate.Dispose() }
+                if ($hasLogon) { [Clc.Test.BatchLogon]::Set($user.SID,$false) }
+                if ($null -ne $user) { Remove-LocalUser -SID $user.SID }
+                if ($null -ne $password) { $password.Dispose() }
+            }
+            Write-Information 'Native IIS qualification cleanup verified the test site, pool, namespace and HTTP.sys registrations are absent.' -InformationAction Continue
         }
+    }
+
+    It 'blocks an orphan location observed by the native IIS API in an isolated configuration copy' {
+        if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'Native IIS qualification requires the designated disposable GitHub-hosted runner.'
+        }
+        Invoke-TestPrivate Assert-ClcPlatform
+        $nonce=[guid]::NewGuid().ToString('N')
+        $target=@{ApplicationId="location-ci-$nonce";TargetId="location-ci-$nonce";
+            SiteName="orphan-ci-$nonce";ApplicationPoolName="orphan-ci-$nonce"}
+        $layout=Invoke-TestPrivate Get-ClcHostLayout @($target.ApplicationId)
+        Assert-NativeProbeAbsent $layout $target
+
+        # The native site removal API also removes its location. Model a retained entry in scratch.
+        $nativePath=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
+        $nativeHash=(Get-FileHash -LiteralPath $nativePath).Hash
+        $copyPath=Join-Path $TestDrive 'applicationHost.config'
+        $document=[xml]::new()
+        $document.XmlResolver=$null
+        $document.Load($nativePath)
+        $location=$document.CreateElement('location')
+        $location.SetAttribute('path',$target.SiteName)
+        $location.InnerXml='<system.webServer><security><authentication><anonymousAuthentication enabled="false" /></authentication></security></system.webServer>'
+        $null=$document.DocumentElement.AppendChild($location)
+        $document.Save($copyPath)
+        $copyHash=(Get-FileHash -LiteralPath $copyPath).Hash
+        Mock Open-ClcIis -ModuleName Clc.Deployment { [Microsoft.Web.Administration.ServerManager]::new($copyPath) }
+
+        Assert-NativeProbeAbsent $layout $target -RetainedLocation
+        $blocked=Initialize-ClcDeploymentHost -Operation Preview @target
+        $blocked.status | Should -BeExactly 'Blocked' -Because ($blocked.findings.message -join ' ')
+        $blocked.findings.code | Should -BeExactly 'Clc.ExistingResources'
+        { Initialize-ClcDeploymentHost -Operation Initialize @target } | Should -Throw -ErrorId 'Clc.ExistingResources*'
+        Assert-NativeProbeAbsent $layout $target -RetainedLocation
+        (Get-FileHash -LiteralPath $copyPath).Hash | Should -BeExactly $copyHash
+        (Get-FileHash -LiteralPath $nativePath).Hash | Should -BeExactly $nativeHash
+        Write-Information 'Native retained IIS location blocked Preview and Initialize with unchanged IIS configuration and no scaffold.' -InformationAction Continue
     }
 }

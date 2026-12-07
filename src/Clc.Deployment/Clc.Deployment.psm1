@@ -10,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Private/ReleaseTag.ps1"
 . "$PSScriptRoot/Private/Access.ps1"
 . "$PSScriptRoot/Private/Iis.ps1"
+. "$PSScriptRoot/Private/Commissioning.ps1"
 . "$PSScriptRoot/Private/Host.ps1"
 . "$PSScriptRoot/Private/State.ps1"
 . "$PSScriptRoot/Private/Files.ps1"

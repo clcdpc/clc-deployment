@@ -49,7 +49,14 @@ function Get-VerificationFingerprint {
 }
 $inputFingerprint=Get-VerificationFingerprint
 $configuration = New-PesterConfiguration
-$configuration.Run.Path = Join-Path $repository 'tests'
+$tests=Join-Path $repository 'tests'
+$configuration.Run.Path=$tests
+if ($env:CLC_REQUIRE_NATIVE_INITIALIZE -ceq '1') {
+    $native=@('HostPreflight.Tests.ps1','NativeInitialization.Tests.ps1')
+    $configuration.Run.Path=@(Get-ChildItem -LiteralPath $tests -File -Filter '*.Tests.ps1' -Recurse |
+        Sort-Object -Property { $_.Name -notin $native },FullName | Select-Object -ExpandProperty FullName)
+    $configuration.Run.SkipRemainingOnFailure='Run'
+}
 $configuration.Run.PassThru = $true
 $configuration.Output.Verbosity = 'Normal'
 $result = Invoke-Pester -Configuration $configuration

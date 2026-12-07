@@ -134,6 +134,22 @@ namespace Clc.Host {
         }
 
         private static uint Access(byte[] sd, string sid, bool current, string[] workerGroups) {
+            var descriptor=new RawSecurityDescriptor(sd,0);
+            bool mapped=false;
+            foreach (var ace in descriptor.DiscretionaryAcl) {
+                if (!(ace is CommonAce rule) || (rule.AccessMask & unchecked((int)0xf0000000))==0) continue;
+                int rights=rule.AccessMask & 0x0fffffff;
+                if ((rule.AccessMask & unchecked((int)0x80000000))!=0) rights|=0x120089;
+                if ((rule.AccessMask & 0x40000000)!=0) rights|=0x120116;
+                if ((rule.AccessMask & 0x20000000)!=0) rights|=0x1200a0;
+                if ((rule.AccessMask & 0x10000000)!=0) rights|=0x1f01ff;
+                rule.AccessMask=rights;
+                mapped=true;
+            }
+            if (mapped) {
+                sd=new byte[descriptor.BinaryLength];
+                descriptor.GetBinaryForm(sd,0);
+            }
             IntPtr rm=IntPtr.Zero, context=IntPtr.Zero, granted=IntPtr.Zero, error=IntPtr.Zero;
             using (var identity=WindowsIdentity.GetCurrent()) {
                 try {
@@ -142,8 +158,14 @@ namespace Clc.Host {
                         if (identity.User.Value!=sid || !AuthzInitializeContextFromToken(0,identity.Token,rm,IntPtr.Zero,new Luid(),IntPtr.Zero,out context)) throw Failure();
                     } else {
                         var user=new SecurityIdentifier(sid); byte[] data=new byte[user.BinaryLength]; user.GetBinaryForm(data,0);
-                        // Require S4U group evidence. Never silently omit groups or downgrade to SID-only.
-                        if (!AuthzInitializeContextFromSid(4,data,rm,IntPtr.Zero,new Luid(),IntPtr.Zero,out context)) throw Failure();
+                        // A local SAM account can use Authz's account group lookup on workgroup hosts without S4U.
+                        // Require S4U for other identities and never request a SID-only context.
+                        uint flags=4;
+                        try {
+                            var name=user.Translate(typeof(NTAccount)).Value;
+                            if (name.StartsWith(Environment.MachineName+"\\",StringComparison.OrdinalIgnoreCase)) flags=0;
+                        } catch (IdentityNotMappedException) { }
+                        if (!AuthzInitializeContextFromSid(flags,data,rm,IntPtr.Zero,new Luid(),IntPtr.Zero,out context)) throw Failure();
                     }
                     if (workerGroups.Length != 0) {
                         // Discard membership specific to the observation logon. IIS uses Batch or Service.

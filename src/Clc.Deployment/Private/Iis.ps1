@@ -87,8 +87,16 @@ function Open-ClcIis {
             -not $type.Assembly.Location.Equals($path,[StringComparison]::OrdinalIgnoreCase)) {
             Stop-ClcError Clc.IisUnavailable 'The IIS ServerManager type has an unexpected assembly identity or location. Use a fresh x64 PowerShell process.'
         }
-        try { return [Activator]::CreateInstance($type) }
+        try { $manager=[Activator]::CreateInstance($type) }
         catch { Stop-ClcError Clc.IisUnavailable 'Could not initialize IIS ServerManager. Check local IIS configuration access and IIS diagnostics.' }
+        try {
+            $redirection=$manager.GetRedirectionConfiguration().GetSection('configurationRedirection')
+            if ($redirection['enabled'] -ne $false) { throw 'Shared IIS configuration.' }
+            return $manager
+        } catch {
+            $manager.Dispose()
+            Stop-ClcError Clc.IisSettings 'Use verifiable local IIS configuration on the dedicated host. Check IIS Shared Configuration.'
+        }
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 
@@ -134,13 +142,17 @@ function Test-ClcIisPoolSettings {
 }
 
 function Get-ClcIisWorkerGroups {
-    param($Pool)
-    $poolSid=Resolve-ClcRuntimeSid ('IIS APPPOOL\'+$Pool.Name)
+    param($Pool,[switch] $Prospective)
     $manual=$Pool.ProcessModel['manualGroupMembership']
-    if ($poolSid -notlike 'S-1-5-82-*' -or $manual -isnot [bool]) {
-        Stop-ClcError Clc.RuntimeIdentity 'Verify the IIS pool identity and its manualGroupMembership setting.'
+    if ($manual -isnot [bool]) {
+        Stop-ClcError Clc.RuntimeIdentity 'Verify the IIS pool manualGroupMembership setting.'
     }
-    $poolSid
+    if (-not $Prospective) {
+        # Resolve the virtual account only after IIS has registered the pool.
+        $poolSid=Resolve-ClcRuntimeSid ('IIS APPPOOL\'+$Pool.Name)
+        if ($poolSid -notlike 'S-1-5-82-*') { Stop-ClcError Clc.RuntimeIdentity 'Verify the registered IIS pool SID.' }
+        $poolSid
+    }
     if (-not $manual) { 'S-1-5-32-568' } # IIS adds IIS_IUSRS to the worker token.
     switch ([string]$Pool.ProcessModel['logonType']) {
         { $_ -in 'LogonBatch','0' }   { 'S-1-5-3' }
@@ -163,33 +175,27 @@ function Add-ClcIisResources {
     $pool.Enable32BitAppOnWin64=$false
     $pool.ProcessModel.MaxProcesses=1
     $pool.ProcessModel.LoadUserProfile=$true
+    $pool.ProcessModel['setProfileEnvironment']=$true
     $pool.ProcessModel.IdentityType='ApplicationPoolIdentity'
     $pool.Recycling.DisallowOverlappingRotation=$true
 
-    # The IIS site schema allows an omitted bindings collection. The typed
-    # Add overloads require a binding, so add the site configuration element.
+    # Create the typed configuration element without the binding required by the string Add overloads.
     $id=1L
     $used=[Collections.Generic.HashSet[long]]::new()
     foreach ($existing in $Manager.Sites) { $null=$used.Add([long]$existing.Id) }
     while ($used.Contains($id)) { $id++ }
-    $sites=$Manager.GetApplicationHostConfiguration().GetSection('system.applicationHost/sites').GetCollection()
+    $sites=$Manager.Sites
     $site=$sites.CreateElement('site')
-    $site['name']=$Target.siteName
-    $site['id']=$id
-    $site['serverAutoStart']=$false
+    $site.Name=$Target.siteName
+    $site.Id=$id
+    $site.ServerAutoStart=$false
     # Clear inherited siteDefaults bindings before this element is committed.
     $site.GetCollection('bindings').Clear()
-    $apps=$site.GetCollection()
-    $app=$apps.CreateElement('application')
-    $app['path']='/'
-    $app['applicationPool']=$Target.applicationPoolName
-    $directories=$app.GetCollection()
-    $directory=$directories.CreateElement('virtualDirectory')
-    $directory['path']='/'
-    $directory['physicalPath']=$Target.applicationRoot
-    $null=$directories.Add($directory)
-    $null=$apps.Add($app)
+    $app=$site.Applications.Add('/',$Target.applicationRoot)
+    $app.ApplicationPoolName=$Target.applicationPoolName
+    $app['serviceAutoStartEnabled']=$false
     $null=$sites.Add($site)
+    return @{site=$site;pool=$pool}
 }
 function Get-ClcIisRuntimeState {
     param($Resource,[ValidateSet('site','pool')][string] $Kind,[switch] $UnboundInitialization)
@@ -292,7 +298,7 @@ function Get-ClcLocalUnicastAddresses {
 }
 
 function Get-ClcIisBindingSnapshot {
-    param($Manager,$Site)
+    param($Manager,$Site,[switch] $Planning)
     $count=$Site.Bindings.Count
     $endpoints=[Collections.Generic.SortedDictionary[string,ipaddress[]]]::new([StringComparer]::Ordinal)
     $result=@{configured=$count;valid=0;endpoints=$endpoints;signature='';findings=@()}
@@ -329,13 +335,15 @@ function Get-ClcIisBindingSnapshot {
                 $valid=$false
                 $null=$messages.Add('Configure each binding with an active local unicast address or a wildcard with a local address in its family.')
             }
-            $signature="$uri|$address|$allUnassigned|$([int]$binding.SslFlags)|$($binding.CertificateStoreName)|$thumbprint"
+            $signature="$uri|$address|$allUnassigned|$([int]$binding.SslFlags)|$(([string]$binding.CertificateStoreName).ToUpperInvariant())|$thumbprint"
             $entries.Add(@{name=$name;port=$port;address=$address;local=$addresses;sni=([int]$binding.SslFlags -eq 1);uri=$uri;signature=$signature;valid=$valid})
         }
         # Keep hostname/port routes unique even across disjoint addresses.
         # On overlapping listeners require distinct SNI names for TLS isolation.
         $inspected=0
-        foreach ($other in $Manager.Sites) {
+        $sites=@($Manager.Sites)
+        if ($Planning) { $sites+=@($Site) }
+        foreach ($other in $sites) {
             Assert-ClcDeadline $clock 30
             foreach ($binding in $other.Bindings) {
                 if (++$inspected -gt 4096) { throw 'Binding inspection limit.' }
@@ -405,7 +413,8 @@ function Invoke-ClcIisChange {
             StartPool { if ((Get-ClcIisRuntimeState $resources.pool pool) -cne 'Started') { $null=$resources.pool.Start() } }
             StartSite { if ((Get-ClcIisRuntimeState $resources.site site) -cne 'Started') { $null=$resources.site.Start() } }
         }
-        Assert-ClcDeadline $clock 60
+        $seconds=if ($Operation -eq 'StopPool') { [Math]::Max(60,[int]$HostContext['iisStopSeconds']) } else { 60 }
+        Assert-ClcDeadline $clock $seconds
     } finally { $manager.Dispose() }
 }
 
@@ -422,45 +431,121 @@ function Get-ClcLiveIisState {
 
 function Wait-ClcIisState {
     param($HostContext,[ValidateSet('Stopped','Started')][string] $State)
+    $seconds=if ($State -ceq 'Stopped') { [Math]::Max(60,[int]$HostContext['iisStopSeconds']) } else { 60 }
     $clock=[Diagnostics.Stopwatch]::StartNew()
     do {
         $iis=Get-ClcLiveIisState $HostContext
-        if ($clock.Elapsed.TotalSeconds -lt 60 -and $iis.siteState -ceq $State -and $iis.poolState -ceq $State -and
+        if ($clock.Elapsed.TotalSeconds -lt $seconds -and $iis.siteState -ceq $State -and $iis.poolState -ceq $State -and
             $iis.workerCount -le 1 -and ($State -ceq 'Started' -or $iis.workerCount -eq 0)) { return $iis }
         Start-Sleep -Milliseconds 500
-    } while ($clock.Elapsed.TotalSeconds -lt 60)
-    Stop-ClcError Clc.IisStateUnknown 'Could not verify the requested site, pool and worker state within 60 seconds. Inspect IIS before recovery.'
+    } while ($clock.Elapsed.TotalSeconds -lt $seconds)
+    Stop-ClcError Clc.IisStateUnknown "Could not verify the requested site, pool and worker state within $seconds seconds. Inspect IIS before recovery."
 }
 
+function Get-ClcMachineEnvironment {
+    return [Environment]::GetEnvironmentVariables('Machine')
+}
+
+function Assert-ClcAncmAttributeLocks {
+    param($Manager,$Site,[string] $ApplicationRoot)
+    $path=Join-Path $ApplicationRoot 'web.config'
+    if (-not (Test-ClcStorageEntry $path)) { return }
+    $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Site.Name)
+    $sectionLocked=[string]$ancm.OverrideModeEffective -ceq 'Deny'
+    $split=[StringSplitOptions]'RemoveEmptyEntries, TrimEntries'
+    $locks=([string]$ancm.GetMetadata('lockAttributes')).Split([char]',',$split)
+    $exceptions=([string]$ancm.GetMetadata('lockAllAttributesExcept')).Split([char]',',$split)
+    if (-not $sectionLocked -and -not $locks.Count -and -not $exceptions.Count) { return }
+    $lockedAttributes=@(foreach ($attribute in $ancm.Schema.AttributeSchemas) {
+        if ($locks -contains '*' -or $locks -icontains $attribute.Name -or
+            ($exceptions.Count -and $exceptions -inotcontains $attribute.Name)) { $attribute.Name }
+    })
+    if (-not $sectionLocked -and -not $lockedAttributes.Count) { return }
+
+    # Read only the protected release file. IIS must not load the staged configuration.
+    $handles=[Collections.Generic.List[IDisposable]]::new()
+    try {
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        $facts=Get-ClcPathObservation $path $handles
+        $stream=Open-ClcReadFile $path $facts $handles
+        if ($stream.Length -gt $script:ClcLimits.File) { Stop-ClcError Clc.IisSettings 'The release web.config exceeds the supported file size.' }
+        $settings=[Xml.XmlReaderSettings]::new()
+        $settings.DtdProcessing='Prohibit'
+        $settings.XmlResolver=$null
+        $settings.MaxCharactersInDocument=$script:ClcLimits.File
+        $reader=[Xml.XmlReader]::Create($stream,$settings)
+        try {
+            # IIS reads the section directly under configuration or inside a location.
+            $elements=[string[]]::new(4)
+            while ($reader.Read()) {
+                Assert-ClcDeadline $clock 30
+                $depth=$reader.Depth
+                if ($reader.NodeType -ne 'Element' -or $depth -gt 3) { continue }
+                $elements[$depth]=$reader.Name
+                if ($reader.Name -ceq 'aspNetCore' -and $depth -ge 2 -and $elements[0] -ceq 'configuration' -and
+                    $elements[$depth-1] -ceq 'system.webServer' -and ($depth -eq 2 -or $elements[1] -ceq 'location')) {
+                    if ($sectionLocked) {
+                        Stop-ClcError Clc.IisSettings 'IIS locks the entire ANCM section for this site. Remove the aspNetCore declaration from the release web.config to inherit the IIS settings.'
+                    }
+                    if ($null -ne $reader.GetAttribute('configSource')) {
+                        Stop-ClcError Clc.IisSettings 'The release must declare its ANCM configuration inline in web.config when the site locks ANCM attributes. Remove configSource before publishing.'
+                    }
+                    foreach ($name in $lockedAttributes) {
+                        if ($null -ne $reader.GetAttribute($name)) {
+                            Stop-ClcError Clc.IisSettings "The release web.config sets the site-locked ANCM attribute '$name'. Remove the attribute to inherit the IIS setting."
+                        }
+                    }
+                }
+            }
+            Assert-ClcDeadline $clock 30
+        } finally { $reader.Dispose() }
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'Clc.*') { throw }
+        Stop-ClcError Clc.IisSettings 'Could not inspect the release web.config for site-managed ANCM attribute locks. Verify that it uses well-formed XML without a document type.'
+    } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+}
 
 function Test-ClcIisEnvironment {
-    param($Manager,$Resources,[string] $Environment,[switch] $SkipApplicationConfiguration)
+    param($Manager,$Resources,[string] $Environment,[switch] $SkipApplicationConfiguration,[switch] $AllowUnset,
+        [switch] $InspectSiteConfiguration,[string] $RuntimeSid,[string[]] $WorkerGroups=@())
     $seen=0
     $values=[Collections.Generic.List[object]]::new()
-    $machine=[Environment]::GetEnvironmentVariables('Machine')
+    $machine=Get-ClcMachineEnvironment
     foreach ($key in $machine.Keys) {
         if ($key -imatch '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)') { $values.Add(@{name=$key;value=$machine[$key]}) }
     }
-    foreach ($element in $Resources.pool.GetCollection('environmentVariables')) {
-        $values.Add(@{name=$element['name'];value=$element['value']})
+    $pools=@($Resources.pool)
+    if ($Manager.PSObject.Properties['ApplicationPoolDefaults']) { $pools+=@($Manager.ApplicationPoolDefaults) }
+    foreach ($pool in $pools) {
+        foreach ($element in $pool.GetCollection('environmentVariables')) {
+            $values.Add(@{name=$element['name'];value=$element['value']})
+        }
     }
     # Observe effective application-level selectors only once a web.config exists.
     $root=$Resources.site.Applications['/'].VirtualDirectories['/'].PhysicalPath
     $webConfig=Join-Path $root 'web.config'
+    $ancm=$null
     if (-not $SkipApplicationConfiguration -and (Test-ClcStorageEntry $webConfig)) {
         Assert-ClcStoragePath $webConfig
-        $config=$Manager.GetWebConfiguration($Resources.site.Name)
-        $ancm=$config.GetSection('system.webServer/aspNetCore')
+        $null=Assert-ClcAccess $webConfig $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups
+        $ancm=$Manager.GetWebConfiguration($Resources.site.Name).GetSection('system.webServer/aspNetCore')
         if ($ancm['hostingModel'].ToString() -ine 'inprocess') { return $false }
+    } elseif ($InspectSiteConfiguration) {
+        # Recovery can skip the failed application's web.config while still checking trusted site policy.
+        $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Resources.site.Name)
+    }
+    if ($null -ne $ancm) {
         foreach ($element in $ancm.GetCollection('environmentVariables')) {
             $values.Add(@{name=$element['name'];value=$element['value']})
         }
     }
     foreach ($entry in $values) {
+        # CLI-only settings and the legacy multilevel lookup switch do not select the .NET 10 IIS runtime.
+        if ($entry.name -iin @('DOTNET_NOLOGO','DOTNET_SKIP_FIRST_TIME_EXPERIENCE','DOTNET_MULTILEVEL_LOOKUP')) { continue }
         if ($entry.name -iin @('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')) {
             $seen++
             if ($entry.value -cne $Environment) { return $false }
         } elseif ($entry.name -imatch '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)') { return $false }
     }
-    return $seen -gt 0 -or $Environment -ceq 'Production'
+    return $seen -gt 0 -or $AllowUnset -or $Environment -ceq 'Production'
 }

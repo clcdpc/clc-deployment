@@ -16,6 +16,8 @@ if ($env:GITHUB_SERVER_URL -cne 'https://github.com') { throw 'Only GitHub.com i
 if ($ApplicationId -cnotmatch '^[a-z0-9][a-z0-9-]{0,52}$' -or $IntegrationBranch -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_/-]{0,99}$' -or
     $RunnerGroup.Length -gt 128 -or $RunnerGroup -match '[\x00-\x1f\x7f]' -or $ReleaseTagPattern -cne 'v*') { throw 'Invalid setup input.' }
 $EnvironmentName = $ApplicationId + '-' + $Channel.ToLowerInvariant()
+$commissioningName = "$EnvironmentName-commissioning"
+$commissioningEnvironments = @()
 $expectedLabels = @('self-hosted','Windows','X64',$EnvironmentName)
 $repository = $env:GITHUB_REPOSITORY
 $owner = $repository.Split('/')[0]
@@ -297,8 +299,13 @@ Add-Category 'Workflow trigger' '6-configure-the-release-workflow' "$repoUrl/tre
 }
 
 Add-Category 'Environment' '4-create-deployment-environments' "$repoUrl/settings/environments" "Repository Settings > Environments > $EnvironmentName > Deployment branches and tags / Deployment protection rules" 'No restriction for deployment branches and tags; no required reviewers, wait timers or additional deployment approval rules.' {
-    $environments = Read-List "$repoPath/environments" 'environments'
-    foreach ($item in $environments) { Require-Strings $item @('name') }
+    try {
+        $environments = Read-List "$repoPath/environments" 'environments'
+        foreach ($item in $environments) { Require-Strings $item @('name') }
+    } catch [IO.InvalidDataException] {
+        return Observation -Manual "$($_.Exception.Message) If using commissioning, confirm that $commissioningName allows only the master branch and no tags."
+    }
+    $script:commissioningEnvironments = @($environments | Where-Object { $_.name -ieq $commissioningName })
     $found = @($environments | Where-Object { $_.name -ieq $EnvironmentName })
     if (-not $found.Count) { return Observation -Missing "Environment $EnvironmentName does not exist." }
     if ($found.Count -ne 1) { Uncertain 'Contradictory environment list.' }
@@ -321,6 +328,29 @@ Add-Category 'Environment' '4-create-deployment-environments' "$repoUrl/settings
         }
     }
     Observation -Missing $missing -Manual $manual -Confirmed "$EnvironmentName allows automatic version-tag deployment."
+}
+
+if ($commissioningEnvironments.Count) {
+    Add-Category 'Commissioning environment' 'commissioning-environments' "$repoUrl/settings/environments" "Repository Settings > Environments > $commissioningName > Deployment branches and tags" 'Selected branches and tags with exactly one Branch rule for master and no tag rules.' {
+        if ($commissioningEnvironments.Count -ne 1) { Uncertain 'Contradictory commissioning environment list.' }
+        $environment = $commissioningEnvironments[0]
+        if (-not $environment.Contains('deployment_branch_policy')) { Uncertain 'Commissioning environment branch settings unavailable.' }
+        $policy = $environment.deployment_branch_policy
+        if ($null -ne $policy) { Require-Bools $policy @('protected_branches','custom_branch_policies') }
+        if ($null -eq $policy -or $policy.protected_branches -or -not $policy.custom_branch_policies) {
+            return Observation -Missing 'Choose Selected branches and tags for commissioning.'
+        }
+        $path = "$repoPath/environments/$([uri]::EscapeDataString($environment.name))/deployment-branch-policies"
+        $rules = Read-List $path 'branch_policies'
+        foreach ($rule in $rules) {
+            Require-Strings $rule @('name','type')
+            if ($rule.type -cnotin @('branch','tag')) { Uncertain 'Unsupported commissioning ref type.' }
+        }
+        if ($rules.Count -ne 1 -or $rules[0].type -cne 'branch' -or $rules[0].name -cne 'master') {
+            return Observation -Missing 'Allow exactly the master branch and no tag rules for commissioning.'
+        }
+        Observation -Confirmed "$commissioningName allows only the master branch and no tags."
+    }
 }
 
 if ($RunnerGroup) {

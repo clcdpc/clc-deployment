@@ -4,6 +4,10 @@
   "repository": "example-org/example",
   "integrationBranch": "master",
   "devRuntimeEnvironment": "Production",
+  "commissioning": {
+    "ancmShutdownSeconds": 60,
+    "lockAncmShutdown": true
+  },
   "producer": {
     "workflowPath": ".github/workflows/build.yml",
     "job": "build",

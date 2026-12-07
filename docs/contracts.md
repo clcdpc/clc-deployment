@@ -4,7 +4,7 @@ Import the manifest from a trusted checkout or verified distribution. The module
 
 | Command | Required parameters | Result |
 | --- | --- | --- |
-| `Initialize-ClcDeploymentHost` | `Operation` Preview or Initialize, `ApplicationId`, `TargetId`; optional site and pool overrides (`SiteName`, `ApplicationPoolName`) | Preview, Blocked, InitializedNeedsConfiguration, or AlreadyInitialized |
+| `Initialize-ClcDeploymentHost` | `Operation` Preview or Initialize, `ApplicationId`, `TargetId`. See optional inputs below. | Preview, Blocked, InitializedNeedsConfiguration, or AlreadyInitialized |
 | `Test-ClcDeploymentHost` | `ApplicationId`, `TargetId`, `ExpectedRuntimeAccount`, `RuntimeEnvironment` | NotInitialized, InitializedNeedsConfiguration, ReadyForFirstDeployment, ReadyForDeployment, InvalidConfiguration, or RecoveryRequired |
 | `New-ClcRelease` | `PublishRoot`, `MetadataPath`, `OutputPath` | New deterministic ZIP and digests |
 | `Test-ClcRelease` | `ArchivePath` or `ReleaseTag` | Archive integrity and identity, or release tag identity |
@@ -13,9 +13,39 @@ Import the manifest from a trusted checkout or verified distribution. The module
 
 Use canonical lowercase application and target IDs, up to 64 characters, and explicit DNS hostnames on the managed HTTPS bindings. The expected runtime account is the administrator-selected account name. Set `RuntimeEnvironment` to the expected ASP.NET Core runtime environment on the selected target. `Invoke-ClcIisDeployment` accepts DEV tags with `Production` or `Staging` and stable tags with `Production`. Beta and RC tags are artifact-only. Recovery takes the unresolved attempt GUID and a short nonsecret reason or incident reference. Validation is read-only. Unsafe mutation requests terminate with a `Clc.*` error and an actionable diagnostic.
 
-`Initialize-ClcDeploymentHost` emits one structured result on success or blocked Preview. Existing resources require a matching completed initialization record. An unowned or incomplete installation reports `Clc.ExistingResources`.
+`Initialize-ClcDeploymentHost` emits one structured result on success or blocked Preview. Existing resources require a matching completed initialization record. A retained IIS configuration location for the selected site or one of its child paths also reports `Clc.ExistingResources` during fresh commissioning. An application already assigned to the requested dedicated pool causes `Clc.IisConflict` before provisioning, even if the pool is absent.
 
-In `Preview`, `iis.siteState` and `iis.poolState` describe the intended stopped scaffold. In `InitializedNeedsConfiguration`, they report the observations after IIS commits. The dedicated pool must report `Stopped`. The new site can report `Stopped`, `Unknown` or `Unavailable`. Initialization accepts the last two only for the verified unbound site with both automatic-start flags disabled and zero dedicated workers. `Unavailable` covers a missing state or the native missing runtime object for that site. Other query failures block initialization. Host validation, deployment and recovery still require verifiable runtime states for the operation.
+### Fresh commissioning options
+
+| Parameter | Accepted value and default |
+| --- | --- |
+| `SiteName`, `ApplicationPoolName` | Application ID by default. Matching repeats use recorded names when omitted. |
+| `ExpectedRuntimeAccount` | Optional specific nonadministrator Windows user. Resolution and effective access use its SID. Omission leaves ACL provisioning for the administrator. |
+| `RuntimeEnvironment` | `Production` or `Staging`. The initializer sets `ASPNETCORE_ENVIRONMENT` and `DOTNET_ENVIRONMENT` on the dedicated pool. Omission leaves environment selection to the administrator. |
+| `RuntimeCredential` | Optional `PSCredential` resolving to `ExpectedRuntimeAccount`. Initialize verifies the configured Batch or Service logon and uses the encrypted IIS process-model password attribute. Preview verifies the account and encrypted-attribute support. |
+| `AnonymousAuthentication` | Boolean, defaults to `true` at site scope with the pool identity. If disabled, the consumer must still provide an anonymously reachable readiness endpoint for deployment. |
+| `AncmShutdownSeconds`, `LockAncmShutdown` | Optional inclusive 0–600 second site policy. The Boolean lock defaults to `false` and requires the timeout when `true`. With locked site ANCM attributes, declare the ANCM section inline in `web.config` and inherit the locked settings, including `shutdownTimeLimit` when locked. When IIS locks the entire section, omit the application's ANCM declaration. |
+| `PoolShutdownSeconds`, `PoolIdleSeconds` | Optional inclusive 1–600 and 0–86400 seconds. Zero idle timeout disables idle shutdown. Omission leaves the IIS timeout defaults effective. |
+| `PoolStartMode`, `PreloadEnabled` | `OnDemand` by default or `AlwaysRunning`. Boolean preload defaults to `false` and requires `AlwaysRunning` and the IIS Application Initialization role service. |
+| `ApplicationInitializationEnabled` | Optional Boolean for site `doAppInitAfterRestart`. Setting it requires the IIS Application Initialization role service. |
+| `HttpsBindings` | Optional array of up to 16 binding objects. Each requires `hostname` and the 40-hex-digit `certificateThumbprint`. The optional `port`, `address`, `sni` and `certificateStore` default to `443`, `*`, `true` and `My`. Use a canonical local IPv4 or IPv6 address or `*` for All Unassigned. The certificate store is in LocalMachine. |
+| `ApplicationConfigurationPath` | Optional direct PowerShell input for a reviewed canonical local NTFS file containing a JSON object up to 4 MiB. The command checks strict UTF-8 with an optional BOM, and accepts JSON comments and trailing commas. Initialize publishes the original validated bytes to `Config\application.json` with create-only semantics. |
+
+`Preview` describes the intended IIS states, resources and safe configuration, including `runtimeAccount`, `runtimeGrants`, `credentialsSupplied`, `provisionApplicationConfiguration`, and optional binding and certificate selection. `InitializedNeedsConfiguration` reports observed IIS states and `configurationProvisioned`. Both include the applicable `administratorActions`. The remaining verification uses `Test-ClcDeploymentHost`.
+
+The pool must report `Stopped`, with zero workers and both automatic-start flags disabled. Bound sites must also report `Stopped`. Initialization accepts `Unknown` or `Unavailable` for the verified unbound site only. `Unavailable` covers a missing state or the corresponding native missing runtime object. Host validation, deployment and recovery require verifiable runtime states for the operation.
+
+Initialization verifies HTTPS using the same checks as deployment. It also checks for conflicting HTTP.sys hostname, IP and Centralized Certificate Store registrations and requires explicit certificate selection. It scopes IIS writes to the new site and pool. Matching repeats preserve the completed host, its credentials, bindings, configuration, persistent data and records. The toolkit uses verified local IIS configuration. [IIS binding APIs](https://learn.microsoft.com/en-us/dotnet/api/microsoft.web.administration.bindingcollection.add?view=iis-dotnet) · [ANCM timeout reference](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/iis/web-config)
+
+### Runtime access policy
+
+Initialization assigns the worker SID noninherited Traverse at the application namespace root, inherited Read and Execute on Application and Config, and inherited Modify on Keys and Logs. Administrators and SYSTEM retain ownership and inheritable Full Control. Inbox and Deployment receive no worker write grant. Preflight checks the account and configured logon groups. After the IIS commit, initialization resolves the actual pool SID and rechecks access before writing the records.
+
+- `Clc.InsufficientRuntimeAccess` blocks missing required effective access. Application needs effective read and execute, including files and directories created during replacement. Config needs directory read and traverse plus read of `application.json`. Listing Config can supply Read Attributes on `application.json`. Logs needs effective Modify on its directory and inherited access for new files and directories. Access calculation includes the account groups, pool SID, Batch or Service logon group, and `IIS_IUSRS` when IIS adds it.
+- `Clc.KeyStoreAccess` identifies insufficient directory list, traversal, key creation, effective Read Attributes on the Keys root, effective read on existing files, or inheritance that prevents publishing and reading a new key. A worker that can list the namespace can obtain Read Attributes on its Keys child through that access. File Delete or parent Delete Child can satisfy rename. Maintain control of the key ring for Administrators, SYSTEM, the worker and applicable Creator Owner entries. A ring affects protected application data and is supplied to the elevated validator as application data. Validator implementations must treat key files as untrusted data and avoid activating types or executing inputs from them.
+- `Clc.DeploymentTrustBoundary` blocks unauthorized writers and ownership on Application, Config, Inbox and Deployment, including deployment records, locks, artifacts, staging, backups and recovery evidence. The elevated runner and validators trust those bytes for loading, validation, replacement or recovery. Runtime control of protected parents or native IIS configuration also blocks the operation. Explicit write entries for users whose current administrative authority Windows can verify are accepted on protected storage under its existing owner policy.
+
+Additional read access and functionally equivalent grants are allowed. Logs can have additional writers or Full Control grants because elevated deployment leaves log content to the application. The initializer's ACLs describe recommended defaults. Read-only validation reports blocking findings and accepts harmless extra grants without emitting warnings.
 
 ## Filesystem policies
 
@@ -31,7 +61,11 @@ The native volume root is infrastructure. For resources admitted under the Windo
 
 ## Consumer release configuration contract 3
 
-The consumer's `.clc/release.json` requires `devRuntimeEnvironment` with the exact string `Production` or `Staging`. The shared workflow reads this value from the authenticated tagged revision for DEV deployments. Stable tags always use the `Production` runtime environment. The verified tag determines the deployment channel, target ID and GitHub environment. [Example configuration](examples/shared-release.json) · [Shared workflow routing](shared-release-orchestration.md)
+The consumer's `.clc/release.json` requires `devRuntimeEnvironment` with the exact string `Production` or `Staging`. DEV deployment reads it from the authenticated tagged revision. The commissioning workflow reads it from the protected dispatch commit. Stable tags and Production commissioning use `Production`.
+
+The optional `commissioning` object accepts `anonymousAuthentication`, `ancmShutdownSeconds`, `lockAncmShutdown`, `poolShutdownSeconds`, `poolIdleSeconds`, `poolStartMode`, `preloadEnabled`, and `applicationInitializationEnabled`, with the types and defaults in the PowerShell table. It supplies fresh-host defaults. Use a matching new toolkit pin throughout the consumer workflow chain when adding this object. Omit the setting or use an empty JSON object to use the defaults. [Example configuration](examples/shared-release.json)
+
+The commissioning workflow uses `<target-id>-commissioning`, restricted to the protected `master` branch. Set `CLC_RUNTIME_ACCOUNT` in that environment and in the release environment. Store the optional `CLC_RUNTIME_PASSWORD` secret only in the commissioning environment. Its optional `CLC_HTTPS_BINDINGS` variable supplies the binding JSON array. The `https-bindings` dispatch input overrides that entire array, and `[]` explicitly defers bindings. `site-name` and `pool-name` override the application ID on a fresh host. The workflow uses `.clc/release.json` for durable application policy, and IIS and toolkit defaults for omitted settings. Direct PowerShell calls use explicit parameters and fallbacks from the command table. [Commissioning environments](github-setup.md#commissioning-environments) · [Commissioning workflow example](examples/shared-host-commissioning.yml)
 
 ## Package contract 3
 

@@ -1,12 +1,3 @@
-function Get-ClcSafeFinding {
-    param($ErrorRecord)
-    $code=$ErrorRecord.FullyQualifiedErrorId.Split(',')[0]
-    if ($code -cmatch '^Clc\.[A-Za-z]+$') {
-        return @{code=$code;message=$ErrorRecord.Exception.Message}
-    }
-    return @{code='Clc.OperationFailed';message='A Windows, IIS or filesystem operation failed. Inspect the local host and retained deployment evidence.'}
-}
-
 function Assert-ClcRunnableContext {
     param($Context)
     if ($Context.findings.Count -gt 0) {
@@ -15,7 +6,7 @@ function Assert-ClcRunnableContext {
 }
 
 function Assert-ClcEffectContext {
-    param($Context)
+    param($Context,[string] $ProposedApplicationRoot)
     $manager=Open-ClcIis
     try {
         $target=$Context.target
@@ -28,14 +19,17 @@ function Assert-ClcEffectContext {
             (Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne $Context.runtimeSid -or
             ((Get-ClcIisWorkerGroups $resources.pool) -join ',') -cne ($Context.workerGroups -join ',') -or
             $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature -or
-            -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig)) {
-            Stop-ClcError Clc.IisSettings 'The site, pool, worker identity or group settings, or HTTPS binding changed during deployment.'
+            -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig `
+                -InspectSiteConfiguration -RuntimeSid $Context.runtimeSid -WorkerGroups $Context.workerGroups)) {
+            Stop-ClcError Clc.IisSettings 'The site, pool, worker identity or groups, HTTPS bindings, or runtime environment changed during deployment or recovery.'
         }
+        if ($ProposedApplicationRoot) { Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot }
     } finally { $manager.Dispose() }
     foreach ($name in $script:ClcHostDirectories) {
         Assert-ClcStoragePath (Join-Path $Context.layout.root $name) -Directory
     }
     Assert-ClcHostDirectoryAccess $Context.layout $Context.runtimeSid $Context.workerGroups
+    Assert-ClcRuntimeIisStorage $Context.runtimeSid $Context.workerGroups
     $file=$Context.configurationFile
     $file.stream.Position=0
     try {

@@ -8,6 +8,15 @@ function Stop-ClcError {
     $PSCmdlet.ThrowTerminatingError($record)
 }
 
+function Get-ClcSafeFinding {
+    param($ErrorRecord)
+    $code=$ErrorRecord.FullyQualifiedErrorId.Split(',')[0]
+    if ($code -cmatch '^Clc\.[A-Za-z]+$') {
+        return @{code=$code;message=$ErrorRecord.Exception.Message}
+    }
+    return @{code='Clc.OperationFailed';message='A Windows, IIS or filesystem operation failed. Inspect the local host and retained deployment evidence.'}
+}
+
 function ConvertFrom-ClcJsonElement {
     param([System.Text.Json.JsonElement] $Element)
     switch ($Element.ValueKind) {
