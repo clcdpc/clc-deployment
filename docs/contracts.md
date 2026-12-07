@@ -13,7 +13,7 @@ Import the manifest from a trusted checkout or verified distribution. The module
 
 Use canonical lowercase application and target IDs, up to 64 characters, and explicit DNS hostnames on the managed HTTPS bindings. The expected runtime account is the administrator-selected account name. Set `RuntimeEnvironment` to the expected ASP.NET Core runtime environment on the selected target. `Invoke-ClcIisDeployment` accepts DEV tags with `Production` or `Staging` and stable tags with `Production`. Beta and RC tags are artifact-only. Recovery takes the unresolved attempt GUID and a short nonsecret reason or incident reference. Validation is read-only. Unsafe mutation requests terminate with a `Clc.*` error and an actionable diagnostic.
 
-`Initialize-ClcDeploymentHost` emits one structured result on success or blocked Preview. Existing resources require a matching completed initialization record. A retained IIS configuration location for the selected site or one of its child paths also reports `Clc.ExistingResources` during fresh commissioning.
+`Initialize-ClcDeploymentHost` emits one structured result on success or blocked Preview. Existing resources require a matching completed initialization record. A retained IIS configuration location for the selected site or one of its child paths also reports `Clc.ExistingResources` during fresh commissioning. An application already assigned to the requested dedicated pool causes `Clc.IisConflict` before provisioning, even if the pool is absent.
 
 ### Fresh commissioning options
 
@@ -35,7 +35,7 @@ Use canonical lowercase application and target IDs, up to 64 characters, and exp
 
 The pool must report `Stopped`, with zero workers and both automatic-start flags disabled. Bound sites must also report `Stopped`. Initialization accepts `Unknown` or `Unavailable` for the verified unbound site only. `Unavailable` covers a missing state or the corresponding native missing runtime object. Host validation, deployment and recovery require verifiable runtime states for the operation.
 
-Initialization verifies HTTPS using the same checks as deployment. It also checks for existing HTTP.sys TLS registrations and requires explicit certificate selection. It scopes IIS writes to the new site and pool. Matching repeats preserve the completed host, its credentials, bindings, configuration, persistent data and records. The toolkit uses verified local IIS configuration. [IIS binding APIs](https://learn.microsoft.com/en-us/dotnet/api/microsoft.web.administration.bindingcollection.add?view=iis-dotnet) · [ANCM timeout reference](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/iis/web-config)
+Initialization verifies HTTPS using the same checks as deployment. It also checks for conflicting HTTP.sys hostname, IP and Centralized Certificate Store registrations and requires explicit certificate selection. It scopes IIS writes to the new site and pool. Matching repeats preserve the completed host, its credentials, bindings, configuration, persistent data and records. The toolkit uses verified local IIS configuration. [IIS binding APIs](https://learn.microsoft.com/en-us/dotnet/api/microsoft.web.administration.bindingcollection.add?view=iis-dotnet) · [ANCM timeout reference](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/iis/web-config)
 
 ### Runtime access policy
 

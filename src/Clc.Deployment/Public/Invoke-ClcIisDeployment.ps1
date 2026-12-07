@@ -69,6 +69,7 @@ function Invoke-ClcIisDeployment {
         $configuration=Invoke-ClcApplicationValidation $context $attempt $paths $manifest $paths.stage
 
         Assert-ClcReplacementCapacity $layout $previousFiles $manifest.files
+        Assert-ClcEffectContext $context -ProposedApplicationRoot $paths.stage
         $attempt.phase='Stopping'
         Write-ClcLocalRecord $paths.journal $attempt -Replace
         $iisEffects=$true

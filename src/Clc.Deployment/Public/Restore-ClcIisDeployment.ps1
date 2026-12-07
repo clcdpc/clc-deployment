@@ -71,16 +71,17 @@ function Restore-ClcIisDeployment {
         } elseif ($mayHaveReplaced) {
             Stop-ClcError Clc.BackupInvalid 'Replacement may have begun and no verified backup is recorded. Preserve the attempt for manual reconciliation.'
         }
+        $restoreRoot=$null
         if ($null -ne $context.previous) {
-            $source=if ($attempt.backupVerified) {$paths.backup} else {$layout.application}
-            $configuration=Invoke-ClcApplicationValidation $context $preparation $paths $context.previous $source
+            $restoreRoot=if ($attempt.backupVerified) {$paths.backup} else {$layout.application}
+            $configuration=Invoke-ClcApplicationValidation $context $preparation $paths $context.previous $restoreRoot
             if ($configuration.keyStoreCompatibilityId -cne $context.state.current.keyStoreCompatibilityId) {
                 Stop-ClcError Clc.ConfigurationInvalid 'The previous release did not validate with the recorded persistent key compatibility identity.'
             }
         }
         $restoreFiles=@(if ($mayHaveReplaced) { $priorFiles })
         Assert-ClcReplacementCapacity $layout $restoreFiles -Recovery
-        Assert-ClcEffectContext $context
+        Assert-ClcEffectContext $context -ProposedApplicationRoot $restoreRoot
         # Flush the rename metadata before allowing IIS effects. A visible marker still blocks retry.
         Write-ClcLocalRecord $paths.beforeRecovery $attempt
         try { Sync-ClcLocalRecordVolume $paths.beforeRecovery }

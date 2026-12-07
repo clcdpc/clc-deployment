@@ -46,11 +46,14 @@ namespace Clc.Test {
         $site=[pscustomobject]@{Name=$init.SiteName;Id=42;Applications=$applications;State='Stopped';ServerAutoStart=$false;Bindings=@()}
         $site | Add-Member ScriptMethod get_State { $this.State }
         $pool | Add-Member ScriptMethod get_State { $this.State }
+        $ancm=@{hostingModel='inprocess';lockAttributes=''}
+        $ancm | Add-Member ScriptMethod GetMetadata { param($Name) $this[$Name] }
         $manager=[pscustomobject]@{Sites=@($site);WorkerProcesses=@();locations=@()}
         $manager | Add-Member ScriptMethod GetApplicationHostConfiguration { $this }
         $manager | Add-Member ScriptMethod GetLocationPaths { $this.locations }
+        $manager | Add-Member ScriptMethod GetSection { $global:ClcTestLifecycle.ancm }
         $manager | Add-Member ScriptMethod Dispose { $global:ClcTestLifecycle.staged=$false }
-        $global:ClcTestLifecycle=@{parent=$parent;layout=$layout;init=$init;identity=$identity;manager=$manager;site=$site;pool=$pool;
+        $global:ClcTestLifecycle=@{parent=$parent;layout=$layout;init=$init;identity=$identity;manager=$manager;site=$site;pool=$pool;ancm=$ancm;
             responses=@{};aliasHealthy=$false;staged=$false;created=$false;conflict=$false;stoppedScaffold=$true;environment=$false;unusableWebConfig=$false;acl=$true;health=$true;operations=[Collections.Generic.List[string]]::new()}
         $manager | Add-Member ScriptMethod CommitChanges { $global:ClcTestLifecycle.created=$true }
         return $global:ClcTestLifecycle
@@ -73,8 +76,12 @@ namespace Clc.Test {
             return @{site=$null;pool=$null}
         }
         Mock Add-ClcIisResources -ModuleName Clc.Deployment {
-            $global:ClcTestLifecycle.staged=$true
-            return @{site=$global:ClcTestLifecycle.site;pool=$global:ClcTestLifecycle.pool}
+            $fixture=$global:ClcTestLifecycle
+            $fixture.site.Name=$Target.siteName
+            $fixture.pool.Name=$Target.applicationPoolName
+            $fixture.site.Applications['/'].ApplicationPoolName=$Target.applicationPoolName
+            $fixture.staged=$true
+            return @{site=$fixture.site;pool=$fixture.pool}
         }
         Mock Set-ClcIisCommissioning -ModuleName Clc.Deployment {}
         Mock Assert-ClcIisCommissioning -ModuleName Clc.Deployment {
@@ -172,7 +179,7 @@ namespace Clc.Test {
     }
 
     function New-LifecycleRelease {
-        param($Fixture,[int] $Sequence,[string] $ApplicationId='probe',[string] $ReleaseId,[string] $Tag,[string] $ExtraPath)
+        param($Fixture,[int] $Sequence,[string] $ApplicationId='probe',[string] $ReleaseId,[string] $Tag,[string] $ExtraPath,[string] $WebConfig)
         if (-not $Tag) { $Tag='v1.0.0-dev.'+$Sequence }
         $build=Join-Path $Fixture.parent ('build-'+[guid]::NewGuid().ToString('N'))
         $inputs=New-TestPublish $build
@@ -182,6 +189,7 @@ namespace Clc.Test {
         $metadata.releaseId=if ($ReleaseId) {$ReleaseId} else {$Tag.Replace('.','-')}
         Write-TestJson $inputs.MetadataPath $metadata
         [IO.File]::WriteAllText((Join-Path $inputs.PublishRoot 'Probe.dll'),('synthetic release '+$Sequence))
+        if ($WebConfig) { [IO.File]::WriteAllText((Join-Path $inputs.PublishRoot 'web.config'),$WebConfig) }
         if ($ExtraPath) {
             $extra=Join-Path $inputs.PublishRoot $ExtraPath
             $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($extra))
@@ -242,6 +250,36 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         $result=Initialize-ClcDeploymentHost -Operation Preview -ApplicationId probe -TargetId probe-dev @Overrides
         @($result.site,$result.applicationPool) | Should -Be @($Site,$Pool)
         { Initialize-ClcDeploymentHost -Operation Preview -ApplicationId probe -TargetId probe-dev -ApplicationPoolName 'bad/pool' } | Should -Throw
+    }
+
+    It 'rejects the absent pool referenced at <AppPath> before <Operation> commits' -Tag CommissioningPreflight -ForEach @(
+        @{Operation='Preview';AppPath='/'},@{Operation='Initialize';AppPath='/'},
+        @{Operation='Preview';AppPath='/child'},@{Operation='Initialize';AppPath='/child'}
+    ) {
+        if ($AppPath -ceq '/') {
+            $initialize.Remove('ApplicationPoolName')
+        }
+        $poolName=$initialize['ApplicationPoolName'] ?? $initialize.ApplicationId
+        $competing=@{Path=$AppPath;ApplicationPoolName=$poolName.ToUpperInvariant()}
+        $other=@{Name='Unrelated Site';Applications=@($competing)}
+        if ($AppPath -cne '/') { $other.Applications=@(@{Path='/';ApplicationPoolName='Unrelated.Pool'},$competing) }
+        $fixture.manager.Sites+=@($other)
+        $before=$other | ConvertTo-Json -Depth 5 -Compress
+
+        if ($Operation -ceq 'Preview') {
+            $result=Initialize-ClcDeploymentHost -Operation Preview @initialize
+            $result.status | Should -BeExactly 'Blocked'
+            $result.findings.code | Should -BeExactly 'Clc.IisConflict'
+            $result.findings.message | Should -BeLike '*competing IIS applications*'
+        } else {
+            { Initialize-ClcDeploymentHost -Operation Initialize @initialize } |
+                Should -Throw -ErrorId 'Clc.IisConflict*' -ExpectedMessage '*competing IIS applications*'
+        }
+        Should -Invoke Set-ClcIisCommissioning -ModuleName Clc.Deployment -Times 0 -Exactly
+        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 0 -Exactly
+        $fixture.created | Should -BeFalse
+        [IO.Directory]::Exists($fixture.layout.root) | Should -BeFalse
+        ($other | ConvertTo-Json -Depth 5 -Compress) | Should -BeExactly $before
     }
 
     It 'refuses a retained IIS location <Location> before staging or creating resources' -ForEach @(
@@ -451,8 +489,16 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
             'pool autostart' { $fixture.pool.AutoStart=$true }
             'unknown autostart' { $fixture.pool.AutoStart=$null }
             'unexpected worker' { $fixture.manager.WorkerProcesses=@(@{AppPoolName=$fixture.pool.Name}) }
-            'wrong physical path' { $fixture.site.Applications['/'].VirtualDirectories['/'].PhysicalPath=$fixture.layout.root }
-            'unexpected virtual directory' { $fixture.site.Applications['/'].VirtualDirectories['/other']=@{} }
+            { $_ -in 'wrong physical path','unexpected virtual directory' } {
+                $fixture.postCommitFault=$Case
+                $fixture.manager | Add-Member ScriptMethod CommitChanges {
+                    $f=$global:ClcTestLifecycle
+                    $f.created=$true
+                    $directories=$f.site.Applications['/'].VirtualDirectories
+                    if ($f.postCommitFault -ceq 'wrong physical path') { $directories['/'].PhysicalPath=$f.layout.root }
+                    else { $directories['/other']=@{} }
+                } -Force
+            }
             'wrong identity' { $fixture.pool.ProcessModel.IdentityType='SpecificUser' }
             'wrong pool settings' { $fixture.pool.ProcessModel.MaxProcesses=2 }
             'unknown pool settings' { $fixture.pool.Enable32BitAppOnWin64=$null }
@@ -688,6 +734,48 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $identity=$fixture.identity
     }
     AfterEach { Remove-TestWorkspace $fixture.parent }
+
+    It 'checks the staged ANCM shutdown declaration before stopping IIS with <Policy>' -Tag CommissioningPreflight -ForEach @(
+        @{Policy='a locked different timeout';Lock='shutdownTimeLimit';Timeout='90';Reject=$true},
+        @{Policy='a locked identical timeout';Lock='stdoutLogEnabled, shutdownTimeLimit';Timeout='60';Reject=$true},
+        @{Policy='a locked inherited timeout';Lock='shutdownTimeLimit';Timeout='';Reject=$false},
+        @{Policy='an unlocked explicit timeout';Lock='stdoutLogEnabled';Timeout='90';Reject=$false}
+    ) {
+        $first=New-LifecycleRelease $fixture 1
+        $null=Invoke-ClcIisDeployment @first
+        $fixture.operations.Clear()
+        $before=Get-TestTreeHashes $fixture.layout.application
+        $fixture.ancm.shutdownTimeLimit=60
+        $fixture.ancm.lockAttributes=$Lock
+        $webConfig=Get-TestWebConfig
+        if ($Timeout) { $webConfig=$webConfig.Replace('<aspNetCore ',"<aspNetCore shutdownTimeLimit=""$Timeout"" ") }
+        $upgrade=New-LifecycleRelease $fixture 2 -WebConfig $webConfig
+
+        if ($Reject) {
+            Mock Set-ClcApplicationFiles -ModuleName Clc.Deployment {}
+            { Invoke-ClcIisDeployment @upgrade } |
+                Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*inherit the site-managed ANCM shutdownTimeLimit*'
+            Should -Invoke Set-ClcApplicationFiles -ModuleName Clc.Deployment -Times 0 -Exactly
+            $fixture.operations.Count | Should -Be 0
+            $fixture.site.State | Should -BeExactly 'Started'
+            $fixture.pool.State | Should -BeExactly 'Started'
+            $fixture.site.ServerAutoStart | Should -BeTrue
+            $fixture.pool.AutoStart | Should -BeTrue
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $before
+            $state=Get-LifecycleState $fixture
+            $state.current.release.tag | Should -BeExactly $first.ReleaseTag
+            $state.pending.tag | Should -BeExactly $upgrade.ReleaseTag
+            $attempt=Get-UnresolvedAttempt $fixture
+            $journal=Get-Content -Raw -LiteralPath (Join-Path $attempt.root 'attempt.json') | ConvertFrom-Json
+            $journal.phase | Should -BeExactly 'Preparing'
+            $journal.errorCode | Should -BeExactly 'Clc.IisSettings'
+            [IO.File]::ReadAllText((Join-Path $attempt.root 'stage\web.config')) | Should -BeExactly $webConfig
+        } else {
+            (Invoke-ClcIisDeployment @upgrade).status | Should -BeExactly 'Deployed'
+            [IO.File]::ReadAllText((Join-Path $fixture.layout.application 'web.config')) | Should -BeExactly $webConfig
+        }
+        (Get-FileHash $upgrade.ArchivePath).Hash.ToLowerInvariant() | Should -BeExactly $upgrade.ExpectedSha256
+    }
 
     It 'reports the affected key and blocks deployment before the validator or IIS runs' {
         Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment -ParameterFilter { $Kind -eq 'File' } {
@@ -1200,7 +1288,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $seed=New-LifecycleFixture
             Set-LifecycleMocks
             Initialize-TestTarget $seed
-            $first=New-LifecycleRelease $seed 1
+            $webConfig=(Get-TestWebConfig).Replace('<aspNetCore ','<aspNetCore shutdownTimeLimit="60" ')
+            $first=New-LifecycleRelease $seed 1 -WebConfig $webConfig
             $former=Invoke-ClcIisDeployment @first
             $previous=Get-TestTreeHashes $seed.layout.application
             $upgrade=New-LifecycleRelease $seed 2
@@ -1273,13 +1362,11 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $fixture.siteEnvironment='Development'
             $fixture.rejectLiveWebConfig=$FailedWebConfig -ceq 'IIS-incompatible'
             if (-not $fixture.rejectLiveWebConfig) { [IO.File]::Delete((Join-Path $fixture.layout.application 'web.config')) }
-            $fixture.ancm=@{hostingModel='inprocess'}
             $fixture.ancm | Add-Member ScriptMethod GetCollection {
                 param($Name)
                 @{name='ASPNETCORE_ENVIRONMENT';value=$global:ClcTestLifecycle.siteEnvironment}
             }
             $fixture.pool | Add-Member ScriptMethod GetCollection { @() }
-            $fixture.manager | Add-Member ScriptMethod GetSection { $global:ClcTestLifecycle.ancm }
             $fixture.manager | Add-Member ScriptMethod GetWebConfiguration {
                 $f=$global:ClcTestLifecycle
                 if ($f.rejectLiveWebConfig -and -not $f.operations.Contains('StopPool')) { throw 'IIS cannot load the failed release configuration.' }
@@ -1304,6 +1391,22 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $fixture.fault=''
             (Restore-ClcIisDeployment @restore).status | Should -BeExactly 'RestoredPrevious'
             [IO.File]::Exists($commitment) | Should -BeTrue
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
+        }
+
+        It 'allows a retry when the prior release conflicts with the site shutdown lock' -Tag CommissioningPreflight {
+            $fixture.ancm.lockAttributes='shutdownTimeLimit'
+            $fixture.ancm.shutdownTimeLimit=60
+            { Restore-ClcIisDeployment @restore } |
+                Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*inherit the site-managed ANCM shutdownTimeLimit*'
+            $fixture.operations.Count | Should -Be 0
+            [IO.File]::Exists($commitment) | Should -BeFalse
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            (Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json).phase | Should -BeExactly 'PreparingRecovery'
+
+            $fixture.ancm.lockAttributes=''
+            (Restore-ClcIisDeployment @restore).status | Should -BeExactly 'RestoredPrevious'
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
         }
 

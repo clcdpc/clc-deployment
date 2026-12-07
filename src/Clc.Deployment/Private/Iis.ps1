@@ -446,6 +446,48 @@ function Get-ClcMachineEnvironment {
     return [Environment]::GetEnvironmentVariables('Machine')
 }
 
+function Assert-ClcAncmShutdownInheritance {
+    param($Manager,$Site,[string] $ApplicationRoot)
+    $path=Join-Path $ApplicationRoot 'web.config'
+    if (-not (Test-ClcStorageEntry $path)) { return }
+    $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Site.Name)
+    $locks=([string]$ancm.GetMetadata('lockAttributes')).Split(',').Trim()
+    if ($locks -inotcontains 'shutdownTimeLimit' -and $locks -notcontains '*') { return }
+
+    # Read only the protected release file. IIS must not load the staged configuration.
+    $handles=[Collections.Generic.List[IDisposable]]::new()
+    try {
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        $facts=Get-ClcPathObservation $path $handles
+        $stream=Open-ClcReadFile $path $facts $handles
+        if ($stream.Length -gt $script:ClcLimits.File) { Stop-ClcError Clc.IisSettings 'The release web.config exceeds the supported file size.' }
+        $settings=[Xml.XmlReaderSettings]::new()
+        $settings.DtdProcessing='Prohibit'
+        $settings.XmlResolver=$null
+        $settings.MaxCharactersInDocument=$script:ClcLimits.File
+        $reader=[Xml.XmlReader]::Create($stream,$settings)
+        try {
+            # IIS reads the section directly under configuration or inside a location.
+            $elements=[string[]]::new(4)
+            while ($reader.Read()) {
+                Assert-ClcDeadline $clock 30
+                $depth=$reader.Depth
+                if ($reader.NodeType -ne 'Element' -or $depth -gt 3) { continue }
+                $elements[$depth]=$reader.Name
+                if ($reader.Name -ceq 'aspNetCore' -and $depth -ge 2 -and $elements[0] -ceq 'configuration' -and
+                    $elements[$depth-1] -ceq 'system.webServer' -and ($depth -eq 2 -or $elements[1] -ceq 'location') -and
+                    $null -ne $reader.GetAttribute('shutdownTimeLimit')) {
+                    Stop-ClcError Clc.IisSettings 'The release web.config must inherit the site-managed ANCM shutdownTimeLimit. Publish a web.config without the explicit shutdownTimeLimit attribute.'
+                }
+            }
+            Assert-ClcDeadline $clock 30
+        } finally { $reader.Dispose() }
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'Clc.*') { throw }
+        Stop-ClcError Clc.IisSettings 'Could not inspect the release web.config for the site-managed ANCM shutdownTimeLimit. Verify that it uses well-formed XML without a document type.'
+    } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+}
+
 function Test-ClcIisEnvironment {
     param($Manager,$Resources,[string] $Environment,[switch] $SkipApplicationConfiguration,[switch] $AllowUnset,
         [switch] $InspectSiteConfiguration,[string] $RuntimeSid,[string[]] $WorkerGroups=@())

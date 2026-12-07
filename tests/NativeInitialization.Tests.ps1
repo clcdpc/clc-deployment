@@ -317,42 +317,48 @@ Describe 'Public native IIS initialization' {
                 $orphanSettings=$settings.Clone()
                 $orphanSettings.HttpsBindings=@($orphanBinding)
                 $hostname=$orphanBinding.hostname
-                $selector="hostnameport=$($hostname):$port"
-                $appId=[guid]::NewGuid().ToString('B')
                 $netsh=Join-Path ([Environment]::SystemDirectory) 'netsh.exe'
-                $null=& $netsh http add sslcert $selector "appid=$appId" "certhash=$thumbprint" 'certstorename=MY'
-                if ($LASTEXITCODE -ne 0) { throw 'Could not register the disposable HTTP.sys certificate.' }
-                $registration=$null
-                try {
-                    $registration=(& $netsh http show sslcert $selector) -join [Environment]::NewLine
-                    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the disposable HTTP.sys registration.' }
-                    [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,$port,$hostname) | Should -BeTrue
-                    foreach ($sni in $true,$false) {
-                        $orphanBinding.sni=$sni
-                        $blocked=Initialize-ClcDeploymentHost -Operation Preview @inputs @orphanSettings
-                        $blocked.status | Should -BeExactly 'Blocked' -Because "the orphan registration conflicts with SNI=$sni"
-                        $blocked.findings.code | Should -BeExactly 'Clc.HttpsBinding'
-                        $blocked.findings.message | Should -Match 'already has an HTTP.sys TLS registration'
+                foreach ($kind in 'hostname','CCS') {
+                    $appId=[guid]::NewGuid().ToString('B')
+                    $certificateArguments=@()
+                    if ($kind -ceq 'hostname') {
+                        $selector="hostnameport=$($hostname):$port"
+                        $certificateArguments=@("certhash=$thumbprint",'certstorename=MY')
+                    } else { $selector="ccs=$port" }
+                    $null=& $netsh http add sslcert $selector "appid=$appId" @certificateArguments
+                    if ($LASTEXITCODE -ne 0) { throw "Could not create the disposable HTTP.sys $kind registration." }
+                    $registration=$null
+                    try {
+                        $registration=(& $netsh http show sslcert $selector) -join [Environment]::NewLine
+                        if ($LASTEXITCODE -ne 0) { throw "Could not inspect the disposable HTTP.sys $kind registration." }
+                        [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,$port,$hostname) | Should -BeTrue
+                        foreach ($sni in $true,$false) {
+                            $orphanBinding.sni=$sni
+                            $blocked=Initialize-ClcDeploymentHost -Operation Preview @inputs @orphanSettings
+                            $blocked.status | Should -BeExactly 'Blocked' -Because "the orphan $kind registration conflicts with SNI=$sni"
+                            $blocked.findings.code | Should -BeExactly 'Clc.HttpsBinding'
+                            $blocked.findings.message | Should -Match 'already has an HTTP.sys TLS registration'
+                        }
+                        { Initialize-ClcDeploymentHost -Operation Initialize @inputs @orphanSettings } |
+                            Should -Throw -ErrorId 'Clc.HttpsBinding*' -ExpectedMessage '*already has an HTTP.sys TLS registration*'
+                        Assert-NativeProbeAbsent $layout $target
+                        (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $before
+                    } finally {
+                        $currentRegistration=(& $netsh http show sslcert $selector) -join [Environment]::NewLine
+                        if ($LASTEXITCODE -ne 0 -or $currentRegistration -cne $registration -or
+                            -not $currentRegistration.Contains($appId,[StringComparison]::OrdinalIgnoreCase) -or
+                            ($kind -ceq 'hostname' -and -not $currentRegistration.Contains($thumbprint,[StringComparison]::OrdinalIgnoreCase))) {
+                            throw "Cleanup could not confirm the unchanged fixture-owned HTTP.sys $kind registration."
+                        }
+                        $null=& $netsh http delete sslcert $selector
+                        if ($LASTEXITCODE -ne 0) { throw "Could not remove the fixture-owned HTTP.sys $kind registration." }
                     }
-                    { Initialize-ClcDeploymentHost -Operation Initialize @inputs @orphanSettings } |
-                        Should -Throw -ErrorId 'Clc.HttpsBinding*' -ExpectedMessage '*already has an HTTP.sys TLS registration*'
+                    [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,$port,$hostname) | Should -BeFalse
+                    (Initialize-ClcDeploymentHost -Operation Preview @inputs @orphanSettings).status | Should -BeExactly 'Preview'
                     Assert-NativeProbeAbsent $layout $target
                     (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $before
-                } finally {
-                    $currentRegistration=(& $netsh http show sslcert $selector) -join [Environment]::NewLine
-                    if ($LASTEXITCODE -ne 0 -or $currentRegistration -cne $registration -or
-                        -not $currentRegistration.Contains($appId,[StringComparison]::OrdinalIgnoreCase) -or
-                        -not $currentRegistration.Contains($thumbprint,[StringComparison]::OrdinalIgnoreCase)) {
-                        throw 'Cleanup could not confirm the unchanged fixture-owned HTTP.sys registration.'
-                    }
-                    $null=& $netsh http delete sslcert $selector
-                    if ($LASTEXITCODE -ne 0) { throw 'Could not remove the fixture-owned HTTP.sys registration.' }
+                    Write-Information "Native orphan HTTP.sys $kind registration blocked SNI and non-SNI Preview and non-SNI Initialize before scaffold changes. The owned registration was unchanged and Preview passed after removal." -InformationAction Continue
                 }
-                [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,$port,$hostname) | Should -BeFalse
-                (Initialize-ClcDeploymentHost -Operation Preview @inputs @orphanSettings).status | Should -BeExactly 'Preview'
-                Assert-NativeProbeAbsent $layout $target
-                (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $before
-                Write-Information 'Native orphan HTTP.sys registration blocked SNI and non-SNI Preview and non-SNI Initialize before scaffold changes. The owned registration was unchanged and Preview passed after removal.' -InformationAction Continue
             }
             $initialized=@(Initialize-ClcDeploymentHost -Operation Initialize @inputs @settings)
             $initialized.Count | Should -Be 1
@@ -405,6 +411,14 @@ Describe 'Public native IIS initialization' {
                     $ancm=$nativeConfig.GetSection('system.webServer/aspNetCore',$inputs.SiteName)
                     $ancm['shutdownTimeLimit'] | Should -Be 60
                     ([string]$ancm.GetMetadata('lockAttributes')).Split(',').Trim() | Should -Contain 'shutdownTimeLimit'
+                    $stage=[IO.Directory]::CreateDirectory((Join-Path $TestDrive "stage-$nonce")).FullName
+                    $webConfig=Join-Path $stage 'web.config'
+                    [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore shutdownTimeLimit="60" /></system.webServer></configuration>')
+                    { Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$resources.site,$stage) } |
+                        Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*inherit the site-managed ANCM shutdownTimeLimit*'
+                    [IO.File]::WriteAllText($webConfig,(Get-TestWebConfig))
+                    Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$resources.site,$stage)
+                    Write-Information 'Native site ANCM lock rejected an identical explicit release timeout and allowed inheritance.' -InformationAction Continue
                     $environment=@($resources.pool.GetCollection('environmentVariables') | Where-Object { $_['value'] -ceq 'Staging' } | ForEach-Object { $_['name'] })
                     $environment | Should -Contain 'ASPNETCORE_ENVIRONMENT'
                     $environment | Should -Contain 'DOTNET_ENVIRONMENT'

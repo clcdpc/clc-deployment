@@ -165,6 +165,15 @@ Describe 'Site-specific commissioning policy' {
         { Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan) } | Should -Throw -ErrorId 'Clc.IisPrerequisite*'
     }
 
+    It 'rejects a document type in staged web.config under the shutdown lock' {
+        $ancm.SetMetadata('lockAttributes','shutdownTimeLimit')
+        $path=Join-Path $TestDrive 'web.config'
+        [IO.File]::WriteAllText($path,'<!DOCTYPE configuration><configuration />')
+        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment -ParameterFilter { $Path -eq $path } { $true }
+        { Invoke-TestPrivate Assert-ClcAncmShutdownInheritance @($manager,$site,$TestDrive) } |
+            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*well-formed XML without a document type*'
+    }
+
     It 'observes the configured logon groups before the pool SID becomes available' {
         $pool.ProcessModel['manualGroupMembership']=$false
         $pool.ProcessModel['logonType']='LogonService'

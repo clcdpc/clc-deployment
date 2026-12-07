@@ -51,38 +51,55 @@ namespace Clc.Commissioning {
             [FieldOffset(136)] public IntPtr Host;
             [FieldOffset(144)] public uint Token;
         }
+        // x64 HTTP_SERVICE_CONFIG_SSL_CCS_QUERY uses an inline wildcard IPv4 address and port.
+        [StructLayout(LayoutKind.Explicit,Size=144)] private struct CcsQuery {
+            [FieldOffset(0)] public int Type;
+            [FieldOffset(8)] public short Family;
+            [FieldOffset(10)] public short Port;
+            [FieldOffset(136)] public uint Token;
+        }
         [DllImport("httpapi.dll")] private static extern uint HttpInitialize(uint version, uint flags, IntPtr reserved);
         [DllImport("httpapi.dll")] private static extern uint HttpTerminate(uint flags, IntPtr reserved);
         [DllImport("httpapi.dll")] private static extern uint HttpQueryServiceConfiguration(IntPtr service, int id,
             ref IpQuery input, uint size, IntPtr output, uint available, out uint needed, IntPtr overlapped);
         [DllImport("httpapi.dll")] private static extern uint HttpQueryServiceConfiguration(IntPtr service, int id,
             ref SniQuery input, uint size, IntPtr output, uint available, out uint needed, IntPtr overlapped);
+        [DllImport("httpapi.dll")] private static extern uint HttpQueryServiceConfiguration(IntPtr service, int id,
+            ref CcsQuery input, uint size, IntPtr output, uint available, out uint needed, IntPtr overlapped);
+
+        private static bool IsRegistered(uint result) {
+            if (result==2) return false; // ERROR_FILE_NOT_FOUND with an exact query.
+            if (result==0 || result==122 || result==234) return true; // Found, with no output buffer supplied.
+            throw new Win32Exception((int)result);
+        }
 
         public static bool HasTlsRegistration(IPAddress address, int port, string host) {
             const uint config=2; // HTTP_INITIALIZE_CONFIG
+            const int ipCertificate=1, sniCertificate=5, ccsCertificate=6, scopedCcsCertificate=11;
             uint result=HttpInitialize(2,config,IntPtr.Zero); // HTTPAPI_VERSION 2.0
             if (result!=0) throw new Win32Exception((int)result);
             try {
                 var networkPort=IPAddress.HostToNetworkOrder(unchecked((short)port));
-                if (host!=null && host.Length!=0) {
+                if (!string.IsNullOrEmpty(host)) {
                     var name=Marshal.StringToHGlobalUni(host);
                     try {
                         var query=new SniQuery { Family=2, Port=networkPort, Host=name };
-                        result=HttpQueryServiceConfiguration(IntPtr.Zero,5,ref query,(uint)Marshal.SizeOf<SniQuery>(),IntPtr.Zero,0,out _,IntPtr.Zero);
+                        uint size=(uint)Marshal.SizeOf<SniQuery>();
+                        if (IsRegistered(HttpQueryServiceConfiguration(IntPtr.Zero,sniCertificate,ref query,size,IntPtr.Zero,0,out _,IntPtr.Zero))
+                            || IsRegistered(HttpQueryServiceConfiguration(IntPtr.Zero,scopedCcsCertificate,ref query,size,IntPtr.Zero,0,out _,IntPtr.Zero)))
+                            return true;
                     } finally { Marshal.FreeHGlobal(name); }
-                } else {
-                    var socket=new IPEndPoint(address,port).Serialize();
-                    var bytes=new byte[socket.Size];
-                    for (int i=0;i<bytes.Length;i++) bytes[i]=socket[i];
-                    var storage=GCHandle.Alloc(bytes,GCHandleType.Pinned);
-                    try {
-                        var query=new IpQuery { Address=storage.AddrOfPinnedObject() };
-                        result=HttpQueryServiceConfiguration(IntPtr.Zero,1,ref query,(uint)Marshal.SizeOf<IpQuery>(),IntPtr.Zero,0,out _,IntPtr.Zero);
-                    } finally { storage.Free(); }
+                    var ccs=new CcsQuery { Family=2, Port=networkPort };
+                    return IsRegistered(HttpQueryServiceConfiguration(IntPtr.Zero,ccsCertificate,ref ccs,(uint)Marshal.SizeOf<CcsQuery>(),IntPtr.Zero,0,out _,IntPtr.Zero));
                 }
-                if (result==2) return false; // ERROR_FILE_NOT_FOUND with an exact query.
-                if (result==0 || result==122) return true; // Found, with no output buffer supplied.
-                throw new Win32Exception((int)result);
+                var socket=new IPEndPoint(address,port).Serialize();
+                var bytes=new byte[socket.Size];
+                for (int i=0;i<bytes.Length;i++) bytes[i]=socket[i];
+                var storage=GCHandle.Alloc(bytes,GCHandleType.Pinned);
+                try {
+                    var query=new IpQuery { Address=storage.AddrOfPinnedObject() };
+                    return IsRegistered(HttpQueryServiceConfiguration(IntPtr.Zero,ipCertificate,ref query,(uint)Marshal.SizeOf<IpQuery>(),IntPtr.Zero,0,out _,IntPtr.Zero));
+                } finally { storage.Free(); }
             } finally { HttpTerminate(config,IntPtr.Zero); }
         }
     }
@@ -139,7 +156,7 @@ function Assert-ClcTlsRegistrationAvailable {
             $occupied=[Clc.Commissioning.Native]::HasTlsRegistration($ip,$port,$null)
         }
     } catch { Stop-ClcError Clc.HttpsBinding 'Could not inspect the existing HTTP.sys TLS registrations. Check them locally before commissioning HTTPS.' }
-    if ($occupied) { Stop-ClcError Clc.HttpsBinding 'A requested HTTPS listener already has an HTTP.sys TLS registration. Resolve the ownership conflict before commissioning.' }
+    if ($occupied) { Stop-ClcError Clc.HttpsBinding 'A requested HTTPS listener already has an HTTP.sys TLS registration. Check hostname, IP and Centralized Certificate Store entries and resolve the ownership conflict before commissioning.' }
 }
 
 function Set-ClcIisCommissioning {
