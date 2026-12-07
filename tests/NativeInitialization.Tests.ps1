@@ -83,8 +83,12 @@ BeforeAll {
                     }
                     Assert-NativeProbeDirectory $child.FullName
                     foreach ($file in $child.EnumerateFileSystemInfos()) {
-                        if ($child.Name -cne 'Deployment' -or ($file.FullName -cnotin @($layout.hostRecord,$layout.state) -and
-                            $file.Name -cnotmatch '^\.clc-record-[a-f0-9]{32}\.tmp$')) {
+                        # The record writer generates this GUID independently of the probe.
+                        if ($child.Name -ceq 'Deployment' -and $file.Name -cmatch '\A\.clc-record-[a-f0-9]{32}\.tmp\z') {
+                            Invoke-TestPrivate Stop-ClcError @('Clc.RecordTemporaryPreserved',
+                                'IIS qualification cleanup preserved the scaffold because it could not verify ownership of a record-publication temporary file.')
+                        }
+                        if ($child.Name -cne 'Deployment' -or $file.FullName -cnotin @($layout.hostRecord,$layout.state)) {
                             throw 'IIS qualification cleanup found unexpected scaffold data.'
                         }
                         Invoke-TestPrivate Assert-ClcStoragePath @($file.FullName)
@@ -103,8 +107,35 @@ BeforeAll {
             foreach ($directory in $directories) { [IO.Directory]::Delete($directory) }
         } catch {
             $finding=Invoke-TestPrivate Get-ClcSafeFinding @($_)
+            if ($finding.code -ceq 'Clc.RecordTemporaryPreserved') { throw }
             throw "IIS qualification cleanup failed. $($finding.code). Inspect the disposable runner's qualification evidence."
         } finally { $manager.Dispose() }
+    }
+}
+
+Describe 'Native IIS probe cleanup' {
+    It 'fails qualification and preserves a leftover record temporary file' {
+        $nonce=[guid]::NewGuid().ToString('N')
+        $deployment=Join-Path $TestDrive 'Deployment'
+        $layout=@{root=$TestDrive;application=(Join-Path $TestDrive 'Application');
+            hostRecord=(Join-Path $deployment 'host.json');state=(Join-Path $deployment 'state.json')}
+        $target=@{ApplicationId="iis-ci-$nonce";TargetId="dev-ci-$nonce";SiteName="site-ci-$nonce";
+            ApplicationPoolName="pool-ci-$nonce";applicationRoot=$layout.application}
+        $temporary=Join-Path $deployment ('.clc-record-'+[guid]::NewGuid().ToString('N')+'.tmp')
+        $null=[IO.Directory]::CreateDirectory($deployment)
+        [IO.File]::WriteAllText($temporary,'partial record')
+        [IO.File]::WriteAllText($layout.state,'state record')
+
+        Mock Get-ClcHostLayout -ModuleName Clc.Deployment { $layout }
+        Mock Open-ClcIis -ModuleName Clc.Deployment { [pscustomobject]@{} | Add-Member ScriptMethod Dispose {} -PassThru }
+        Mock Get-ClcIisResources -ModuleName Clc.Deployment { @{site=$null;pool=$null} }
+        Mock Assert-ClcIisPhysicalIsolation -ModuleName Clc.Deployment {}
+        Mock Assert-NativeProbeDirectory {}
+
+        { Remove-NativeProbe $target $nonce $layout.root } |
+            Should -Throw -ExpectedMessage '*preserved the scaffold*record-publication temporary file*' -ErrorId 'Clc.RecordTemporaryPreserved*'
+        [IO.File]::ReadAllText($temporary) | Should -BeExactly 'partial record'
+        [IO.File]::ReadAllText($layout.state) | Should -BeExactly 'state record'
     }
 }
 
