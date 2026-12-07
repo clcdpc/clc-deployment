@@ -52,7 +52,7 @@ jobs:
         with:
           repository: clcdpc/clc-deployment
           # Fixed source, independent of caller inputs and workflow context.
-          ref: ffcb1f85f06eea3e1638feff6f08f034972f9a66
+          ref: 6996568f79d54673cc7a79f88cc0d9fd821da707
           path: github-setup-check
           persist-credentials: false
       - name: Inspect GitHub settings
