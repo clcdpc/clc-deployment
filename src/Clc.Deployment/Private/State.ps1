@@ -94,7 +94,7 @@ function Assert-ClcHostRecord {
 }
 
 function Read-ClcLocalRecord {
-    param([string] $Path,[string] $Kind,[string] $RuntimeSid,[string[]] $WorkerGroups)
+    param([string] $Path,[string] $Kind)
     $handles=[Collections.Generic.List[IDisposable]]::new()
     try {
         try { $file=Read-ClcHeldFile $Path $handles }
@@ -102,17 +102,10 @@ function Read-ClcLocalRecord {
             if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { Stop-ClcError Clc.UnsafePath "Deployment record. $($_.Exception.Message)" }
             throw
         }
-        $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups
         $record=Read-ClcJson $file.bytes $Kind
         if ($Kind -ceq 'host') { $record.Remove('readinessUri') }
         return ,$record
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
-}
-function Set-ClcManagedOwner {
-    param([string] $Path)
-    $acl=Get-Acl -LiteralPath $Path
-    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-    Set-Acl -LiteralPath $Path -AclObject $acl
 }
 function Write-ClcLocalBytes {
     param([string] $Path,[byte[]] $Bytes,[switch] $Replace)
@@ -121,11 +114,14 @@ function Write-ClcLocalBytes {
     Assert-ClcStoragePath $parent -Directory
     if ($Replace) { Assert-ClcStoragePath $Path }
     $temp=Join-Path $parent ('.clc-record-'+[guid]::NewGuid().ToString('N')+'.tmp')
-    $stream=[IO.File]::Open($temp,'CreateNew','Write','None')
-    try { $stream.Write($Bytes); $stream.Flush($true) }
-    finally { $stream.Dispose() }
-    Set-ClcManagedOwner $temp
-    [IO.File]::Move($temp,$Path,[bool]$Replace)
+    try {
+        $stream=[IO.File]::Open($temp,'CreateNew','Write','None')
+        try { $stream.Write($Bytes); $stream.Flush($true) }
+        finally { $stream.Dispose() }
+        [IO.File]::Move($temp,$Path,[bool]$Replace)
+    } catch [UnauthorizedAccessException] {
+        Stop-ClcError Clc.InsufficientAccess "Verify that deployment account '$(Get-ClcCallerSid)' can write and publish '$Path'. Check whether another process is holding the file."
+    }
 }
 function Write-ClcLocalRecord {
     param([string] $Path,$Record,[switch] $Replace)
@@ -146,7 +142,7 @@ function Write-ClcAttemptState {
         $Pending.Value=$null -ne $Context.state.pending
     } catch {
         $Pending.Value=$null
-        try { $observed=Read-ClcLocalRecord $Context.layout.state state $Context.runtimeSid $Context.workerGroups }
+        try { $observed=Read-ClcLocalRecord $Context.layout.state state }
         catch {
             Stop-ClcError Clc.InvalidState "Could not confirm state publication for attempt $($Reference.attemptId). Preserve its records and inspect state.json and IIS before proceeding."
         }
@@ -162,12 +158,13 @@ function Get-ClcUtc {
 function Enter-ClcDeploymentLock {
     param($Layout)
     Assert-ClcStoragePath $Layout.deployment -Directory
-    $null=Assert-ClcAccess $Layout.deployment $script:ClcAdministrators $script:ClcAdministrators
     try {
         # FileShare.None is held by the mutator through the final state write.
         # Open the leaf itself, including a reparse point, to avoid following it.
         $stream=[Clc.Foundation.NativePaths]::OpenDeploymentLock($Layout.lock)
-    } catch { Stop-ClcError Clc.DeploymentLocked 'The deployment lock is busy or unsafe. Inspect the active runner and lock path; preserve the lock file.' }
+    } catch {
+        Stop-ClcError Clc.DeploymentLocked "Could not open '$($Layout.lock)' exclusively for reading and writing as deployment account '$(Get-ClcCallerSid)'. Check for an active runner and verify lock path access."
+    }
     try {
         $facts=[Clc.Foundation.NativePaths]::Observe($stream.SafeFileHandle)
         if ($facts.CanonicalPath -ine $Layout.lock -or ($facts.Attributes -band 0x410) -ne 0 -or $facts.LinkCount -ne 1 -or $stream.Length -ne 0) {
@@ -192,8 +189,6 @@ function Read-ClcRetainedManifest {
     $handles=[Collections.Generic.List[IDisposable]]::new()
     try {
         $file=Read-ClcHeldFile $paths.manifest $handles
-        $null=Assert-ClcAccess $paths.root $script:ClcAdministrators $script:ClcAdministrators $HostContext.runtimeSid $HostContext.workerGroups
-        $null=Assert-ClcAccess $paths.manifest $script:ClcAdministrators $script:ClcAdministrators $HostContext.runtimeSid $HostContext.workerGroups
         if ($file.sha256 -cne $Reference.manifestSha256) { Stop-ClcError Clc.ContentDrift 'The retained release manifest no longer matches the recorded digest.' }
         $manifest=Read-ClcJson $file.bytes 'release-manifest'
         $tag=Get-ClcDeploymentTag $Reference.tag

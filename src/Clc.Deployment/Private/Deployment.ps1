@@ -19,8 +19,7 @@ function Assert-ClcEffectContext {
             (Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne $Context.runtimeSid -or
             ((Get-ClcIisWorkerGroups $resources.pool) -join ',') -cne ($Context.workerGroups -join ',') -or
             $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature -or
-            -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig `
-                -InspectSiteConfiguration -RuntimeSid $Context.runtimeSid -WorkerGroups $Context.workerGroups)) {
+            -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig -InspectSiteConfiguration)) {
             Stop-ClcError Clc.IisSettings 'The site, pool, worker identity or groups, HTTPS bindings, or runtime environment changed during deployment or recovery.'
         }
         if ($ProposedApplicationRoot) { Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot }
@@ -29,7 +28,7 @@ function Assert-ClcEffectContext {
         Assert-ClcStoragePath (Join-Path $Context.layout.root $name) -Directory
     }
     Assert-ClcHostDirectoryAccess $Context.layout $Context.runtimeSid $Context.workerGroups
-    Assert-ClcRuntimeIisStorage $Context.runtimeSid $Context.workerGroups
+    Assert-ClcIisStorage -Write
     $file=$Context.configurationFile
     $file.stream.Position=0
     try {

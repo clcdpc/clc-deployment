@@ -6,6 +6,8 @@ Run [setup and host validation](setup-guide.md) on each target. Use the [six-com
 
 GitHub-hosted jobs build, test and publish the application. The dedicated Windows job verifies the protected tag, exact source, successful producer and artifact against GitHub metadata. Pass the resulting expected ZIP digest and source identity to the toolkit. The archive itself supplies no trust to the caller.
 
+The deployment process and the application validator run with the deployment account's elevated privileges. On the trusted host, the administrator protects the toolkit, application binaries, IIS configuration, staging, backups and deployment records from untrusted modification. The toolkit checks the effective access needed for deployment and the configured worker. [Runtime access contract](contracts.md#runtime-access-policy)
+
 ```powershell
 Invoke-ClcIisDeployment @hostInputs -ArchivePath $verifiedArchive -ExpectedSha256 $trustedSha256 `
     -ReleaseTag $trustedTag -ExpectedSourceCommit $trustedCommit -ExpectedRepository $trustedRepository
@@ -30,7 +32,7 @@ Older tags and changed bytes under an already recorded tag are rejected. An exac
 ## Operator procedure
 
 1. Inspect the failed attempt ID, local attempt directory, and reported site, pool, worker, and startup state. Preserve the state, logs, staged files, and backup. Avoid competing IIS, filesystem, or deployment changes while investigating.
-2. Check application configuration, persistent keys and external systems with the application owner. Deployment and recovery check key-store ACLs for the pool account before application validation. For a rejected key path, follow the [provisioning instructions](setup-guide.md#3-configure-the-stopped-site-and-pool). The application validator checks configuration and key compatibility. Database and external-state recovery require their own procedure.
+2. Check application configuration, persistent keys and external systems with the application owner. Deployment and recovery verify that the pool account can create and read keys before application validation. For a key-store access finding, check the named path, account, effective grants and inheritance. The application validator checks configuration and key compatibility. Database and external-state recovery require their own procedure. [Provisioning instructions](setup-guide.md#3-configure-the-stopped-site-and-pool)
 3. Use the exact unresolved attempt and a nonsecret reason when the retained evidence supports file recovery.
 
 ```powershell

@@ -6,8 +6,10 @@ Initialization defaults both IIS names to the application ID. It grants runtime 
 
 GitHub controls release authorization. A GitHub-hosted runner builds, tests, and publishes the release. A dedicated Windows runner verifies the artifact against trusted GitHub metadata and deploys it. Each target has its own server and uses native ProgramData under `clc-<application-id>`. Releases replace only the `Application` tree. Configuration, Data Protection keys, and logs remain outside it.
 
+Clc.Deployment assumes a trusted, administrator-managed Windows host. Fresh initialization provisions default ACLs. Existing hosts use the administrator's permissions as long as the deployment and IIS accounts have the effective access they need. Deployment and application validators run elevated. The infrastructure administrator controls Windows ownership and ACLs and protects everything those operations consume from untrusted changes. [Default permissions and access checks](docs/contracts.md#runtime-access-policy)
+
 Start with the [setup guide](docs/setup-guide.md), then use the [command reference](docs/contracts.md), [deployment and recovery runbook](docs/deployment.md), and [shared workflow integration](docs/shared-release-orchestration.md). The [ASP.NET Core companion](docs/aspnetcore-integration.md) provides compiled release identity, application validation, and readiness.
 
 Packages use contract 3 and toolkit distributions use format 4. Obtain an exact version from GitHub Releases or an authenticated immutable checkout. [GitHub releases](https://github.com/clcdpc/clc-deployment/releases) · [Toolkit acquisition](docs/installation.md) · [Maintainer release conventions](docs/releasing.md)
 
-SSRS Web is the first intended consumer. Its workflow integration and actual Windows Server 2022/IIS commissioning remain **NOT RUN** in this repository.
+SSRS Web is the first intended consumer. Its workflow integration and live IIS acceptance remain **NOT RUN** in this repository.

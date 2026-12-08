@@ -27,8 +27,7 @@ function Restore-ClcIisDeployment {
             Stop-ClcError Clc.RecoveryUnavailable 'Select the unresolved attempt. Completed and already recovered attempts cannot be replayed.'
         }
         $paths=Get-ClcAttemptPaths $layout $AttemptId
-        $null=Assert-ClcAccess $paths.root $script:ClcAdministrators $script:ClcAdministrators $context.runtimeSid $context.workerGroups
-        $journal=Read-ClcLocalRecord $paths.journal attempt $context.runtimeSid $context.workerGroups
+        $journal=Read-ClcLocalRecord $paths.journal attempt
         $attempt=if ($journal.phase -ceq 'PreparingRecovery') { $journal.deployment } else { $journal }
         $priorReference=if ($null -ne $context.state.current) {$context.state.current.release}
         if ($attempt.applicationId -cne $ApplicationId -or $attempt.targetId -cne $TargetId -or
@@ -67,7 +66,7 @@ function Restore-ClcIisDeployment {
         $live=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -HostContext $context
         if ($mayHaveReplaced) { Assert-ClcNewApplicationDirectories $context $live.directories $priorFiles }
         if ($attempt.backupVerified) {
-            $null=Get-ClcTreeInventory $paths.backup $priorFiles -HostContext $context -Protected
+            $null=Get-ClcTreeInventory $paths.backup $priorFiles
         } elseif ($mayHaveReplaced) {
             Stop-ClcError Clc.BackupInvalid 'Replacement may have begun and no verified backup is recorded. Preserve the attempt for manual reconciliation.'
         }
@@ -126,7 +125,7 @@ function Restore-ClcIisDeployment {
         if ($preparing) {
             try {
                 # A helper write can report an error on either side of its atomic rename.
-                $durable=Read-ClcLocalRecord $paths.journal attempt $context.runtimeSid $context.workerGroups
+                $durable=Read-ClcLocalRecord $paths.journal attempt
                 $durable.errorCode=$finding.code
                 Write-ClcLocalRecord $paths.journal $durable -Replace
             } catch { $finding.message+=' Could not record the preparation error. Preserve the journal and inspect the retained evidence.' }

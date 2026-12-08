@@ -6,7 +6,7 @@ Live target commissioning and SSRS Web integration and acceptance remain **NOT R
 | --- | --- |
 | Initialization Preview | Exact canonical root and IIS settings, with no filesystem or IIS changes |
 | Initialize | One dedicated site with the requested bindings and `Stopped`, or an unbound site with the documented state allowance. The pool reports `Stopped`, zero workers and disabled automatic startup on both resources. Both deployment records exist. |
-| Commissioned settings | Verify account and effective worker access, HTTPS registrations and certificates, pool environment, site authentication, ANCM and requested lifecycle policy. Verify that repeated initialization preserves local customizations. |
+| Commissioned settings | Verify the recommended fresh ACLs, the configured account and required effective access, HTTPS registrations and certificates, pool environment, site authentication, ANCM and lifecycle policy. Verify that Validate accepts functionally sufficient administrator-managed grants and that repeated initialization preserves ACLs and ownership. |
 | Remaining provisioning | The administrator completes any deferred identity, bindings or configuration and configures external dependencies. |
 | Read-only validation | ReadyForFirstDeployment with the configured site and pool still stopped |
 | First tagged release | Correct source/target, readiness matching release and configuration, Started site and pool, one worker, both auto-start flags enabled |

@@ -20,7 +20,7 @@ Use canonical lowercase application and target IDs, up to 64 characters, and exp
 | Parameter | Accepted value and default |
 | --- | --- |
 | `SiteName`, `ApplicationPoolName` | Application ID by default. Matching repeats use recorded names when omitted. |
-| `ExpectedRuntimeAccount` | Optional specific nonadministrator Windows user. Resolution and effective access use its SID. Omission leaves ACL provisioning for the administrator. |
+| `ExpectedRuntimeAccount` | Optional Windows user for the IIS `SpecificUser` identity. Resolution and effective access use its SID. Omission leaves ACL provisioning for the administrator. |
 | `RuntimeEnvironment` | `Production` or `Staging`. The initializer sets `ASPNETCORE_ENVIRONMENT` and `DOTNET_ENVIRONMENT` on the dedicated pool. Omission leaves environment selection to the administrator. |
 | `RuntimeCredential` | Optional `PSCredential` resolving to `ExpectedRuntimeAccount`. Initialize verifies the configured Batch or Service logon and uses the encrypted IIS process-model password attribute. Preview verifies the account and encrypted-attribute support. |
 | `AnonymousAuthentication` | Boolean, defaults to `true` at site scope with the pool identity. If disabled, the consumer must still provide an anonymously reachable readiness endpoint for deployment. |
@@ -39,13 +39,25 @@ Initialization verifies HTTPS using the same checks as deployment. It also check
 
 ### Runtime access policy
 
-Initialization assigns the worker SID noninherited Traverse at the application namespace root, inherited Read and Execute on Application and Config, and inherited Modify on Keys and Logs. Administrators and SYSTEM retain ownership and inheritable Full Control. Inbox and Deployment receive no worker write grant. Preflight checks the account and configured logon groups. After the IIS commit, initialization resolves the actual pool SID and rechecks access before writing the records.
+Clc.Deployment assumes a trusted, administrator-managed Windows host. Separate administrative deployment and least-privilege IIS accounts are recommended. The administrator controls account and group membership, Windows ownership, ACLs and inheritance. Validate accepts any grants that supply the required effective access, including inherited and group grants. The administrator governs all other access.
 
-- `Clc.InsufficientRuntimeAccess` blocks missing required effective access. Application needs effective read and execute, including files and directories created during replacement. Config needs directory read and traverse plus read of `application.json`. Listing Config can supply Read Attributes on `application.json`. Logs needs effective Modify on its directory and inherited access for new files and directories. Access calculation includes the account groups, pool SID, Batch or Service logon group, and `IIS_IUSRS` when IIS adds it.
-- `Clc.KeyStoreAccess` identifies insufficient directory list, traversal, key creation, effective Read Attributes on the Keys root, effective read on existing files, or inheritance that prevents publishing and reading a new key. A worker that can list the namespace can obtain Read Attributes on its Keys child through that access. File Delete or parent Delete Child can satisfy rename. Maintain control of the key ring for Administrators, SYSTEM, the worker and applicable Creator Owner entries. A ring affects protected application data and is supplied to the elevated validator as application data. Validator implementations must treat key files as untrusted data and avoid activating types or executing inputs from them.
-- `Clc.DeploymentTrustBoundary` blocks unauthorized writers and ownership on Application, Config, Inbox and Deployment, including deployment records, locks, artifacts, staging, backups and recovery evidence. The elevated runner and validators trust those bytes for loading, validation, replacement or recovery. Runtime control of protected parents or native IIS configuration also blocks the operation. Explicit write entries for users whose current administrative authority Windows can verify are accepted on protected storage under its existing owner policy.
+Fresh initialization provisions the following recommended defaults. The Administrators and SYSTEM grants inherit to descendants. Worker grants use the configured SID.
 
-Additional read access and functionally equivalent grants are allowed. Logs can have additional writers or Full Control grants because elevated deployment leaves log content to the application. The initializer's ACLs describe recommended defaults. Read-only validation reports blocking findings and accepts harmless extra grants without emitting warnings.
+| Resource | Administrators and SYSTEM | IIS worker |
+| --- | --- | --- |
+| Namespace root | Full Control | Traverse on the root |
+| Application | Full Control | Inherited Read and Execute |
+| Config | Full Control | Inherited Read and Execute |
+| Keys | Full Control | Inherited Modify |
+| Logs | Full Control | Inherited Modify |
+| Inbox | Full Control | No default grant |
+| Deployment | Full Control | No default grant |
+
+- `Clc.InsufficientAccess` identifies a missing deployment prerequisite such as an enabled elevated administrator token, directory creation in native ProgramData during fresh initialization, writes to native IIS configuration, or creation of local deployment records and attempts. Deployment and recovery also exercise real file operations and the exclusive lock.
+- `Clc.InsufficientRuntimeAccess` identifies missing access to Application or its new files and directories, directory access to Config, read access to `application.json`, or log creation and maintenance. Listing Config can supply Read Attributes on `application.json`. Log files need read, write and rotation access. Delete on a file or Delete Child on its directory supports rotation. Evaluation uses the account's groups, pool SID, Batch or Service logon group, `IIS_IUSRS` when IIS adds it, and applicable denies. IIS supplies the worker's filtered pool configuration at startup. Readiness exercises that configuration and hosting access with the actual worker. [IIS configuration isolation](https://learn.microsoft.com/en-us/troubleshoot/iis/understanding-identities#understanding-configuration-isolation)
+- `Clc.KeyStoreAccess` identifies missing key directory access, effective Read Attributes on the Keys root, reads of existing keys, or inheritance needed to create, rename and read new keys. Listing the namespace can supply Read Attributes on its Keys child. File Delete or parent Delete Child can satisfy rename. Key files are application data. Validators must parse them safely without activating types or executing their contents.
+
+Deployment and application validators run elevated. Protect application binaries, configuration, credentials, artifacts, staging, backups, records and IIS configuration from untrusted changes. The administrator is responsible for exposure created by a grant that lets an untrusted principal modify those inputs. Package verification and path checks verify release bytes and filesystem targets. Windows access controls provide protection from other local users.
 
 ## Filesystem policies
 
@@ -53,7 +65,7 @@ All observations require safe local NTFS paths, canonical native identity and th
 
 | Policy | Validation |
 | --- | --- |
-| Managed storage | Checks protected-path admission, one hard link per file, and absence of named streams. Application data within the target namespace, release inputs, locks, records, backups and temporary files follow these checks. Lifecycle operations also enforce the applicable ownership, access and integrity requirements. |
+| Managed storage | Checks native path admission, one hard link per file, and absence of named streams. Application data within the target namespace, release inputs, locks, records, backups and temporary files follow these checks. Lifecycle operations also check applicable access and integrity requirements. |
 | Trusted system dependencies | Checks the native Windows or Hosting Bundle location, identity, type, access, and architecture and version where required. Accepts multiple hard links and existing named streams without reading the streams. Initialization still verifies effective administrator access to create directories in ProgramData and write IIS configuration. |
 | External references | Resolves unrelated IIS physical paths through existing ancestors and checks native identity and overlap. Existing named streams are allowed. Unresolved or unsafe mappings block isolation. The selected application directory undergoes managed-storage validation at its lifecycle boundaries. |
 
@@ -82,3 +94,5 @@ The application validator and readiness response retain contract 1. See the [com
 `Deployment/host.json` identifies the completed scaffold. `Deployment/state.json` holds the current release, latest selected release, and any unresolved attempt. `Deployment/attempt-<GUID>/` holds the exact candidate manifest, attempt record, staged files, verified backup, and diagnostic remnants when available. State and deployment attempts use schema 1. During explicit recovery preparation, `attempt.json` uses schema 2 with phase `PreparingRecovery`. It contains the original schema 1 deployment attempt and tracks the recovery reason, start time, validator and any preparation error. Use a toolkit that understands this journal to retry preparation. A target-local exclusive file handle serializes operations. Filesystem and IIS identity checks confirm that each mutation still addresses the recorded site, pool and application path.
 
 New initializations write host schema 2 with the site name, pool name, assigned numeric site ID and canonical root. Initial state uses schema 1 with `current`, `highWater` and `pending` set to `null`. A matching repeat returns `AlreadyInitialized` and preserves both records. Host schema 1 still requires its original valid readiness URI. Both host formats use current IIS bindings at runtime. Reading or deploying preserves the original host record bytes. Older toolkit pins require schema 1 and its single matching binding. Existing immutable tags keep their original toolkit pin. Use a release admitted with the new toolkit for host schema 2 or multiple bindings.
+
+Beta.15 initialized hosts and historical attempt error codes remain readable with beta.16. Select the new immutable toolkit revision and run read-only Validate against the existing records and ACLs. Matching Initialize keeps the existing resources and permissions.

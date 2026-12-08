@@ -2,13 +2,17 @@
 
 The repository uses one version for the PowerShell toolkit and `Clc.Deployment.AspNetCore`. See [Releases](https://github.com/clcdpc/clc-deployment/releases) for versions actually published from this clean-history repository. The release tag is authoritative: for example, `v0.1.0-beta.3` builds both artifacts as `0.1.0-beta.3`, and `v0.1.0` builds both as `0.1.0`. Do not edit `VERSION` or the source module manifest to release; they retain the untagged development fallback.
 
-## Planned v0.1.0-beta.15
+## Planned v0.1.0-beta.16
 
-GitHub commissioning shares the ordinary DEV or Production deployment environment. Administrators enter the pool credentials locally. Direct PowerShell initialization supports optional `RuntimeCredential`. Packages retain contract 3 and the companion validator and readiness protocol stay at contract 1. Release requires successful hosted qualification and separate authorization for merge and publication. [Beta.14 migration](github-setup.md#migrate-beta14-commissioning) · [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
+Fresh initialization provisions the recommended default ACLs. Existing hosts use the administrator's Windows permissions and ownership when the deployment account and configured IIS worker have the effective access required for their operations. Beta.15 initialized hosts, the six public commands, local record schemas, package contract 3 and the companion validator and readiness contract 1 remain compatible. Release requires successful hosted qualification and separate authorization for merge and publication. [Runtime access contract](contracts.md#runtime-access-policy) · [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
+
+## v0.1.0-beta.15
+
+GitHub commissioning shares the ordinary DEV or Production deployment environment. Administrators enter the pool credentials locally. Direct PowerShell initialization supports optional `RuntimeCredential`. [Beta.14 migration](github-setup.md#migrate-beta14-commissioning)
 
 ## v0.1.0-beta.14
 
-- Provision runtime ACLs by SID and validate effective access. Accept additional read grants, equivalent inheritance and broader access to ordinary log data while protecting resources trusted by elevated deployment.
+- Introduced automatic runtime ACL provisioning by SID and effective access checks.
 - Configure the dedicated pool's runtime environment and optionally set its SpecificUser identity through IIS encrypted credential storage.
 - Configure site authentication, in-process hosting and optional ANCM shutdown, pool lifecycle and preload settings.
 - Optionally assign explicitly selected local certificates to one or more verified HTTPS bindings and provision a reviewed local external configuration file.

@@ -59,7 +59,7 @@ function Invoke-ClcIisDeployment {
             release=$reference;previous=$(if ($null -ne $context.state.current) {$context.state.current.release});
             phase='Preparing';backupVerified=$false;helper=$null;reason=$null;errorCode=$null;
             startedUtc=(Get-ClcUtc);toolkitVersion=(Get-ClcToolkitVersion)}
-        New-ClcHostDirectory $paths.root
+        New-ClcDeploymentDirectory $paths.root
         Write-ClcLocalRecord $paths.journal $attempt
         Write-ClcLocalBytes $paths.manifest $package.manifestBytes
         $context.state.pending=$reference

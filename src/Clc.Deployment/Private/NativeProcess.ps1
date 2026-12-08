@@ -29,6 +29,34 @@ namespace Clc.Host {
         private static extern bool TerminateProcess(SafeProcessHandle h, uint code);
         [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
         private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
+        [DllImport("advapi32.dll", SetLastError=true)]
+        private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int informationClass, byte[] buffer, uint size);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileRenameInfo {
+            public uint ReplaceIfExists;
+            public IntPtr RootDirectory;
+            public uint FileNameLength;
+            public ushort FileName;
+        }
+
+        public static void PublishFile(string path, string destination, byte[] descriptor, bool replace) {
+            // Keep the rename handle open while applying the destination DACL. A destination with
+            // delete-child access need not grant delete on the file while it is still under Deployment.
+            using var handle=CreateFileW(path,0x50000,0,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
+            if (handle.IsInvalid || !SetKernelObjectSecurity(handle,4,descriptor))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            var name=System.Text.Encoding.Unicode.GetBytes(destination);
+            int nameOffset=(int)Marshal.OffsetOf<FileRenameInfo>(nameof(FileRenameInfo.FileName));
+            int lengthOffset=(int)Marshal.OffsetOf<FileRenameInfo>(nameof(FileRenameInfo.FileNameLength));
+            var rename=new byte[Math.Max(Marshal.SizeOf<FileRenameInfo>(),nameOffset+name.Length)];
+            BitConverter.GetBytes(replace ? 1u : 0u).CopyTo(rename,0);
+            BitConverter.GetBytes((uint)name.Length).CopyTo(rename,lengthOffset);
+            name.CopyTo(rename,nameOffset);
+            if (!SetFileInformationByHandle(handle,3,rename,(uint)rename.Length)) // FileRenameInfo
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
         private static Exception Failure() { return new IOException("Required Windows observation failed."); }
         public static ProcessFacts Observe(SafeProcessHandle h, uint pid) {
             long created, exited, kernel, user; uint code;
@@ -83,40 +111,23 @@ namespace Clc.Host {
             IntPtr type, bool container, uint flags, IntPtr token, ref GenericMapping mapping);
         [DllImport("advapi32.dll")] private static extern bool DestroyPrivateObjectSecurity(ref IntPtr descriptor);
         [DllImport("advapi32.dll")] private static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
-        [DllImport("advapi32.dll", SetLastError=true)]
-        private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int informationClass, IntPtr buffer, int size, out int needed);
-
-        private static SecurityIdentifier PrimaryGroup(WindowsIdentity identity) {
-            int size=IntPtr.Size+SecurityIdentifier.MaxBinaryLength;
-            var buffer=Marshal.AllocHGlobal(size);
-            try {
-                if (!GetTokenInformation(identity.AccessToken,5,buffer,size,out _)) throw Failure(); // TokenPrimaryGroup
-                return new SecurityIdentifier(Marshal.ReadIntPtr(buffer));
-            } finally { Marshal.FreeHGlobal(buffer); }
-        }
 
         public static byte[] InheritedDescriptor(byte[] parent, string creatorSid, bool directory) {
-            // An empty explicit DACL requires the parent to supply the grants.
-            // For runner-created content, Windows substitutes the runner token's owner and primary group.
+            // For runner-created content, use the same token defaults and CREATOR OWNER/GROUP substitution as NTFS.
             using var runner=String.IsNullOrEmpty(creatorSid) ? WindowsIdentity.GetCurrent() : null;
-            var owner=runner==null ? new SecurityIdentifier(creatorSid) : runner.Owner;
-            var group=runner==null ? owner : PrimaryGroup(runner);
-            var creator=new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent, owner, group, null, new RawAcl(2,0));
-            var bytes=new byte[creator.BinaryLength];
-            creator.GetBinaryForm(bytes,0);
+            byte[] bytes=null;
+            if (runner==null) {
+                var owner=new SecurityIdentifier(creatorSid);
+                var creator=new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent,owner,owner,null,new RawAcl(2,0));
+                bytes=new byte[creator.BinaryLength];
+                creator.GetBinaryForm(bytes,0);
+            }
             var mapping=new GenericMapping { Read=0x120089, Write=0x120116, Execute=0x1200a0, All=0x1f01ff };
             // SEF_DACL_AUTO_INHERIT | SEF_AVOID_PRIVILEGE_CHECK | SEF_AVOID_OWNER_CHECK (in-memory only).
-            if (!CreatePrivateObjectSecurityEx(parent,bytes,out var child,IntPtr.Zero,directory,0x19,IntPtr.Zero,ref mapping)) throw Failure();
+            if (!CreatePrivateObjectSecurityEx(parent,bytes,out var child,IntPtr.Zero,directory,0x19,runner?.Token ?? IntPtr.Zero,ref mapping)) throw Failure();
             try {
                 var descriptor=new byte[GetSecurityDescriptorLength(child)];
                 Marshal.Copy(child,descriptor,0,descriptor.Length);
-                if (runner!=null) {
-                    // New-ClcPayloadParent changes only the owner after NTFS has inherited the ACEs.
-                    var managed=new RawSecurityDescriptor(descriptor,0);
-                    managed.Owner=new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null);
-                    descriptor=new byte[managed.BinaryLength];
-                    managed.GetBinaryForm(descriptor,0);
-                }
                 return descriptor;
             } finally { DestroyPrivateObjectSecurity(ref child); }
         }
@@ -136,15 +147,17 @@ namespace Clc.Host {
         private static uint Access(byte[] sd, string sid, bool current, string[] workerGroups) {
             var descriptor=new RawSecurityDescriptor(sd,0);
             bool mapped=false;
-            foreach (var ace in descriptor.DiscretionaryAcl) {
-                if (!(ace is CommonAce rule) || (rule.AccessMask & unchecked((int)0xf0000000))==0) continue;
-                int rights=rule.AccessMask & 0x0fffffff;
-                if ((rule.AccessMask & unchecked((int)0x80000000))!=0) rights|=0x120089;
-                if ((rule.AccessMask & 0x40000000)!=0) rights|=0x120116;
-                if ((rule.AccessMask & 0x20000000)!=0) rights|=0x1200a0;
-                if ((rule.AccessMask & 0x10000000)!=0) rights|=0x1f01ff;
-                rule.AccessMask=rights;
-                mapped=true;
+            if (descriptor.DiscretionaryAcl!=null) {
+                foreach (var ace in descriptor.DiscretionaryAcl) {
+                    if (!(ace is KnownAce rule) || (rule.AccessMask & unchecked((int)0xf0000000))==0) continue;
+                    int rights=rule.AccessMask & 0x0fffffff;
+                    if ((rule.AccessMask & unchecked((int)0x80000000))!=0) rights|=0x120089;
+                    if ((rule.AccessMask & 0x40000000)!=0) rights|=0x120116;
+                    if ((rule.AccessMask & 0x20000000)!=0) rights|=0x1200a0;
+                    if ((rule.AccessMask & 0x10000000)!=0) rights|=0x1f01ff;
+                    rule.AccessMask=rights;
+                    mapped=true;
+                }
             }
             if (mapped) {
                 sd=new byte[descriptor.BinaryLength];

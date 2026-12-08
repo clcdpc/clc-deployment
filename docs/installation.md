@@ -17,7 +17,7 @@ Use a fresh PowerShell process when switching pinned toolkit revisions. PowerShe
 
 ## Preview an unpublished candidate
 
-On DEVWEB, open a fresh, elevated x64 PowerShell 7 session with `pwsh.exe -NoLogo -NoProfile`. Paste the script with the full reviewed commit SHA from the pull request. It downloads that revision over HTTPS and uses an unused application ID to exercise complete native Preview. It also checks that `ssrs-web` reports `Clc.ExistingResources` while the previous manual installation is present. For a redirected profile, set `$candidateRoot` to a unique path in administrator-controlled scratch storage outside the runner workspace.
+On an approved isolated qualification server, open a fresh, elevated x64 PowerShell 7 session with `pwsh.exe -NoLogo -NoProfile`. Paste the script with the full reviewed commit SHA from the pull request. It downloads that revision over HTTPS and uses an unused application ID to exercise native Preview. For a redirected profile, set `$candidateRoot` to a unique path in administrator-controlled scratch storage outside the runner workspace.
 
 ```powershell
 $candidateCommit = 'REPLACE_WITH_REVIEWED_COMMIT_SHA'
@@ -60,7 +60,7 @@ function Get-CandidatePreview($ApplicationId, $TargetId) {
     return $results[0]
 }
 
-$probeId = 'ssrs-web-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$probeId = 'clc-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $probeRoot = & $module { param($Id) (Get-ClcHostLayout $Id).root } $probeId
 if (Test-Path -LiteralPath $probeRoot) { throw 'The generated probe namespace already exists. Start a fresh session and retry.' }
 $iisConfig = Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
@@ -69,15 +69,10 @@ $before = (Get-FileHash -LiteralPath $iisConfig -Algorithm SHA256).Hash
 try {
     $probe = Get-CandidatePreview $probeId "$probeId-dev"
     ConvertTo-Json -InputObject $probe -Depth 8
-    $manual = Get-CandidatePreview 'ssrs-web' 'ssrs-web-dev'
-    ConvertTo-Json -InputObject $manual -Depth 8
 
     if ($probe.status -cne 'Preview' -or $probe.planned.Count -ne 11 -or $probe.findings.Count -ne 0 -or
         $probe.created.Count -ne 0 -or $probe.present.Count -ne 0) {
         throw 'The unused namespace did not pass Preview. Check the finding code and message against the blocked Preview checks in the setup guide.'
-    }
-    if ($manual.status -cne 'Blocked' -or $manual.findings.Count -ne 1 -or $manual.findings[0].code -cne 'Clc.ExistingResources') {
-        throw 'The manual ssrs-web namespace did not return the expected Clc.ExistingResources finding. Inspect the result and preserve the existing installation.'
     }
 } finally {
     if ((Get-FileHash -LiteralPath $iisConfig -Algorithm SHA256).Hash -cne $before) {
@@ -94,7 +89,7 @@ try {
         } finally { $manager.Dispose() }
     } $probeId $probeRoot
 }
-Write-Host 'DEVWEB Preview passed. The probe namespace, IIS site and pool are absent, and IIS configuration bytes are unchanged.'
+Write-Host 'Native Preview passed. The probe namespace, IIS site and pool are absent, and IIS configuration bytes are unchanged.'
 ```
 
-Retain the two results locally and exit the PowerShell process. In Explorer, verify the printed `clc-candidate-<GUID>` path is inside your scratch directory and delete only that folder. Use the [blocked Preview checks](setup-guide.md#investigate-a-blocked-preview) for local follow-up.
+Retain the result locally and exit the PowerShell process. In Explorer, verify the printed `clc-candidate-<GUID>` path is inside your scratch directory and delete only that folder. Use the [blocked Preview checks](setup-guide.md#investigate-a-blocked-preview) for local follow-up.

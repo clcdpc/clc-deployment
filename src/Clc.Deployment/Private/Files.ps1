@@ -82,19 +82,17 @@ function Assert-ClcReplacementCapacity {
 
 function Get-ClcTreeInventory {
     param([string] $Root,[object[]] $ExpectedFiles,[switch] $Partial,[object[]] $OtherFiles=@(),
-        [Diagnostics.Stopwatch] $DeadlineClock=$null,[int] $DeadlineSeconds=300, $HostContext=$null, [switch] $Protected)
+        [Diagnostics.Stopwatch] $DeadlineClock=$null,[int] $DeadlineSeconds=300,$HostContext=$null)
     if ($null -eq $ExpectedFiles) { $ExpectedFiles=@() }
     if ($null -eq $DeadlineClock) { $DeadlineClock=[Diagnostics.Stopwatch]::StartNew() }
     $handles=[Collections.Generic.List[IDisposable]]::new()
     try {
         $rootFacts=Get-ClcPathObservation $Root $handles -Directory
 
-        $aclCache=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        $required=if ($Protected) { 0 } else { 0x1200A9 }
-        if ($null -ne $HostContext) {
-            $access=@{Owners=$script:ClcAdministrators;Writers=$script:ClcAdministrators;RuntimeSid=$HostContext.runtimeSid
-                WorkerGroups=$HostContext.workerGroups;RequiredMask=$required;Cache=$aclCache}
-            $null=Assert-ClcAccess $Root @access
+        $checkWorker=$null -ne $HostContext -and $HostContext.runtimeSid
+        $aclCache=[Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
+        if ($checkWorker) {
+            Assert-ClcRuntimeAccess $Root $HostContext.runtimeSid Read $HostContext.workerGroups $aclCache
         }
         $allowed=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         $directories=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -131,7 +129,9 @@ function Get-ClcTreeInventory {
                 if (-not $seen.Add($relative)) { Stop-ClcError Clc.ContentDrift }
                 $directory=([IO.File]::GetAttributes($entry) -band [IO.FileAttributes]::Directory) -ne 0
                 $facts=Get-ClcChildPathObservation $entry $parent.facts $handles -Directory:$directory
-                if ($null -ne $HostContext) { $null=Assert-ClcAccess $entry @access }
+                if ($checkWorker) {
+                    Assert-ClcRuntimeAccess $entry $HostContext.runtimeSid Read $HostContext.workerGroups $aclCache
+                }
                 if ($directory) {
                     if (-not $directories.Contains($relative)) { Stop-ClcError Clc.ContentDrift }
                     $actualDirectories.Add($relative)
@@ -170,18 +170,24 @@ function Assert-ClcNewApplicationDirectories {
             }
         }
     }
-    $checked=[Collections.Generic.HashSet[string]]::new()
+    $accessCache=[Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
     foreach ($parent in $parents.Keys) {
         Assert-ClcDeadline $clock
         $path=Get-ClcManagedPath $Context.layout.application $parent
         Assert-ClcStoragePath $path -Directory
-        $security=Get-ClcSecurityObservation $path
-        $depth=$parents[$parent]
-        if ($checked.Add("$depth/$($security.sha256)")) {
-            Assert-ClcInheritedAccess $path $security.bytes $Context.runtimeSid $Context.workerGroups NewDirectory $depth
-        }
+        Assert-ClcInheritedAccess $path $Context.runtimeSid $Context.workerGroups NewDirectory $parents[$parent] $accessCache
     }
     Assert-ClcDeadline $clock
+}
+
+function New-ClcDeploymentDirectory {
+    param([string] $Path)
+    if (Test-ClcStorageEntry $Path) { Stop-ClcError Clc.ContentDrift "Deployment directory '$Path' already exists." }
+    try { $null=[IO.Directory]::CreateDirectory($Path) }
+    catch [UnauthorizedAccessException] {
+        Stop-ClcError Clc.InsufficientAccess "Grant deployment account '$(Get-ClcCallerSid)' permission to create '$Path'."
+    }
+    Assert-ClcStoragePath $Path -Directory
 }
 
 function New-ClcPayloadParent {
@@ -194,7 +200,6 @@ function New-ClcPayloadParent {
         $current=Join-Path $current $part
         if (-not (Test-ClcStorageEntry $current)) {
             $null=[IO.Directory]::CreateDirectory($current)
-            Set-ClcManagedOwner $current
         }
         Assert-ClcStoragePath $current -Directory
     }
@@ -210,12 +215,11 @@ function Write-ClcPayload {
         }
         $output.Flush($true)
     } finally { $output.Dispose() }
-    Set-ClcManagedOwner $Destination
 }
 
 function Expand-ClcApplication {
     param([IO.Stream] $Archive,$Manifest,[string] $Stage)
-    New-ClcHostDirectory $Stage
+    New-ClcDeploymentDirectory $Stage
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $Archive.Position=0
     $zip=[IO.Compression.ZipArchive]::new($Archive,'Read',$true)
@@ -248,14 +252,14 @@ function New-ClcBackup {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $root=$Context.layout.application
     $null=Get-ClcTreeInventory $root $Files -DeadlineClock $clock -HostContext $Context
-    New-ClcHostDirectory $Backup
+    New-ClcDeploymentDirectory $Backup
     foreach ($file in $Files) {
         Assert-ClcDeadline $clock
         $destination=Get-ClcManagedPath $Backup $file.path
         New-ClcPayloadParent $Backup $destination
         Copy-ClcVerifiedPayload (Get-ClcManagedPath $root $file.path) $destination $file $clock
     }
-    $null=Get-ClcTreeInventory $Backup $Files -DeadlineClock $clock -HostContext $Context -Protected
+    $null=Get-ClcTreeInventory $Backup $Files -DeadlineClock $clock
 }
 
 function Assert-ClcCompatibleLayout {
@@ -278,18 +282,35 @@ function Assert-ClcCompatibleLayout {
     }
 }
 
-function Set-ClcInstalledFileAcl {
-    param([string] $Path,[string] $RuntimeSid)
-    # A same-volume rename preserves the temporary file's ACL. Grant the
-    # intended rights before the file is published into the application tree.
-    $acl=Get-Acl -LiteralPath $Path
-    $acl.SetAccessRuleProtection($true,$false)
-    foreach ($id in $script:ClcAdministrators+@($RuntimeSid)) {
-        $rights=if ($id -ceq $RuntimeSid) {'ReadAndExecute'} else {'FullControl'}
-        $rule=[Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($id),$rights,'Allow')
-        $acl.SetAccessRule($rule)
+function Publish-ClcApplicationFile {
+    param($Context,[string] $Temporary,[string] $Destination,[bool] $Replace,$Cache)
+    # Same-volume publication retains the temporary file's ACL. Use the existing file's DACL
+    # or the destination parent's inheritance, since the temporary file was created under Deployment.
+    try {
+        if ($Replace) {
+            $security=[Security.AccessControl.RawSecurityDescriptor]::new((Get-ClcSecurityDescriptor $Destination),0)
+            $temporarySecurity=[Security.AccessControl.RawSecurityDescriptor]::new((Get-ClcSecurityDescriptor $Temporary),0)
+            $security.Owner=$temporarySecurity.Owner
+            $security.Group=$temporarySecurity.Group
+            $descriptor=[byte[]]::new($security.BinaryLength)
+            $security.GetBinaryForm($descriptor,0)
+        } else {
+            $parent=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($Destination))
+            $descriptor=[Clc.Host.Native]::InheritedDescriptor($parent,$null,$false)
+        }
+    } catch {
+        Stop-ClcError Clc.InsufficientRuntimeAccess "Could not determine the ACL for IIS worker '$($Context.runtimeSid)' to read and execute '$Destination'. Check the destination ACL and inheritance."
     }
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    $access=Get-ClcWorkerAccess $Destination $Context.runtimeSid $Context.workerGroups 'read and execute the published file' $descriptor $Cache
+    Assert-ClcRuntimeMinimum $Destination $Context.runtimeSid $access 0x1200a9 'read and execute the published file'
+    try { [Clc.Host.Native]::PublishFile($Temporary,$Destination,$descriptor,$Replace) }
+    catch {
+        $cause=$_.Exception.GetBaseException()
+        if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 5) {
+            Stop-ClcError Clc.InsufficientAccess "Verify that deployment account '$(Get-ClcCallerSid)' can set access on '$Temporary' and rename it to '$Destination'."
+        }
+        Stop-ClcError Clc.OperationFailed "Could not publish '$Destination'. Check the temporary file and destination for conflicting access or storage errors."
+    }
 }
 
 function Set-ClcApplicationFiles {
@@ -298,7 +319,7 @@ function Set-ClcApplicationFiles {
     $root=$Context.layout.application
     $clock=[Diagnostics.Stopwatch]::StartNew()
     Assert-ClcReplacementSafe $Context
-    $null=Get-ClcTreeInventory $Source $Selected -DeadlineClock $clock -HostContext $Context -Protected
+    $null=Get-ClcTreeInventory $Source $Selected -DeadlineClock $clock
     $live=Get-ClcTreeInventory $root $Previous -OtherFiles $Candidate -Partial:$Partial -DeadlineClock $clock -HostContext $Context
     Assert-ClcNewApplicationDirectories $Context $live.directories $Selected
     $old=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
@@ -307,18 +328,19 @@ function Set-ClcApplicationFiles {
     foreach ($file in $Selected) {
         foreach ($directory in Get-ClcNamePrefixes $file.path) { $null=$needed.Add($directory) }
     }
+    $accessCache=[Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
     foreach ($file in @($Selected | Sort-Object @{Expression={if ($_.path -ceq 'application/web.config') {0} else {1}}},path)) {
         Assert-ClcDeadline $clock
         $destination=Get-ClcManagedPath $root $file.path
         New-ClcPayloadParent $root $destination
         Copy-ClcVerifiedPayload (Get-ClcManagedPath $Source $file.path) $Temporary $file $clock
-        Set-ClcInstalledFileAcl $Temporary $Context.runtimeSid
         Assert-ClcQuiescent $Context
-        if ($old.ContainsKey($file.path)) {
+        $replace=$old.ContainsKey($file.path)
+        if ($replace) {
             Assert-ClcPayloadUnchanged $destination $old[$file.path] $clock
-            [IO.File]::Move($Temporary,$destination,$true)
             $null=$old.Remove($file.path)
-        } else { [IO.File]::Move($Temporary,$destination,$false) }
+        }
+        Publish-ClcApplicationFile $Context $Temporary $destination $replace $accessCache
     }
     foreach ($file in @($old.Values | Sort-Object @{Expression={if ($_.path -ceq 'application/web.config') {1} else {0}}},path)) {
         Assert-ClcDeadline $clock

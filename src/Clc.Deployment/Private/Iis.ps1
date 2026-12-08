@@ -61,6 +61,18 @@ function Assert-ClcIisPhysicalIsolation {
 }
 
 
+function Assert-ClcIisStorage {
+    param([switch] $Write)
+    $directory=Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32\inetsrv\config'
+    $config=Join-Path $directory 'applicationHost.config'
+    Assert-ClcStoragePath $config -Policy TrustedSystemDependency -Resource 'Native IIS configuration'
+    $redirection=Join-Path $directory 'redirection.config'
+    if (Test-ClcStorageEntry $redirection) {
+        Assert-ClcStoragePath $redirection -Policy TrustedSystemDependency -Resource 'Native IIS configuration redirection'
+    }
+    if ($Write) { Assert-ClcCallerAccess $config 2 'write local IIS configuration' }
+}
+
 function Open-ClcIis {
     try { $path = Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32\inetsrv\Microsoft.Web.Administration.dll' }
     catch { Stop-ClcError Clc.IisUnavailable 'Could not resolve the native Windows directory for IIS management.' }
@@ -507,7 +519,7 @@ function Assert-ClcAncmAttributeLocks {
 
 function Test-ClcIisEnvironment {
     param($Manager,$Resources,[string] $Environment,[switch] $SkipApplicationConfiguration,[switch] $AllowUnset,
-        [switch] $InspectSiteConfiguration,[string] $RuntimeSid,[string[]] $WorkerGroups=@())
+        [switch] $InspectSiteConfiguration)
     $seen=0
     $values=[Collections.Generic.List[object]]::new()
     $machine=Get-ClcMachineEnvironment
@@ -527,7 +539,6 @@ function Test-ClcIisEnvironment {
     $ancm=$null
     if (-not $SkipApplicationConfiguration -and (Test-ClcStorageEntry $webConfig)) {
         Assert-ClcStoragePath $webConfig
-        $null=Assert-ClcAccess $webConfig $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups
         $ancm=$Manager.GetWebConfiguration($Resources.site.Name).GetSection('system.webServer/aspNetCore')
         if ($ancm['hostingModel'].ToString() -ine 'inprocess') { return $false }
     } elseif ($InspectSiteConfiguration) {

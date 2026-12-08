@@ -148,7 +148,8 @@ function Assert-ClcHelperExited {
 
 function Invoke-ClcApplicationValidation {
     param($Context,$Attempt,$Paths,$Manifest,[string] $Root)
-    $null=Get-ClcTreeInventory $Root $Manifest.files -HostContext $Context -Protected:($Root -ine $Context.layout.application)
+    $workerContext=if ($Root -ieq $Context.layout.application) { $Context }
+    $null=Get-ClcTreeInventory $Root $Manifest.files -HostContext $workerContext
     Assert-ClcEffectContext $Context
     $running=$null; $identity=$null
     $Attempt.helper=@{status='Intent';processId=$null;creationUtc=$null}
@@ -185,7 +186,7 @@ function Invoke-ClcApplicationValidation {
         Stop-ClcError Clc.ConfigurationInvalid 'The application validator rejected configuration or reported a different release, source or environment.'
     }
     Assert-ClcEffectContext $Context
-    $null=Get-ClcTreeInventory $Root $Manifest.files -HostContext $Context -Protected:($Root -ine $Context.layout.application)
+    $null=Get-ClcTreeInventory $Root $Manifest.files -HostContext $workerContext
     return @{revision=$validation.configurationRevision;keyStoreCompatibilityId=$validation.keyStoreCompatibilityId;runtimeEnvironment=$validation.runtimeEnvironment}
 }
 function Invoke-ClcReadinessRequests {

@@ -41,10 +41,11 @@ function Initialize-ClcDeploymentHost {
             try { $held=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held=$true }
             if (-not $held) { Stop-ClcError Clc.DeploymentLocked 'Another initialization is running on this server.' }
         }
-        Assert-ClcInitializationAccess $layout
+        $rootExists=Test-ClcStorageEntry $layout.root
+        if ($rootExists) { Assert-ClcIisStorage }
+        else { Assert-ClcInitializationAccess $layout }
         $manager=Open-ClcIis
         $null=Get-ClcHostingRuntime $manager
-        $rootExists=Test-ClcStorageEntry $layout.root
         if ($rootExists) {
             $result.present+=@($layout.root)
             Assert-ClcStoragePath $layout.root -Directory
@@ -94,14 +95,7 @@ function Initialize-ClcDeploymentHost {
             Stop-ClcError Clc.IisSettings 'Use AlwaysRunning pool start mode when enabling preload.'
         }
         $sid=$null
-        if ($ExpectedRuntimeAccount) {
-            $sid=Resolve-ClcRuntimeSid $ExpectedRuntimeAccount
-            try { Assert-ClcRuntimeIdentity $sid }
-            catch {
-                if ($_.FullyQualifiedErrorId -like 'Clc.RuntimeIdentity,*') { throw }
-                Stop-ClcError Clc.RuntimeIdentity 'Could not verify the runtime account groups. Check directory access and supply a distinct nonadministrator Windows user.'
-            }
-        }
+        if ($ExpectedRuntimeAccount) { $sid=Resolve-ClcRuntimeSid $ExpectedRuntimeAccount }
         if ($null -ne $RuntimeCredential -and (-not $sid -or $RuntimeCredential.Password.Length -eq 0 -or
                 (Resolve-ClcRuntimeSid $RuntimeCredential.UserName) -cne $sid)) {
             Stop-ClcError Clc.RuntimeCredential 'Supply a nonempty credential for the same Windows account as ExpectedRuntimeAccount.'
@@ -136,8 +130,6 @@ function Initialize-ClcDeploymentHost {
             $result.runtimeGrants=$runtimeRights
             $result.runtimeRootAccess='Traverse'
             $groups=@(Get-ClcIisWorkerGroups $resources.pool -Prospective)
-            Assert-ClcProtectedParents $layout.programData $sid $groups
-            Assert-ClcRuntimeIisStorage $sid $groups
         } else { $result.administratorActions+=@('Grant the expected IIS worker inherited Read and Execute on Application and Config and Modify on Keys and Logs.') }
         if ($null -eq $RuntimeCredential) { $result.administratorActions+=@('Set the dedicated pool to the expected specific Windows account using approved credentials.') }
         if (-not $RuntimeEnvironment) { $result.administratorActions+=@('Confirm or set the expected ASP.NET Core runtime environment on the dedicated pool.') }
@@ -183,7 +175,7 @@ function Initialize-ClcDeploymentHost {
                 try {
                     $file=Read-ClcHeldFile $layout.config $handles 4194304 -NoCapture -Seconds 30
                     if ($file.sha256 -cne $configuration.sha256) { throw 'Configuration copy could not be verified.' }
-                    Assert-ClcRuntimeAccess $layout.config $sid ReadFile $groups
+                    if ($sid) { Assert-ClcRuntimeAccess $layout.config $sid ReadFile $groups }
                 } finally { foreach ($handle in $handles) { $handle.Dispose() } }
             } catch { Stop-ClcError Clc.ConfigurationInvalid 'Could not provision and verify the protected Config\application.json. Check the destination and its inherited permissions.' }
             $result.configurationProvisioned=$true
@@ -238,7 +230,6 @@ function Initialize-ClcDeploymentHost {
                 Stop-ClcError Clc.RuntimeCredential 'The committed IIS pool logon type differs from the one used to verify the credential.'
             }
             Assert-ClcHostDirectoryAccess $layout $sid $observedGroups -Scaffold
-            Assert-ClcRuntimeIisStorage $sid $observedGroups
         }
         $result.iis.siteState=$iis.siteState
         $result.iis.poolState=$iis.poolState

@@ -1,5 +1,4 @@
 
-$script:ClcAdministrators = @('S-1-5-18','S-1-5-32-544')
 $script:ClcHostDirectories = @('Application','Config','Keys','Logs','Inbox','Deployment')
 
 function Get-ClcHostLayout {
@@ -126,22 +125,8 @@ function Assert-ClcStoragePath {
 function Assert-ClcInitializationAccess {
     param($Layout)
     Assert-ClcStoragePath $Layout.programData -Directory -Policy TrustedSystemDependency -Resource 'Native ProgramData'
-    try {
-        $security=Get-ClcSecurityObservation $Layout.programData
-        $access=Get-ClcEffectiveAccess $security.bytes (Get-ClcCallerSid)
-    } catch { Stop-ClcError Clc.HostPreflightFailed 'Could not verify administrator access to native ProgramData. Inspect its access control in Windows.' }
-    if (($access -band 4) -eq 0) {
-        Stop-ClcError Clc.InsufficientAccess 'The deployment administrator needs permission to create a directory in native ProgramData.'
-    }
-    $iisConfig=Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32\inetsrv\config\applicationHost.config'
-    Assert-ClcStoragePath $iisConfig -Policy TrustedSystemDependency -Resource 'IIS configuration file'
-    try {
-        $security=Get-ClcSecurityObservation $iisConfig
-        $access=Get-ClcEffectiveAccess $security.bytes (Get-ClcCallerSid)
-    } catch { Stop-ClcError Clc.HostPreflightFailed 'Could not verify administrator access to the IIS configuration file. Inspect its access control in Windows.' }
-    if (($access -band 2) -eq 0) {
-        Stop-ClcError Clc.InsufficientAccess 'The deployment administrator needs write access to local IIS configuration.'
-    }
+    Assert-ClcCallerAccess $Layout.programData 4 'create the application namespace'
+    Assert-ClcIisStorage -Write
 }
 
 function New-ClcHostDirectory {
@@ -151,7 +136,7 @@ function New-ClcHostDirectory {
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-    foreach ($id in $script:ClcAdministrators) {
+    foreach ($id in @('S-1-5-18','S-1-5-32-544')) {
         $rule=[Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($id),
             'FullControl','ContainerInherit, ObjectInherit','None','Allow')
         $acl.AddAccessRule($rule)
@@ -164,13 +149,6 @@ function New-ClcHostDirectory {
     }
     [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$acl)
     Assert-ClcStoragePath $Path -Directory
-    $security=Get-ClcSecurityObservation $Path
-    if ($security.ownerSid -cnotin $script:ClcAdministrators) {
-        Stop-ClcError Clc.DeploymentTrustBoundary 'The new directory must have an administrative owner.'
-    }
-    if (-not $RuntimeSid -or $RuntimeRights -ne 'Modify') {
-        $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators -Security $security
-    }
 }
 
 function Resolve-ClcRuntimeSid {
@@ -180,71 +158,80 @@ function Resolve-ClcRuntimeSid {
     } catch { Stop-ClcError Clc.RuntimeIdentity 'Set the dedicated pool to the expected specific service account and verify directory or local account resolution.' }
 }
 
-function Assert-ClcRuntimeIdentity {
-    param([string] $RuntimeSid)
-    $privileged=$script:ClcAdministrators+@((Get-ClcCallerSid),'S-1-5-19','S-1-5-20')
-    if ($RuntimeSid -cin $privileged -or $RuntimeSid -like 'S-1-5-82-*') {
-        Stop-ClcError Clc.RuntimeIdentity 'Configure a distinct nonadministrator service account for the application pool.'
+function Get-ClcWorkerAccess {
+    param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups,[string] $Operation,[byte[]] $Descriptor,$Cache)
+    try {
+        if ($null -eq $Descriptor) { $Descriptor=Get-ClcSecurityDescriptor $Path }
+        return Get-ClcEffectiveAccess $Descriptor $RuntimeSid $WorkerGroups $Cache
+    } catch {
+        Stop-ClcError Clc.InsufficientRuntimeAccess "Could not verify whether IIS worker '$RuntimeSid' can $Operation at '$Path'. Check effective access in Windows."
     }
-    $aces=($privileged | Select-Object -Unique | ForEach-Object {'(A;;0x1;;;'+$_+')'}) -join ''
-    $descriptor=[Security.AccessControl.RawSecurityDescriptor]::new(('O:SYG:SYD:'+$aces))
-    $bytes=[byte[]]::new($descriptor.BinaryLength)
-    $descriptor.GetBinaryForm($bytes,0)
-    if ((Get-ClcEffectiveAccess $bytes $RuntimeSid) -ne 0) {
-        Stop-ClcError Clc.RuntimeIdentity 'Remove the runtime account from local Administrators, including indirect membership.'
+}
+
+function Assert-ClcRuntimeMinimum {
+    param([string] $Path,[string] $RuntimeSid,[long] $Access,[long] $Required,[string] $Operation)
+    if (($Access -band $Required) -ne $Required) {
+        Stop-ClcError Clc.InsufficientRuntimeAccess "Grant IIS worker '$RuntimeSid' permission to $Operation at '$Path'."
     }
 }
 
 function Test-ClcRuntimeCanListParent {
     param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups)
-    $parent=Get-ClcSecurityObservation ([IO.Path]::GetDirectoryName($Path))
-    return ((Get-ClcEffectiveAccess $parent.bytes $RuntimeSid $WorkerGroups) -band 0x1) -ne 0
+    $parent=[IO.Path]::GetDirectoryName($Path)
+    return ((Get-ClcWorkerAccess $parent $RuntimeSid $WorkerGroups 'list the parent directory for Read Attributes') -band 0x1) -ne 0
 }
 
 function Assert-ClcRuntimeAccess {
-    param([string] $Path,[string] $RuntimeSid,[ValidateSet('Protected','Read','ReadFile','Write')][string] $Role,
+    param([string] $Path,[string] $RuntimeSid,[ValidateSet('Read','ReadFile','Logs','Traverse')][string] $Role,
         [string[]] $WorkerGroups=@(),$Cache=$null)
-    if ($Role -ceq 'Write') {
-        $security=Get-ClcSecurityObservation $Path
-        Assert-ClcRuntimeMinimum $Path (Get-ClcEffectiveAccess $security.bytes $RuntimeSid $WorkerGroups) 0x1301bf
-        Assert-ClcInheritedAccess $Path $security.bytes $RuntimeSid $WorkerGroups Logs
-        return
+    $required,$operation=switch ($Role) {
+        Read     { 0x1200a9,'read and execute' }
+        ReadFile { 0x120089,'read external application configuration' }
+        Logs     { 0x1000a7,'list, traverse and create files and directories in the log directory' }
+        Traverse { 0x20,'traverse the application namespace' }
     }
-    $required=switch ($Role) { Read { 0x1200A9 } ReadFile { 0x120089 } Protected { 0 } }
-    if ($Role -ceq 'ReadFile' -and $RuntimeSid -and (Test-ClcRuntimeCanListParent $Path $RuntimeSid $WorkerGroups)) {
-        $required=0x120009 # Parent listing supplies Read Attributes. The required mask also scopes the cache.
-    }
-    $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups -RequiredMask $required -Cache $Cache
-}
-
-function Assert-ClcApplicationAcl {
-    param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups=@())
-    $security=Get-ClcSecurityObservation $Path
-    $null=Assert-ClcAccess $Path $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups -RequiredMask 0x1200A9 -Security $security
-    Assert-ClcInheritedAccess $Path $security.bytes $RuntimeSid $WorkerGroups Application
+    $access=Get-ClcWorkerAccess $Path $RuntimeSid $WorkerGroups $operation -Cache $Cache
+    # NTFS can supply Read Attributes on a file through listing its parent.
+    if ($Role -ceq 'ReadFile' -and ($access -band $required) -eq 0x120009 -and
+        (Test-ClcRuntimeCanListParent $Path $RuntimeSid $WorkerGroups)) { $access=$access -bor 0x80 }
+    Assert-ClcRuntimeMinimum $Path $RuntimeSid $access $required $operation
 }
 
 function Assert-ClcInheritedAccess {
-    param([string] $Path,[byte[]] $Parent,[string] $RuntimeSid,[string[]] $WorkerGroups,
-        [ValidateSet('Application','Config','NewDirectory','Logs')][string] $Role,[int] $Depth=2)
+    param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups,
+        [ValidateSet('Application','ConfigFile','NewDirectory','Logs')][string] $Role,[int] $Depth=2,$Cache=$null)
+    try { $parent=Get-ClcSecurityDescriptor $Path }
+    catch {
+        Stop-ClcError Clc.InsufficientRuntimeAccess "Could not verify inherited access for IIS worker '$RuntimeSid' on new $Role content under '$Path'. Check the directory's access control in Windows."
+    }
     $creator=if ($Role -ceq 'Logs') { $RuntimeSid }
-    $required=if ($Role -ceq 'Logs') { 0x1301bf } else { 0x1200A9 }
-    $seen=[Collections.Generic.HashSet[string]]::new()
+    if ($null -eq $Cache) { $Cache=[Collections.Generic.Dictionary[string,long]]::new() }
+    if ($Role -ceq 'ConfigFile') { $Depth=1 }
     # A second generation tests inheritance after NoPropagateInherit entries expire.
     for ($level=0; $level -lt $Depth; $level++) {
         foreach ($directory in @($false,$true)) {
-            if (-not $directory -and $Role -ceq 'NewDirectory') { continue }
-            $child=[Clc.Host.Native]::InheritedDescriptor($Parent,$creator,$directory)
-            # Each Config parent must pass the directory minimum, including list access.
-            $minimum=if (-not $directory -and $Role -ceq 'Config') { 0x120009 } else { $required }
-            if ($seen.Add("$minimum/$(Get-ClcBytesHash $child)")) {
-                $access=Get-ClcEffectiveAccess $child $RuntimeSid $WorkerGroups
-                if ($Role -cne 'Logs' -and ($access -band $script:ClcMutationMask) -ne 0) {
-                    Stop-ClcError Clc.DeploymentTrustBoundary "Remove inherited IIS worker write access on '$Path'. Elevated deployment trusts its contents."
-                }
-                Assert-ClcRuntimeMinimum $Path $access $minimum
+            if ((-not $directory -and $Role -ceq 'NewDirectory') -or ($directory -and $Role -ceq 'ConfigFile')) { continue }
+            try { $child=[Clc.Host.Native]::InheritedDescriptor($parent,$creator,$directory) }
+            catch {
+                Stop-ClcError Clc.InsufficientRuntimeAccess "Could not verify inherited access for IIS worker '$RuntimeSid' on new $Role content under '$Path'. Check inheritance in Windows."
             }
-            if ($directory) { $Parent=$child }
+            $minimum,$operation=switch ($Role) {
+                ConfigFile { 0x120009,'read a new configuration file' } # The Config directory was verified listable.
+                Logs {
+                    if ($directory) { 0x1000a7,'list, traverse and create entries in new log directories' }
+                    else {
+                        $rights=0x12019f # Read and write a log file without execute.
+                        if (((Get-ClcWorkerAccess $Path $RuntimeSid $WorkerGroups 'maintain logs' $parent $cache) -band 0x40) -eq 0) {
+                            $rights=$rights -bor 0x10000 # Delete on the file or Delete Child on the parent supports rotation.
+                        }
+                        $rights,'read, write and rotate new log files'
+                    }
+                }
+                default { 0x1200a9,'read and execute newly deployed application content' }
+            }
+            $access=Get-ClcWorkerAccess $Path $RuntimeSid $WorkerGroups $operation $child $cache
+            Assert-ClcRuntimeMinimum $Path $RuntimeSid $access $minimum $operation
+            if ($directory) { $parent=$child }
         }
     }
 }
@@ -252,9 +239,7 @@ function Assert-ClcInheritedAccess {
 function Assert-ClcKeyAccess {
     param([string] $Path,[string] $RuntimeSid,[ValidateSet('Root','Directory','File')][string] $Kind,$Cache,[string[]] $WorkerGroups=@())
     try {
-        $security=Get-ClcSecurityObservation $Path
-        $cacheKey="$Kind/$RuntimeSid/$($WorkerGroups -join ',')/$($security.sha256)"
-        if ($Kind -cne 'Root' -and $Cache.Contains($cacheKey)) { return }
+        $descriptor=Get-ClcSecurityDescriptor $Path
         # NTFS grants READ_ATTRIBUTES through LIST_DIRECTORY on the already checked parent.
         $fileRead=0x120009 # FILE_GENERIC_READ without READ_ATTRIBUTES.
         $required=switch ($Kind) {
@@ -262,9 +247,7 @@ function Assert-ClcKeyAccess {
             Directory { 0x100023 } # Synchronize, traverse, list and add file.
             File      { $fileRead }
         }
-        $owners=$script:ClcAdministrators+@($RuntimeSid)
-        $null=Assert-ClcAccess $Path $owners ($owners+@('S-1-3-0')) -Security $security
-        $access=Get-ClcEffectiveAccess $security.bytes $RuntimeSid $WorkerGroups
+        $access=Get-ClcEffectiveAccess $descriptor $RuntimeSid $WorkerGroups $Cache
         if ($Kind -ceq 'Root' -and ($access -band $required) -eq ($required -bxor 0x80) -and
             (Test-ClcRuntimeCanListParent $Path $RuntimeSid $WorkerGroups)) {
             $access=$access -bor 0x80
@@ -272,34 +255,32 @@ function Assert-ClcKeyAccess {
         if (($access -band $required) -ne $required) { Stop-ClcError Clc.RuntimeAccess }
         if ($Kind -ne 'File') {
             # The writer writes through its create handle. Later opens need rename and read access.
-            $child=[Clc.Host.Native]::InheritedDescriptor($security.bytes,$RuntimeSid,$false)
-            $fileAccess=Get-ClcEffectiveAccess $child $RuntimeSid $WorkerGroups
+            $child=[Clc.Host.Native]::InheritedDescriptor($descriptor,$RuntimeSid,$false)
+            $fileAccess=Get-ClcEffectiveAccess $child $RuntimeSid $WorkerGroups $Cache
             if (($fileAccess -band $fileRead) -ne $fileRead -or
                 (($fileAccess -band 0x10000) -eq 0 -and ($access -band 0x40) -eq 0)) {
                 Stop-ClcError Clc.RuntimeAccess
             }
         }
-        if ($Kind -cne 'Root') { $null=$Cache.Add($cacheKey) }
     } catch {
-        if ($_.FullyQualifiedErrorId -like 'Clc.DeploymentTrustBoundary,*') { throw }
         $location=switch ($Kind) {
             Root      { 'root access, including Read Attributes, and file inheritance for key creation and rename' }
             Directory { 'directory access and file inheritance for key creation and rename' }
             File      { 'file read access' }
         }
-        Stop-ClcError Clc.KeyStoreAccess "Verify the IIS worker's $location at '$Path'."
+        Stop-ClcError Clc.KeyStoreAccess "Verify $location for IIS worker '$RuntimeSid' at '$Path'."
     }
 }
 
 function Assert-ClcSafeDescendants {
-    param([string] $Root,[string] $ConfigRuntimeSid,[Diagnostics.Stopwatch] $Clock=$null,[string] $KeyRuntimeSid,[string[]] $WorkerGroups=@())
+    param([string] $Root,[Diagnostics.Stopwatch] $Clock=$null,[string] $KeyRuntimeSid,[string[]] $WorkerGroups=@())
     if ($null -eq $Clock) { $Clock=[Diagnostics.Stopwatch]::StartNew() }
     $directoryHandles=[Collections.Generic.List[IDisposable]]::new()
     try {
         $rootFacts=Get-ClcPathObservation $Root $directoryHandles -Directory
         $queue=[Collections.Generic.Queue[object]]::new(); $queue.Enqueue($rootFacts)
         $count=0
-        $aclCache=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $aclCache=[Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
         if ($KeyRuntimeSid) { Assert-ClcKeyAccess $Root $KeyRuntimeSid Root $aclCache $WorkerGroups }
         while ($queue.Count -gt 0) {
             $parent=$queue.Dequeue()
@@ -309,9 +290,6 @@ function Assert-ClcSafeDescendants {
                 $handles=[Collections.Generic.List[IDisposable]]::new()
                 try {
                     $facts=Get-ClcChildPathObservation $path $parent $handles -Directory:$directory
-                    if ($ConfigRuntimeSid) {
-                        $null=Assert-ClcAccess $path $script:ClcAdministrators $script:ClcAdministrators $ConfigRuntimeSid $WorkerGroups -Cache $aclCache
-                    }
                     if ($KeyRuntimeSid) {
                         $kind=if ($directory) { 'Directory' } else { 'File' }
                         Assert-ClcKeyAccess $path $KeyRuntimeSid $kind $aclCache $WorkerGroups
@@ -326,60 +304,21 @@ function Assert-ClcSafeDescendants {
 
 function Assert-ClcHostDirectoryAccess {
     param($Layout,[string] $RuntimeSid,[string[]] $WorkerGroups,[switch] $Scaffold)
-    $cache=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $protected=@($Layout.root,$Layout.deployment,$Layout.inbox)
-    if (-not $Scaffold) { $protected+=@($Layout.hostRecord,$Layout.state) }
-    foreach ($path in $protected) {
-        Assert-ClcRuntimeAccess $path $RuntimeSid Protected $WorkerGroups $cache
-    }
-    if (Test-ClcStorageEntry $Layout.lock) {
-        Assert-ClcStoragePath $Layout.lock
-        # A lock created by the elevated runner can have that account as its owner.
-        $owners=$script:ClcAdministrators+@((Get-ClcCallerSid))
-        $null=Assert-ClcAccess $Layout.lock $owners $script:ClcAdministrators $RuntimeSid $WorkerGroups -Cache $cache
-    }
-    Assert-ClcApplicationAcl $Layout.application $RuntimeSid $WorkerGroups
+    Assert-ClcRuntimeAccess $Layout.application $RuntimeSid Read $WorkerGroups
+    Assert-ClcInheritedAccess $Layout.application $RuntimeSid $WorkerGroups Application
     $configRoot=Join-Path $Layout.root 'Config'
-    Assert-ClcRuntimeAccess $configRoot $RuntimeSid Read $WorkerGroups $cache
+    Assert-ClcRuntimeAccess $configRoot $RuntimeSid Read $WorkerGroups
     if (-not $Scaffold -or (Test-ClcStorageEntry $Layout.config)) {
-        Assert-ClcRuntimeAccess $Layout.config $RuntimeSid ReadFile $WorkerGroups $cache
+        Assert-ClcRuntimeAccess $Layout.config $RuntimeSid ReadFile $WorkerGroups
     }
     if ($Scaffold) {
-        $rootAcl=Get-ClcSecurityObservation $Layout.root
-        Assert-ClcRuntimeMinimum $Layout.root (Get-ClcEffectiveAccess $rootAcl.bytes $RuntimeSid $WorkerGroups) 0x20
-        Assert-ClcInheritedAccess $configRoot (Get-ClcSecurityObservation $configRoot).bytes $RuntimeSid $WorkerGroups Config
+        Assert-ClcRuntimeAccess $Layout.root $RuntimeSid Traverse $WorkerGroups
+        Assert-ClcInheritedAccess $configRoot $RuntimeSid $WorkerGroups ConfigFile
     }
-    Assert-ClcRuntimeAccess $Layout.logs $RuntimeSid Write $WorkerGroups $cache
-    Assert-ClcSafeDescendants $configRoot -ConfigRuntimeSid $RuntimeSid -WorkerGroups $WorkerGroups
+    Assert-ClcRuntimeAccess $Layout.logs $RuntimeSid Logs $WorkerGroups
+    Assert-ClcInheritedAccess $Layout.logs $RuntimeSid $WorkerGroups Logs
+    Assert-ClcSafeDescendants $configRoot
     Assert-ClcSafeDescendants $Layout.keys -KeyRuntimeSid $RuntimeSid -WorkerGroups $WorkerGroups
-    Assert-ClcProtectedParents $Layout.programData $RuntimeSid $WorkerGroups
-}
-
-function Assert-ClcProtectedParents {
-    param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups)
-    $cursor=$Path
-    while ($cursor) {
-        $acl=Get-ClcSecurityObservation $cursor
-        if (((Get-ClcEffectiveAccess $acl.bytes $RuntimeSid $WorkerGroups) -band 0x000D0040) -ne 0 -or $acl.ownerSid -ceq $RuntimeSid) {
-            Stop-ClcError Clc.DeploymentTrustBoundary "Remove IIS worker delete or security-control access at '$cursor'. It protects elevated deployment resources."
-        }
-        $cursor=[IO.Path]::GetDirectoryName($cursor)
-    }
-}
-
-function Assert-ClcRuntimeIisStorage {
-    param([string] $RuntimeSid,[string[]] $WorkerGroups)
-    $directory=Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32\inetsrv\config'
-    Assert-ClcProtectedParents $directory $RuntimeSid $WorkerGroups
-    foreach ($name in @('applicationHost.config','redirection.config')) {
-        $path=Join-Path $directory $name
-        if ($name -ceq 'redirection.config' -and -not (Test-ClcStorageEntry $path)) { continue }
-        Assert-ClcStoragePath $path -Policy TrustedSystemDependency -Resource 'Native IIS configuration'
-        $acl=Get-ClcSecurityObservation $path
-        if (((Get-ClcEffectiveAccess $acl.bytes $RuntimeSid $WorkerGroups) -band $script:ClcMutationMask) -ne 0 -or $acl.ownerSid -ceq $RuntimeSid) {
-            Stop-ClcError Clc.DeploymentTrustBoundary 'Remove IIS worker write or security-control access to the native IIS configuration.'
-        }
-    }
 }
 
 function Open-ClcHostContext {
@@ -409,6 +348,14 @@ function Open-ClcHostContext {
         if ($null -ne $state.pending -and -not $Recovery) {
             Assert-ClcHostState @{target=$target;state=$state;iis=$null}
         }
+        Assert-ClcIisStorage -Write
+        if (-not $Recovery) {
+            Assert-ClcCallerAccess $layout.deployment 6 'create deployment records and attempt directories'
+        }
+        if (Test-ClcStorageEntry $layout.lock) {
+            Assert-ClcStoragePath $layout.lock
+            Assert-ClcCallerAccess $layout.lock 0x12019f 'open the deployment lock for reading and writing'
+        }
         $runtime=Get-ClcHostingRuntime $manager
         $findings=[Collections.Generic.List[object]]::new()
         $sid=$null
@@ -417,9 +364,8 @@ function Open-ClcHostContext {
             if ($resources.pool.ProcessModel.IdentityType.ToString() -cne 'SpecificUser') { Stop-ClcError Clc.RuntimeIdentity 'Configure the expected service account on the dedicated pool in IIS Manager.' }
             $sid=Resolve-ClcRuntimeSid $ExpectedRuntimeAccount
             if ((Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne $sid) { Stop-ClcError Clc.RuntimeIdentity 'The pool identity must resolve to the expected service account.' }
-            Assert-ClcRuntimeIdentity $sid
             $workerGroups=@(Get-ClcIisWorkerGroups $resources.pool)
-        } catch { $findings.Add(@{code='Clc.RuntimeIdentity';message='Configure the expected distinct nonadministrator service account in IIS Manager and verify account resolution.'}); $sid=$null }
+        } catch { $findings.Add(@{code='Clc.RuntimeIdentity';message='Configure the expected SpecificUser account in IIS Manager and verify account resolution and the pool logon settings.'}); $sid=$null }
         $bindings=Get-ClcIisBindingSnapshot $manager $resources.site
         foreach ($finding in $bindings.findings) { $findings.Add($finding) }
         if (-not (Test-ClcStorageEntry $layout.config)) {
@@ -432,20 +378,16 @@ function Open-ClcHostContext {
                 $findings.Add(@{code='Clc.ConfigurationInvalid';message='Provision a nonempty external configuration file of at most 4 MiB.'})
             }
             if ($null -ne $sid) {
-                try {
-                    Assert-ClcHostDirectoryAccess $layout $sid $workerGroups
-                    Assert-ClcRuntimeIisStorage $sid $workerGroups
-                }
+                try { Assert-ClcHostDirectoryAccess $layout $sid $workerGroups }
                 catch {
                     $finding=Get-ClcSafeFinding $_
-                    if ($finding.code -cin @('Clc.KeyStoreAccess','Clc.InsufficientRuntimeAccess','Clc.DeploymentTrustBoundary')) { $findings.Add($finding) }
-                    else { $findings.Add(@{code='Clc.RuntimeAccess';message='Verify inherited runtime Read and Execute on Application and Config, Modify on Keys and Logs, and write isolation for the remaining directories.'}) }
+                    if ($finding.code -cin @('Clc.KeyStoreAccess','Clc.InsufficientRuntimeAccess','Clc.UnsafePath')) { $findings.Add($finding) }
+                    else { $findings.Add(@{code='Clc.RuntimeAccess';message="Inspect Config and Keys storage and verify effective access for IIS worker '$sid' at '$($layout.root)'."}) }
                 }
             }
         }
 
-        if (-not (Test-ClcIisEnvironment $manager $resources $RuntimeEnvironment -SkipApplicationConfiguration:($Recovery -or -not $sid) `
-                -InspectSiteConfiguration -RuntimeSid $sid -WorkerGroups $workerGroups)) {
+        if (-not (Test-ClcIisEnvironment $manager $resources $RuntimeEnvironment -SkipApplicationConfiguration:($Recovery -or -not $sid) -InspectSiteConfiguration)) {
             $findings.Add(@{code='Clc.IisEnvironment';message='Set the expected ASP.NET Core environment on the dedicated pool. Check machine, pool defaults and site ANCM settings for conflicting overrides.'})
         }
         $iis=Get-ClcIisState $manager $resources
