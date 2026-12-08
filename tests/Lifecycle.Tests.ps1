@@ -1640,7 +1640,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             }
             { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.InsufficientStorage*'
             $fixture.operations.Count | Should -Be 0
-            Should -Invoke Publish-ClcApplicationFile -ModuleName Clc.Deployment -Exactly -Times 0 -ParameterFilter { $Temporary -like '*\restore.tmp' }
+            (Test-Path -LiteralPath (Join-Path $failed.root 'restore.tmp')) | Should -BeFalse
             (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
             (Test-Path -LiteralPath $commitment) | Should -BeFalse
