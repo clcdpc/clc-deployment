@@ -152,30 +152,87 @@ function Get-ClcTreeInventory {
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 
-function Assert-ClcNewApplicationDirectories {
-    param($Context,[string[]] $ExistingDirectories,[object[]] $Files)
-    if ($ExistingDirectories.Count -eq 0) { return } # The Application root was checked at preflight.
-    $clock=[Diagnostics.Stopwatch]::StartNew()
-    $existing=[Collections.Generic.HashSet[string]]::new($ExistingDirectories,[StringComparer]::Ordinal)
-    $parents=@{}
+function Get-ClcApplicationDirectories {
+    param([object[]] $Files)
+    $directories=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($file in $Files) {
-        Assert-ClcDeadline $clock
-        $prefixes=@(Get-ClcNamePrefixes $file.path)
-        for ($i=$prefixes.Count-1; $i -ge 1; $i--) {
-            $parent=$prefixes[$i]
-            if ($existing.Contains($parent)) {
-                $depth=[Math]::Min(2,$prefixes.Count-1-$i)
-                if ($depth -gt [int]$parents[$parent]) { $parents[$parent]=$depth }
-                break
+        foreach ($directory in Get-ClcNamePrefixes $file.path) { $null=$directories.Add($directory) }
+    }
+    return ,$directories
+}
+
+function Assert-ClcApplicationPublication {
+    param($Context,$Live,[object[]] $Files,[switch] $Restoring,[string[]] $RetiringDirectories=@())
+    if ($Files.Count -eq 0) { return }
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $root=$Context.layout.application
+    $existingDirectories=[Collections.Generic.HashSet[string]]::new([string[]]@($Live.directories),[StringComparer]::Ordinal)
+    $retiring=[Collections.Generic.HashSet[string]]::new($RetiringDirectories,[StringComparer]::Ordinal)
+    $existingFiles=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($file in $Live.files) { $null=$existingFiles.Add($file.path) }
+    $directoryDescriptors=[Collections.Generic.Dictionary[string,Collections.Generic.List[byte[]]]]::new([StringComparer]::Ordinal)
+    $inheritedFiles=[Collections.Generic.Dictionary[string,Collections.Generic.List[byte[]]]]::new([StringComparer]::Ordinal)
+    $accessCache=[Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
+    $sid=$Context.runtimeSid
+    $groups=$Context.workerGroups
+    $path=$root
+    try {
+        $rootDescriptors=[Collections.Generic.List[byte[]]]::new()
+        $rootDescriptors.Add((Get-ClcSecurityDescriptor $root))
+        $directoryDescriptors.Add('application',$rootDescriptors)
+        foreach ($file in $Files) {
+            Assert-ClcDeadline $clock
+            $parent='application'
+            foreach ($directory in Get-ClcNamePrefixes $file.path) {
+                if (-not $directoryDescriptors.ContainsKey($directory)) {
+                    $path=Get-ClcManagedPath $root $directory
+                    $descriptors=[Collections.Generic.List[byte[]]]::new()
+                    $exists=$existingDirectories.Contains($directory)
+                    if ($exists -or $retiring.Contains($directory)) {
+                        Assert-ClcStoragePath $path -Directory
+                        $descriptors.Add((Get-ClcSecurityDescriptor $path))
+                    }
+                    if (-not $exists) {
+                        $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                        if ($descriptors.Count) { $null=$seen.Add((Get-ClcBytesHash $descriptors[0])) }
+                        foreach ($parentDescriptor in $directoryDescriptors[$parent]) {
+                            Assert-ClcCallerAccess ([IO.Path]::GetDirectoryName($path)) 4 "create '$path'" $parentDescriptor $accessCache
+                            $descriptor=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$true)
+                            if ($seen.Add((Get-ClcBytesHash $descriptor))) {
+                                Assert-ClcRuntimeAccess $path $sid Read $groups $accessCache -Descriptor $descriptor
+                                $descriptors.Add($descriptor)
+                            }
+                        }
+                    }
+                    $directoryDescriptors.Add($directory,$descriptors)
+                }
+                $parent=$directory
+            }
+            $path=Get-ClcManagedPath $root $file.path
+            if (-not $inheritedFiles.ContainsKey($parent)) {
+                $creators=[Collections.Generic.List[byte[]]]::new()
+                foreach ($parentDescriptor in $directoryDescriptors[$parent]) {
+                    Assert-ClcCallerAccess ([IO.Path]::GetDirectoryName($path)) 2 'publish application files' $parentDescriptor $accessCache
+                    $creators.Add([Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$false))
+                }
+                $inheritedFiles.Add($parent,$creators)
+            }
+            $existing=if ($existingFiles.Contains($file.path)) { Get-ClcSecurityDescriptor $path }
+            foreach ($creator in $inheritedFiles[$parent]) {
+                Assert-ClcDeadline $clock
+                $descriptor=Get-ClcFilePublicationDescriptor $creator $existing
+                Assert-ClcRuntimeAccess $path $sid Read $groups $accessCache -Descriptor $descriptor
             }
         }
-    }
-    $accessCache=[Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
-    foreach ($parent in $parents.Keys) {
-        Assert-ClcDeadline $clock
-        $path=Get-ClcManagedPath $Context.layout.application $parent
-        Assert-ClcStoragePath $path -Directory
-        Assert-ClcInheritedAccess $path $Context.runtimeSid $Context.workerGroups NewDirectory $parents[$parent] $accessCache
+    } catch {
+        $finding=Get-ClcSafeFinding $_
+        if ($finding.code -ceq 'Clc.OperationFailed') {
+            $finding=@{code='Clc.InsufficientRuntimeAccess';message="Could not verify publication access for IIS worker '$sid' at '$path'. Check Windows permissions and inheritance."}
+        }
+        if ($Restoring -and $finding.code -cin @('Clc.InsufficientRuntimeAccess','Clc.InsufficientAccess')) {
+            $finding.message="The previous release must be restorable. $($finding.message)"
+        }
+        Stop-ClcError $finding.code $finding.message
     }
     Assert-ClcDeadline $clock
 }
@@ -282,18 +339,25 @@ function Assert-ClcCompatibleLayout {
     }
 }
 
+function Get-ClcFilePublicationDescriptor {
+    param([byte[]] $Created,[byte[]] $Existing)
+    if ($null -eq $Existing) { return ,$Created }
+    $descriptor=[Security.AccessControl.RawSecurityDescriptor]::new($Existing,0)
+    $creator=[Security.AccessControl.RawSecurityDescriptor]::new($Created,0)
+    $descriptor.Owner=$creator.Owner
+    $descriptor.Group=$creator.Group
+    $bytes=[byte[]]::new($descriptor.BinaryLength)
+    $descriptor.GetBinaryForm($bytes,0)
+    return ,$bytes
+}
+
 function Publish-ClcApplicationFile {
     param($Context,[string] $Temporary,[string] $Destination,[bool] $Replace,$Cache)
     # Same-volume publication retains the temporary file's ACL. Use the existing file's DACL
     # or the destination parent's inheritance, since the temporary file was created under Deployment.
     try {
         if ($Replace) {
-            $security=[Security.AccessControl.RawSecurityDescriptor]::new((Get-ClcSecurityDescriptor $Destination),0)
-            $temporarySecurity=[Security.AccessControl.RawSecurityDescriptor]::new((Get-ClcSecurityDescriptor $Temporary),0)
-            $security.Owner=$temporarySecurity.Owner
-            $security.Group=$temporarySecurity.Group
-            $descriptor=[byte[]]::new($security.BinaryLength)
-            $security.GetBinaryForm($descriptor,0)
+            $descriptor=Get-ClcFilePublicationDescriptor (Get-ClcSecurityDescriptor $Temporary) (Get-ClcSecurityDescriptor $Destination)
         } else {
             $parent=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($Destination))
             $descriptor=[Clc.Host.Native]::InheritedDescriptor($parent,$null,$false)
@@ -301,8 +365,7 @@ function Publish-ClcApplicationFile {
     } catch {
         Stop-ClcError Clc.InsufficientRuntimeAccess "Could not determine the ACL for IIS worker '$($Context.runtimeSid)' to read and execute '$Destination'. Check the destination ACL and inheritance."
     }
-    $access=Get-ClcWorkerAccess $Destination $Context.runtimeSid $Context.workerGroups 'read and execute the published file' $descriptor $Cache
-    Assert-ClcRuntimeMinimum $Destination $Context.runtimeSid $access 0x1200a9 'read and execute the published file'
+    Assert-ClcRuntimeAccess $Destination $Context.runtimeSid Read $Context.workerGroups $Cache -Descriptor $descriptor
     try { [Clc.Host.Native]::PublishFile($Temporary,$Destination,$descriptor,$Replace) }
     catch {
         $cause=$_.Exception.GetBaseException()
@@ -321,13 +384,10 @@ function Set-ClcApplicationFiles {
     Assert-ClcReplacementSafe $Context
     $null=Get-ClcTreeInventory $Source $Selected -DeadlineClock $clock
     $live=Get-ClcTreeInventory $root $Previous -OtherFiles $Candidate -Partial:$Partial -DeadlineClock $clock -HostContext $Context
-    Assert-ClcNewApplicationDirectories $Context $live.directories $Selected
+    Assert-ClcApplicationPublication $Context $live $Selected -Restoring:$Partial
     $old=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($file in $live.files) { $old.Add($file.path,$file) }
-    $needed=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($file in $Selected) {
-        foreach ($directory in Get-ClcNamePrefixes $file.path) { $null=$needed.Add($directory) }
-    }
+    $needed=Get-ClcApplicationDirectories $Selected
     $accessCache=[Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
     foreach ($file in @($Selected | Sort-Object @{Expression={if ($_.path -ceq 'application/web.config') {0} else {1}}},path)) {
         Assert-ClcDeadline $clock

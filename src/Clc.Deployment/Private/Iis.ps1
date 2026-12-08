@@ -161,7 +161,7 @@ function Get-ClcIisWorkerGroups {
     }
     if (-not $Prospective) {
         # Resolve the virtual account only after IIS has registered the pool.
-        $poolSid=Resolve-ClcRuntimeSid ('IIS APPPOOL\'+$Pool.Name)
+        $poolSid=Resolve-ClcRuntimeSid ('IIS APPPOOL\'+$Pool.Name) -Pool
         if ($poolSid -notlike 'S-1-5-82-*') { Stop-ClcError Clc.RuntimeIdentity 'Verify the registered IIS pool SID.' }
         $poolSid
     }

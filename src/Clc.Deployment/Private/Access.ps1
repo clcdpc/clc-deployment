@@ -28,9 +28,12 @@ function Get-ClcEffectiveAccess {
 }
 
 function Assert-ClcCallerAccess {
-    param([string] $Path,[long] $Required,[string] $Operation)
+    param([string] $Path,[long] $Required,[string] $Operation,[byte[]] $Descriptor,$Cache)
     $sid=Get-ClcCallerSid
-    try { $access=Get-ClcEffectiveAccess (Get-ClcSecurityDescriptor $Path) $sid }
+    try {
+        if ($null -eq $Descriptor) { $Descriptor=Get-ClcSecurityDescriptor $Path }
+        $access=Get-ClcEffectiveAccess $Descriptor $sid -Cache $Cache
+    }
     catch {
         Stop-ClcError Clc.HostPreflightFailed "Could not verify whether deployment account '$sid' can $Operation at '$Path'. Check effective access in Windows."
     }

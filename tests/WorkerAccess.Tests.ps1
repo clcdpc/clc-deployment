@@ -83,9 +83,10 @@ Describe 'Minimum runtime access with Windows Authz and modeled IIS worker group
         $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'live')).FullName
         $null=[IO.Directory]::CreateDirectory((Join-Path $root 'static'))
         $ctx=@{runtimeSid=$sid;workerGroups=$batch;layout=@{application=$root}}
-        $global:ClcWorkerSecurity=New-WorkerDescriptor "(D;CIIO;0x20;;;$pool)(A;OICI;0x1200a9;;;WD)"
-        Invoke-TestPrivate Assert-ClcNewApplicationDirectories @($ctx,@('application/static'),@(@{path='application/static/file.txt'}))
-        { Invoke-TestPrivate Assert-ClcNewApplicationDirectories @($ctx,@('application/static'),@(@{path='application/static/images/file.txt'})) } |
+        $live=@{directories=@('application/static');files=@()}
+        $global:ClcWorkerSecurity=New-WorkerDescriptor "(D;CIIO;0x20;;;$pool)(A;OICI;FA;;;$sid)"
+        Invoke-TestPrivate Assert-ClcApplicationPublication @($ctx,$live,@(@{path='application/static/file.txt'}))
+        { Invoke-TestPrivate Assert-ClcApplicationPublication @($ctx,$live,@(@{path='application/static/images/file.txt'})) } |
             Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*'
     }
 
@@ -113,5 +114,18 @@ Describe 'Minimum runtime access with Windows Authz and modeled IIS worker group
         $global:ClcWorkerSecurity=New-WorkerDescriptor "(A;CI;0x1000a7;;;$pool)(A;OIIO;0x12019f;;;$pool)"
         { Invoke-TestPrivate Assert-ClcInheritedAccess @('Logs',$sid,$batch,'Logs') } |
             Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*' -ExpectedMessage '*rotate new log files*'
+    }
+}
+
+Describe 'Native account type admission' {
+    It 'rejects <Kind> when resolving an IIS SpecificUser' -ForEach @(
+        @{Kind='the Administrators alias';Sid='S-1-5-32-544'},
+        @{Kind='Authenticated Users';Sid='S-1-5-11'},
+        @{Kind='an unknown account';Sid=$null}
+    ) {
+        $account=if ($Sid) { [Security.Principal.SecurityIdentifier]::new($Sid).Translate([Security.Principal.NTAccount]).Value }
+            else { "$env:COMPUTERNAME\clc-absent-$([guid]::NewGuid().ToString('N'))" }
+        { Invoke-TestPrivate Resolve-ClcRuntimeSid @($account) } |
+            Should -Throw -ErrorId 'Clc.RuntimeIdentity*' -ExpectedMessage '*local or domain Windows user account*'
     }
 }

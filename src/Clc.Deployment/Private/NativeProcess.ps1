@@ -31,6 +31,9 @@ namespace Clc.Host {
         private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
         [DllImport("advapi32.dll", SetLastError=true)]
         private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor);
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+        private static extern bool LookupAccountNameW(string system, string account, [Out] byte[] sid, ref uint sidLength,
+            System.Text.StringBuilder domain, ref uint domainLength, out int use);
         [DllImport("kernel32.dll", SetLastError=true)]
         private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int informationClass, byte[] buffer, uint size);
         [StructLayout(LayoutKind.Sequential)]
@@ -58,6 +61,17 @@ namespace Clc.Host {
                 throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         }
         private static Exception Failure() { return new IOException("Required Windows observation failed."); }
+        public static string ResolveUserSid(string account) {
+            if (String.IsNullOrWhiteSpace(account) || account.IndexOf('\0') >= 0) throw Failure();
+            uint sidLength=0, domainLength=0;
+            if (LookupAccountNameW(null,account,null,ref sidLength,null,ref domainLength,out _) ||
+                Marshal.GetLastWin32Error()!=122) throw Failure(); // ERROR_INSUFFICIENT_BUFFER
+            var sid=new byte[sidLength];
+            var domain=new System.Text.StringBuilder((int)domainLength);
+            if (!LookupAccountNameW(null,account,sid,ref sidLength,domain,ref domainLength,out int use) ||
+                use!=1) throw Failure(); // SidTypeUser
+            return new SecurityIdentifier(sid,0).Value;
+        }
         public static ProcessFacts Observe(SafeProcessHandle h, uint pid) {
             long created, exited, kernel, user; uint code;
             if (!GetProcessTimes(h,out created,out exited,out kernel,out user)) throw Failure();

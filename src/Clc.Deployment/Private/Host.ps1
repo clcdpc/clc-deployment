@@ -152,10 +152,14 @@ function New-ClcHostDirectory {
 }
 
 function Resolve-ClcRuntimeSid {
-    param([string] $Account)
+    param([string] $Account,[switch] $Pool)
     try {
-        return [Security.Principal.NTAccount]::new($Account).Translate([Security.Principal.SecurityIdentifier]).Value
-    } catch { Stop-ClcError Clc.RuntimeIdentity 'Set the dedicated pool to the expected specific service account and verify directory or local account resolution.' }
+        if ($Pool) { return [Security.Principal.NTAccount]::new($Account).Translate([Security.Principal.SecurityIdentifier]).Value }
+        return [Clc.Host.Native]::ResolveUserSid($Account)
+    } catch {
+        if ($Pool) { Stop-ClcError Clc.RuntimeIdentity 'Verify the registered IIS pool SID.' }
+        Stop-ClcError Clc.RuntimeIdentity 'Specify a resolvable local or domain Windows user account for the IIS SpecificUser identity. Verify the account name and directory availability.'
+    }
 }
 
 function Get-ClcWorkerAccess {
@@ -183,14 +187,14 @@ function Test-ClcRuntimeCanListParent {
 
 function Assert-ClcRuntimeAccess {
     param([string] $Path,[string] $RuntimeSid,[ValidateSet('Read','ReadFile','Logs','Traverse')][string] $Role,
-        [string[]] $WorkerGroups=@(),$Cache=$null)
+        [string[]] $WorkerGroups=@(),$Cache=$null,[byte[]] $Descriptor)
     $required,$operation=switch ($Role) {
         Read     { 0x1200a9,'read and execute' }
         ReadFile { 0x120089,'read external application configuration' }
         Logs     { 0x1000a7,'list, traverse and create files and directories in the log directory' }
         Traverse { 0x20,'traverse the application namespace' }
     }
-    $access=Get-ClcWorkerAccess $Path $RuntimeSid $WorkerGroups $operation -Cache $Cache
+    $access=Get-ClcWorkerAccess $Path $RuntimeSid $WorkerGroups $operation $Descriptor $Cache
     # NTFS can supply Read Attributes on a file through listing its parent.
     if ($Role -ceq 'ReadFile' -and ($access -band $required) -eq 0x120009 -and
         (Test-ClcRuntimeCanListParent $Path $RuntimeSid $WorkerGroups)) { $access=$access -bor 0x80 }
@@ -199,18 +203,18 @@ function Assert-ClcRuntimeAccess {
 
 function Assert-ClcInheritedAccess {
     param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups,
-        [ValidateSet('Application','ConfigFile','NewDirectory','Logs')][string] $Role,[int] $Depth=2,$Cache=$null)
+        [ValidateSet('Application','ConfigFile','Logs')][string] $Role)
     try { $parent=Get-ClcSecurityDescriptor $Path }
     catch {
         Stop-ClcError Clc.InsufficientRuntimeAccess "Could not verify inherited access for IIS worker '$RuntimeSid' on new $Role content under '$Path'. Check the directory's access control in Windows."
     }
     $creator=if ($Role -ceq 'Logs') { $RuntimeSid }
-    if ($null -eq $Cache) { $Cache=[Collections.Generic.Dictionary[string,long]]::new() }
-    if ($Role -ceq 'ConfigFile') { $Depth=1 }
+    $cache=[Collections.Generic.Dictionary[string,long]]::new()
+    $depth=if ($Role -ceq 'ConfigFile') { 1 } else { 2 }
     # A second generation tests inheritance after NoPropagateInherit entries expire.
     for ($level=0; $level -lt $Depth; $level++) {
         foreach ($directory in @($false,$true)) {
-            if ((-not $directory -and $Role -ceq 'NewDirectory') -or ($directory -and $Role -ceq 'ConfigFile')) { continue }
+            if ($directory -and $Role -ceq 'ConfigFile') { continue }
             try { $child=[Clc.Host.Native]::InheritedDescriptor($parent,$creator,$directory) }
             catch {
                 Stop-ClcError Clc.InsufficientRuntimeAccess "Could not verify inherited access for IIS worker '$RuntimeSid' on new $Role content under '$Path'. Check inheritance in Windows."

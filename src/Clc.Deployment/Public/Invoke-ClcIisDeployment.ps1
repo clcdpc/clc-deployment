@@ -46,12 +46,17 @@ function Invoke-ClcIisDeployment {
         Assert-ClcOrdering $context.state $tag $package.archiveSha256 $context.previous $ExpectedRepository
         $previousFiles=@(if ($null -ne $context.previous) {$context.previous.files})
         Assert-ClcCompatibleLayout $previousFiles $manifest.files
-        Assert-ClcNewApplicationDirectories $context $context.liveDirectories $manifest.files
         $context.configurationFile=Read-ClcHeldFile $layout.config $handles 4194304 -NoCapture
 
         $reference=@{attemptId=[guid]::NewGuid().ToString('D');tag=$tag.tag;archiveSha256=$package.archiveSha256;manifestSha256=$package.manifestSha256}
         $paths=Get-ClcAttemptPaths $layout $reference.attemptId
         Assert-ClcDeploymentPaths $layout $paths $previousFiles $manifest.files
+        Assert-ClcApplicationPublication $context @{files=$previousFiles;directories=$context.liveDirectories} $manifest.files
+        if ($previousFiles.Count) {
+            # Interrupted removal can leave a retiring parent in place with its original ACL.
+            $after=@{files=$manifest.files;directories=(Get-ClcApplicationDirectories $manifest.files)}
+            Assert-ClcApplicationPublication $context $after $previousFiles -Restoring -RetiringDirectories $context.liveDirectories
+        }
         $stageVolume=Get-ClcVolumeCapacity $layout.deployment
         $candidateSize=Get-ClcPayloadFootprint $manifest.files $stageVolume.allocationUnit
         Assert-ClcFreeSpace $stageVolume $candidateSize.bytes

@@ -64,7 +64,6 @@ function Restore-ClcIisDeployment {
             Assert-ClcCompatibleLayout $priorFiles $candidateFiles
         }
         $live=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -HostContext $context
-        if ($mayHaveReplaced) { Assert-ClcNewApplicationDirectories $context $live.directories $priorFiles }
         if ($attempt.backupVerified) {
             $null=Get-ClcTreeInventory $paths.backup $priorFiles
         } elseif ($mayHaveReplaced) {
@@ -81,6 +80,7 @@ function Restore-ClcIisDeployment {
         $restoreFiles=@(if ($mayHaveReplaced) { $priorFiles })
         Assert-ClcReplacementCapacity $layout $restoreFiles -Recovery
         Assert-ClcEffectContext $context -ProposedApplicationRoot $restoreRoot
+        Assert-ClcApplicationPublication $context $live $restoreFiles -Restoring
         # Flush the rename metadata before allowing IIS effects. A visible marker still blocks retry.
         Write-ClcLocalRecord $paths.beforeRecovery $attempt
         try { Sync-ClcLocalRecordVolume $paths.beforeRecovery }

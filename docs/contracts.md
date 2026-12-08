@@ -20,7 +20,7 @@ Use canonical lowercase application and target IDs, up to 64 characters, and exp
 | Parameter | Accepted value and default |
 | --- | --- |
 | `SiteName`, `ApplicationPoolName` | Application ID by default. Matching repeats use recorded names when omitted. |
-| `ExpectedRuntimeAccount` | Optional Windows user for the IIS `SpecificUser` identity. Resolution and effective access use its SID. Omission leaves ACL provisioning for the administrator. |
+| `ExpectedRuntimeAccount` | Optional local or domain Windows user for the IIS `SpecificUser` identity. Preview and Initialize verify the account type and resolve its SID. Omission leaves ACL provisioning for the administrator. |
 | `RuntimeEnvironment` | `Production` or `Staging`. The initializer sets `ASPNETCORE_ENVIRONMENT` and `DOTNET_ENVIRONMENT` on the dedicated pool. Omission leaves environment selection to the administrator. |
 | `RuntimeCredential` | Optional `PSCredential` resolving to `ExpectedRuntimeAccount`. Initialize verifies the configured Batch or Service logon and uses the encrypted IIS process-model password attribute. Preview verifies the account and encrypted-attribute support. |
 | `AnonymousAuthentication` | Boolean, defaults to `true` at site scope with the pool identity. If disabled, the consumer must still provide an anonymously reachable readiness endpoint for deployment. |

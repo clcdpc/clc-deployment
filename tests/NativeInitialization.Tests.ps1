@@ -407,6 +407,19 @@ Describe 'Public native IIS initialization' {
             }
             $configPath=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
             $before=(Get-FileHash -LiteralPath $configPath).Hash
+            if (-not $Configured) {
+                $alias=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-545').Translate([Security.Principal.NTAccount]).Value
+                foreach ($invalidAccount in @('BUILTIN\Administrators',$alias,"$env:COMPUTERNAME\missing-$nonce")) {
+                    $blocked=Initialize-ClcDeploymentHost -Operation Preview @inputs -ExpectedRuntimeAccount $invalidAccount
+                    $blocked.status | Should -BeExactly 'Blocked'
+                    $blocked.findings.code | Should -BeExactly 'Clc.RuntimeIdentity'
+                    { Initialize-ClcDeploymentHost -Operation Initialize @inputs -ExpectedRuntimeAccount $invalidAccount } |
+                        Should -Throw -ErrorId 'Clc.RuntimeIdentity*'
+                    Assert-NativeProbeAbsent $layout $target
+                }
+                (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $before
+                Write-Information 'Native account lookup blocked group, alias and unknown identities before filesystem or IIS changes.' -InformationAction Continue
+            }
             $preview=@(Initialize-ClcDeploymentHost -Operation Preview @inputs @settings)
             $preview.Count | Should -Be 1
             $preview[0] | Should -BeOfType ([pscustomobject])
@@ -713,6 +726,7 @@ Describe 'Public native IIS initialization' {
                 Add-LocalGroupMember -SID $adminGroup -Member $user -ErrorAction Stop
                 try {
                     (Get-LocalGroupMember -SID $adminGroup -ErrorAction Stop).SID.Value | Should -Contain $runtimeSid
+                    (Invoke-TestPrivate Resolve-ClcRuntimeSid @($account)) | Should -BeExactly $runtimeSid
                     $grant=[Security.AccessControl.FileSystemAccessRule]::new($user.SID,
                         'FullControl','ContainerInherit, ObjectInherit','None','Allow')
                     foreach ($path in $changed[0..3]) {
