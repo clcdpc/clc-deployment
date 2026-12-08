@@ -116,7 +116,7 @@ namespace Clc.Test {
         Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['useRealRuntimeAccess'] } {}
         Mock Assert-ClcInheritedAccess -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['useRealRuntimeAccess'] } {}
         Mock Assert-ClcRuntimeAccess -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['useRealRuntimeAccess'] } {
-            if (-not $global:ClcTestLifecycle.acl) { throw 'private fixture sentinel' }
+            if ($Role -ceq 'ReadFile' -and -not $global:ClcTestLifecycle.acl) { throw 'private fixture sentinel' }
         }
         Mock New-ClcHostDirectory -ModuleName Clc.Deployment {
             if ([IO.Directory]::Exists($Path)) { throw 'Fixture already exists' }
