@@ -122,6 +122,7 @@ GitHub initialization leaves a new pool on `ApplicationPoolIdentity` while grant
 1. In IIS Manager, open **Application Pools** and select the dedicated pool.
 2. Open **Advanced Settings**, then select **Identity**.
 3. Select **Custom account**, choose **Set**, and enter the approved runtime account and password. The account must match `CLC_RUNTIME_ACCOUNT` for GitHub commissioning or `ExpectedRuntimeAccount` for direct PowerShell.
+4. Before running Validate, verify that the account has the effective Windows logon right for the pool. The default IIS `LogonBatch` setting requires **Log on as a batch job**. `LogonService` requires **Log on as a service**. Check the effective domain Group Policy and applicable deny rights for the account and its groups. If the right is missing, grant only the required right through the approved Windows administration procedure. [IIS process model settings](https://learn.microsoft.com/en-us/iis/configuration/system.applicationhost/applicationpools/add/processmodel)
 
 | If this input was omitted | Manual alternative |
 | --- | --- |
@@ -149,6 +150,8 @@ $hostInputs = @{
 Test-ClcDeploymentHost @hostInputs
 ```
 
-For GitHub, dispatch **Validate** on protected `master` for the same target. Both entry points are read-only and check the actual pool identity and effective permissions. Once HTTPS and the application settings are configured, resolve the findings until the result is `ReadyForFirstDeployment` with a positively stopped site and pool. Deployment and recovery require positively verified IIS states at shutdown and readiness. A protected DEV or stable tag pushed by a permitted release actor starts the GitHub workflow, which builds, publishes, verifies and deploys the release unattended. The deployment starts the site and pool for the readiness check and enables automatic startup after readiness succeeds. Subsequent releases use the same workflow.
+For GitHub, dispatch **Validate** on protected `master` for the same target. Both entry points are read-only and check the configured pool identity and effective resource access. Once HTTPS and the application settings are configured, resolve the findings until the result is `ReadyForFirstDeployment` with a positively stopped site and pool. This result confirms the stopped host configuration. IIS exercises Windows logon with the configured credentials when the first managed deployment starts the worker.
+
+Deployment and recovery require positively verified IIS states at shutdown and readiness. A protected DEV or stable tag pushed by a permitted release actor starts the GitHub workflow, which builds, publishes, verifies and deploys the release unattended. The deployment starts the site and pool for the readiness check and enables automatic startup after readiness succeeds. Subsequent releases use the same workflow.
 
 If a deployment fails, preserve local evidence and follow the [recovery procedure](deployment.md). Use the [IIS verification checklist](iis-verification.md) before operational acceptance.
