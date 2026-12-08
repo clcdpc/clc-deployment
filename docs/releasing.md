@@ -2,7 +2,11 @@
 
 The repository uses one version for the PowerShell toolkit and `Clc.Deployment.AspNetCore`. See [Releases](https://github.com/clcdpc/clc-deployment/releases) for versions actually published from this clean-history repository. The release tag is authoritative: for example, `v0.1.0-beta.3` builds both artifacts as `0.1.0-beta.3`, and `v0.1.0` builds both as `0.1.0`. Do not edit `VERSION` or the source module manifest to release; they retain the untagged development fallback.
 
-## Planned v0.1.0-beta.14
+## Planned v0.1.0-beta.15
+
+GitHub commissioning shares the ordinary DEV or Production deployment environment. Administrators enter the pool credentials locally. Direct PowerShell initialization supports optional `RuntimeCredential`. Packages retain contract 3 and the companion validator and readiness protocol stay at contract 1. Release requires successful hosted qualification and separate authorization for merge and publication. [Beta.14 migration](github-setup.md#migrate-beta14-commissioning) · [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
+
+## v0.1.0-beta.14
 
 - Provision runtime ACLs by SID and validate effective access. Accept additional read grants, equivalent inheritance and broader access to ordinary log data while protecting resources trusted by elevated deployment.
 - Configure the dedicated pool's runtime environment and optionally set its SpecificUser identity through IIS encrypted credential storage.
@@ -10,8 +14,6 @@ The repository uses one version for the PowerShell toolkit and `Clc.Deployment.A
 - Optionally assign explicitly selected local certificates to one or more verified HTTPS bindings and provision a reviewed local external configuration file.
 - Report planned settings and remaining actions. Matching repeats preserve existing managed hosts. The unbound-site state exception remains scoped to fresh initialization.
 - Require native Windows Server 2022 Preview and Initialize with both the unbound regression probe and a fully commissioned HTTPS probe. Verify native configuration, both records, idempotence and scoped cleanup.
-
-The planned companion version is `Clc.Deployment.AspNetCore 0.1.0-beta.14`. Its validator and readiness protocol stay at contract 1. The release requires successful hosted qualification and separate authorization for merge and publication. [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
 
 ## Version identity
 

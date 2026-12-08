@@ -2,7 +2,7 @@
 
 Clc.Deployment packages and deploys ASP.NET Core applications to dedicated IIS sites on Windows Server 2022. The lifecycle is **preview, initialize, complete the remaining application provisioning, validate, and deploy from protected GitHub tags**. Recovery is explicit.
 
-Initialization defaults both IIS names to the application ID. It can grant runtime access, configure pooling and application settings, set the service identity with an optional credential, and bind existing HTTPS certificates. The site and pool stay dormant before the first release. Deployment and recovery connect to the site's verified local bindings and require at least one exact release response. [Setup guide](docs/setup-guide.md)
+Initialization defaults both IIS names to the application ID. It grants runtime access for the configured account, configures IIS policy, and can bind existing HTTPS certificates. GitHub commissioning uses the existing target environment. An administrator sets the approved pool credentials in IIS Manager or supplies them locally during direct PowerShell initialization. The site and pool stay dormant before the first release. Deployment and recovery connect to the site's verified local bindings and require at least one exact release response. [Setup guide](docs/setup-guide.md)
 
 GitHub controls release authorization. A GitHub-hosted runner builds, tests, and publishes the release. A dedicated Windows runner verifies the artifact against trusted GitHub metadata and deploys it. Each target has its own server and uses native ProgramData under `clc-<application-id>`. Releases replace only the `Application` tree. Configuration, Data Protection keys, and logs remain outside it.
 

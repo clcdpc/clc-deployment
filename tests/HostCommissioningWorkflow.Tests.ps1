@@ -6,14 +6,15 @@ BeforeAll {
     $configSentinel='private-configuration-sentinel'
     $nativeSentinel='private-native-error-sentinel'
 
-    function Invoke-TestHostCommissioning([string] $Operation) {
+    function Invoke-TestHostCommissioning([string] $Operation, [string] $Target = 'DEV', [hashtable] $Overrides = @{}) {
         [IO.File]::WriteAllText($summaryPath,'')
         $messages=[Collections.Generic.List[string]]::new()
         $failure=$null
         try {
-            & $workflow -ConfigurationPath $configurationPath -Target DEV -TargetId example-dev -Operation $Operation |
+            & $workflow -ConfigurationPath $configurationPath -Target $Target -TargetId ('example-'+$Target.ToLowerInvariant()) -Operation $Operation @Overrides |
                 ForEach-Object { $messages.Add($_) }
         } catch { $failure=$_.Exception.Message }
+        Test-Path Env:CLC_RUNTIME_PASSWORD | Should -BeFalse
         $output=$messages -join "`n"
         $summary=[IO.File]::ReadAllText($summaryPath)
         $output.TrimEnd() | Should -BeExactly $summary.TrimEnd().Replace("`r`n","`n")
@@ -42,11 +43,12 @@ Describe 'Commissioning workflow output' {
             $originalEnvironment[$entry.Key]=[Environment]::GetEnvironmentVariable($entry.Key,'Process')
             [Environment]::SetEnvironmentVariable($entry.Key,$entry.Value,'Process')
         }
-        $fixture=@{status='';thumbprint='A'*40;action='Verify database access before deploying.';location='Reports Site'}
+        $fixture=@{status='';thumbprint='A'*40;action='Verify database access before deploying.';location='Reports Site';runtimeEnvironment='Staging'}
         Mock Import-Module -ParameterFilter { $Name -like '*Clc.Deployment.psd1' } {}
         Mock Initialize-ClcDeploymentHost {
-            if ($env:CLC_RUNTIME_PASSWORD -or $null -eq $RuntimeCredential -or $RuntimeEnvironment -cne 'Staging') {
-                throw 'Expected routed inputs and a cleared process secret.'
+            if ((Test-Path Env:CLC_RUNTIME_PASSWORD) -or $null -ne $RuntimeCredential -or
+                $ExpectedRuntimeAccount -cne 'example\reports' -or $RuntimeEnvironment -cne $fixture.runtimeEnvironment) {
+                throw 'Expected routed account and environment with the legacy variable cleared.'
             }
             $result=[ordered]@{
                 applicationId=$ApplicationId;targetId=$TargetId;site=$fixture.location;applicationPool='Reports.Pool'
@@ -76,11 +78,10 @@ Describe 'Commissioning workflow output' {
             $result.runtimeAccount=$ExpectedRuntimeAccount
             $result.runtimeRootAccess='Traverse'
             $result.runtimeGrants=[ordered]@{Application='ReadAndExecute';Config='ReadAndExecute';Keys='Modify';Logs='Modify'}
-            $result.credentialsSupplied=$true
-            $result.provisionApplicationConfiguration=$true
-            $result.configurationProvisioned=-not $preview
+            $result.provisionApplicationConfiguration=$false
+            $result.configurationProvisioned=$false
             $result.iis=@{siteState='Stopped';poolState='Stopped';siteAutoStart=$false;poolAutoStart=$false
-                initialIdentity='SpecificUser';runtimeEnvironment=$RuntimeEnvironment;anonymousAuthentication=$true;hostingModel='inprocess'
+                initialIdentity='ApplicationPoolIdentity';runtimeEnvironment=$RuntimeEnvironment;anonymousAuthentication=$true;hostingModel='inprocess'
                 maxWorkers=1;poolStartMode='AlwaysRunning';poolShutdownSeconds=90;poolIdleSeconds=0
                 preloadEnabled=$true;applicationInitializationEnabled=$true;ancmShutdownSeconds=60;lockAncmShutdown=$true
                 bindings=@(
@@ -91,8 +92,8 @@ Describe 'Commissioning workflow output' {
             [pscustomobject]$result
         }
         Mock Test-ClcDeploymentHost {
-            if ($env:CLC_RUNTIME_PASSWORD -or $ExpectedRuntimeAccount -cne 'example\reports' -or $RuntimeEnvironment -cne 'Staging') {
-                throw 'Expected routed validation inputs and a cleared process secret.'
+            if ((Test-Path Env:CLC_RUNTIME_PASSWORD) -or $ExpectedRuntimeAccount -cne 'example\reports' -or $RuntimeEnvironment -cne $fixture.runtimeEnvironment) {
+                throw 'Expected routed validation inputs with the legacy variable cleared.'
             }
             $ready=$fixture.status -cne 'Invalid'
             [pscustomobject]@{
@@ -119,8 +120,8 @@ Describe 'Commissioning workflow output' {
         foreach ($expected in @(
             'Planned commissioning','Application** example','Target** example-dev','Reports Site','Reports.Pool','Planned resources',
             'clc-example&#92;Config','example&#92;reports','Namespace root | Traverse','Config | ReadAndExecute','Runtime environment | Staging',
-            'Anonymous authentication | Enabled using the pool identity','Runtime credential supplied | True','External configuration provisioning | Planned',
-            'Initialize verifies the supplied credential','ANCM shutdown (seconds) | 60','ANCM shutdown locked | True',
+            'Anonymous authentication | Enabled using the pool identity','Pool identity | ApplicationPoolIdentity','External configuration provisioning | Deferred',
+            'ANCM shutdown (seconds) | 60','ANCM shutdown locked | True',
             'Pool shutdown (seconds) | 90','Pool idle timeout (seconds) | 0','Pool start mode | AlwaysRunning',
             'Preload | True','Application Initialization after restart | True',
             ('reports.example.org | &#42; | 443 | True | My | '+('A'*40)),
@@ -129,6 +130,7 @@ Describe 'Commissioning workflow output' {
         )) {
             $result.summary | Should -Match ([regex]::Escape($expected))
         }
+        $result.summary | Should -Not -Match 'Runtime credential supplied|verifies the supplied credential'
 
         $fixture.thumbprint='C'*40
         $env:CLC_RUNTIME_PASSWORD=$passwordSentinel
@@ -138,15 +140,44 @@ Describe 'Commissioning workflow output' {
         $changed.summary | Should -Not -BeExactly $result.summary
     }
 
-    It 'reports observed initialization and completed provisioning' {
+    It 'reports observed initialization and the remaining steps' {
         $result=Invoke-TestHostCommissioning Initialize
         $result.failure | Should -BeNullOrEmpty
         $result.summary | Should -Match 'InitializedNeedsConfiguration'
         $result.summary | Should -Match 'Observed commissioning'
         $result.summary | Should -Match 'Created resources'
         $result.summary | Should -Match 'Site and pool state \| Stopped / Stopped'
-        $result.summary | Should -Match 'External configuration provisioning \| Completed'
+        $result.summary | Should -Match 'Pool identity \| ApplicationPoolIdentity'
+        $result.summary | Should -Match 'External configuration provisioning \| Deferred'
         $result.summary | Should -Match $fixture.action
+    }
+
+    It 'forwards the runtime account, bindings and an independent site name to <Target> Preview' -ForEach @(
+        @{Target='DEV';Runtime='Staging'},@{Target='Production';Runtime='Production'}
+    ) {
+        $env:CLC_HTTPS_BINDINGS='[{"hostname":"environment.example.org"}]'
+        $fixture.runtimeEnvironment=$Runtime
+        $result=Invoke-TestHostCommissioning Preview -Target $Target -Overrides @{SiteName='Preview Site'}
+        $result.failure | Should -BeNullOrEmpty
+        Should -Invoke Initialize-ClcDeploymentHost -Times 1 -Exactly -ParameterFilter {
+            $Operation -ceq 'Preview' -and $TargetId -ceq ('example-'+$Target.ToLowerInvariant()) -and $SiteName -ceq 'Preview Site' -and
+                -not $ApplicationPoolName -and $HttpsBindings.Count -eq 1 -and $HttpsBindings[0].hostname -ceq 'environment.example.org'
+        }
+    }
+
+    It 'uses a binding override <BindingOverride> and an independent pool name for Production' -ForEach @(
+        @{BindingOverride='[{"hostname":"override.example.org"}]';ExpectedHostnames=@('override.example.org')},
+        @{BindingOverride='[]';ExpectedHostnames=@()}
+    ) {
+        $env:CLC_HTTPS_BINDINGS='[{"hostname":"environment.example.org"}]'
+        $fixture.runtimeEnvironment='Production'
+        $result=Invoke-TestHostCommissioning Initialize -Target Production -Overrides @{ApplicationPoolName='ProdPool';HttpsBindingsOverride=$BindingOverride}
+        $result.failure | Should -BeNullOrEmpty
+        $result.summary | Should -Match 'Runtime environment \| Production'
+        Should -Invoke Initialize-ClcDeploymentHost -Times 1 -Exactly -ParameterFilter {
+            $Operation -ceq 'Initialize' -and $TargetId -ceq 'example-production' -and $ApplicationPoolName -ceq 'ProdPool' -and
+                -not $SiteName -and (($HttpsBindings | ForEach-Object { $_.hostname }) -join ',') -ceq ($ExpectedHostnames -join ',')
+        }
     }
 
     It 'reports preservation of matching existing settings' {
@@ -158,16 +189,16 @@ Describe 'Commissioning workflow output' {
         $result.summary | Should -Match $fixture.action
     }
 
-    It 'reports successful Validate with password supplied set to <Supplied>' -ForEach @(
-        @{Supplied=$true},@{Supplied=$false}
+    It 'runs read-only Validate for <Target> with the expected account' -ForEach @(
+        @{Target='DEV';Runtime='Staging'},@{Target='Production';Runtime='Production'}
     ) {
-        if (-not $Supplied) { $env:CLC_RUNTIME_PASSWORD=$null }
-        $result=Invoke-TestHostCommissioning Validate
+        $fixture.runtimeEnvironment=$Runtime
+        $result=Invoke-TestHostCommissioning Validate -Target $Target
         $result.failure | Should -BeNullOrEmpty
         $result.summary | Should -Match 'ReadyForFirstDeployment'
         $result.summary | Should -Match 'Valid HTTPS bindings 2 of 2'
-        $env:CLC_RUNTIME_PASSWORD | Should -BeNullOrEmpty
         Should -Invoke Initialize-ClcDeploymentHost -Times 0 -Exactly
+        Should -Invoke Test-ClcDeploymentHost -Times 1 -Exactly -ParameterFilter { $TargetId -ceq ('example-'+$Target.ToLowerInvariant()) }
     }
 
     It 'prints actionable findings for a failed Validate on an initialized host' {
@@ -200,20 +231,33 @@ Describe 'Commissioning workflow output' {
         $result=Invoke-TestHostCommissioning Preview
         $result.failure | Should -Match 'Host operation did not complete'
         $result.summary | Should -Match 'Clc\.InvalidContract.*commissioning setting in \.clc/release\.json must be a JSON object'
-        $env:CLC_RUNTIME_PASSWORD | Should -BeNullOrEmpty
         Should -Invoke Initialize-ClcDeploymentHost -Times 0 -Exactly
     }
 
-    It 'reports a password without an account during <Operation> and stops before the host operation' -ForEach @(
-        @{Operation='Preview'},@{Operation='Initialize'}
+    It 'rejects a <Kind> runtime account before <Operation> calls the host' -ForEach @(
+        foreach ($operation in 'Preview','Initialize','Validate') {
+            @{Operation=$operation;Kind='missing';Account=$null}
+            @{Operation=$operation;Kind='empty';Account=''}
+            @{Operation=$operation;Kind='whitespace-only';Account=" `t "}
+        }
     ) {
-        $env:CLC_RUNTIME_ACCOUNT=$null
+        $env:CLC_RUNTIME_ACCOUNT=$Account
+        (Test-Path Env:CLC_RUNTIME_ACCOUNT) | Should -Be ($null -ne $Account)
         $result=Invoke-TestHostCommissioning $Operation
-        $env:CLC_RUNTIME_PASSWORD | Should -BeNullOrEmpty
         Should -Invoke Initialize-ClcDeploymentHost -Times 0 -Exactly
-        $result.summary | Should -Match 'Clc\.RuntimeCredential'
-        $result.summary | Should -Match 'Set CLC&#95;RUNTIME&#95;ACCOUNT in the selected commissioning environment before supplying CLC&#95;RUNTIME&#95;PASSWORD\.'
+        Should -Invoke Test-ClcDeploymentHost -Times 0 -Exactly
+        $result.summary | Should -Match 'Clc\.RuntimeIdentity.*Set CLC&#95;RUNTIME&#95;ACCOUNT in the selected target environment\.'
         $result.failure | Should -Match 'Host operation did not complete'
+    }
+
+    It 'rejects a credential field in consumer commissioning configuration' {
+        $configuration=Get-Content -Raw -LiteralPath $configurationPath | ConvertFrom-Json -AsHashtable
+        $configuration.commissioning=@{RuntimeCredential=$passwordSentinel}
+        Write-TestJson $configurationPath $configuration
+        $result=Invoke-TestHostCommissioning Initialize
+        $result.failure | Should -Match 'Host operation did not complete'
+        $result.summary | Should -Match 'Clc\.InvalidContract'
+        Should -Invoke Initialize-ClcDeploymentHost -Times 0 -Exactly
     }
 
     It 'replaces unexpected native exception details with the safe finding' {
