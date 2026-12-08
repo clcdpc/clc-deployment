@@ -42,6 +42,13 @@ function Assert-ClcCallerAccess {
     }
 }
 
+function Assert-ClcCallerCanDelete {
+    param([string] $Path,[byte[]] $Descriptor,[byte[]] $ParentDescriptor,$Cache)
+    if (((Get-ClcEffectiveAccess $ParentDescriptor (Get-ClcCallerSid) -Cache $Cache) -band 0x40) -eq 0) {
+        Assert-ClcCallerAccess $Path 0x10000 'remove or replace the entry (Delete on the entry or Delete Child on its parent)' $Descriptor $Cache
+    }
+}
+
 function Read-ClcHeldFile {
     param([string] $Path, [Collections.Generic.List[IDisposable]] $Handles, [long] $Limit = 4194304,
         [ValidateSet('ManagedStorage','TrustedSystemDependency')][string] $Policy = 'ManagedStorage', [switch] $NoCapture, [switch] $Temporary,

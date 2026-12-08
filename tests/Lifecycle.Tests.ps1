@@ -212,6 +212,13 @@ namespace Clc.Test {
         }
     }
 
+    function Set-LifecycleDacl([string] $Path,[string] $Aces) {
+        $item=Get-Item -LiteralPath $Path
+        $acl=[IO.FileSystemAclExtensions]::GetAccessControl($item,'Access')
+        $acl.SetSecurityDescriptorSddlForm("D:P$Aces",'Access')
+        [IO.FileSystemAclExtensions]::SetAccessControl($item,$acl)
+    }
+
     function Get-LifecycleFileRules([string[]] $Paths) {
         foreach ($path in $Paths) {
             foreach ($rule in (Get-Acl -LiteralPath $path).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
@@ -920,6 +927,218 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         } finally {
             $acl.SetSecurityDescriptorBinaryForm($original,'Access')
             [IO.FileSystemAclExtensions]::SetAccessControl($directory,$acl)
+        }
+    }
+
+    It 'checks effective Delete and Delete Child before <Operation>' -Tag PublicationAdmission -ForEach @(
+        @{Operation='removing a file';Old='retired.txt';IsDirectory=$false;Replace=$false;Delete=$false;DeleteChild=$false},
+        @{Operation='removing a directory';Old='retired';IsDirectory=$true;Replace=$false;Delete=$false;DeleteChild=$false},
+        @{Operation='replacing a file';Old='retired.txt';IsDirectory=$false;Replace=$true;Delete=$false;DeleteChild=$false},
+        @{Operation='removing a file with only object Delete';Old='retired.txt';IsDirectory=$false;Replace=$false;Delete=$true;DeleteChild=$false},
+        @{Operation='removing a file with only parent Delete Child';Old='retired.txt';IsDirectory=$false;Replace=$false;Delete=$false;DeleteChild=$true},
+        @{Operation='replacing a file with only parent Delete Child';Old='retired.txt';IsDirectory=$false;Replace=$true;Delete=$false;DeleteChild=$true}
+    ) {
+        $retiringPath=if ($IsDirectory) { "static/$Old/old.txt" } else { "static/$Old" }
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath @('static/keep.txt',$retiringPath)
+        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        $root=$fixture.layout.application
+        $parent=Join-Path $root 'static'
+        $entry=Join-Path $parent $Old
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        $parentDeny=if (-not $DeleteChild) { "(D;;0x40;;;$sid)" }
+        $entryDeny=if (-not $Delete) { "(D;;0x10000;;;$sid)" }
+        try {
+            Set-LifecycleDacl $parent "$parentDeny(A;OICI;FA;;;$sid)"
+            $inheritance=if ($IsDirectory) { 'OICI' }
+            Set-LifecycleDacl $entry "$entryDeny(A;$inheritance;FA;;;$sid)"
+            $selected=@('static/keep.txt')
+            if ($Replace) { $selected+=$retiringPath }
+            $next=New-LifecycleRelease $fixture 2 -ExtraPath $selected
+            $live=Get-TestTreeHashes $root
+            $fixture.operations.Clear()
+            if ($Delete -or $DeleteChild) {
+                (Invoke-ClcIisDeployment @next).status | Should -BeExactly 'Deployed'
+                (Test-Path -LiteralPath $entry) | Should -Be $Replace
+            } else {
+                { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*Delete Child*$Old*"
+                $fixture.site.State | Should -BeExactly 'Started'
+                $fixture.operations.Count | Should -Be 0
+                (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+                (Get-TestTreeHashes $root) | Should -BeExactly $live
+            }
+        } finally {
+            if (Test-Path -LiteralPath $entry) { Set-LifecycleDacl $entry "(A;$inheritance;FA;;;$sid)" }
+            Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)"
+        }
+    }
+
+    It 'blocks a first release that would leave an entry recovery could not remove' -Tag PublicationAdmission {
+        $root=$fixture.layout.application
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        try {
+            Set-LifecycleDacl $root "(D;OICI;0x10040;;;$sid)(A;OICI;FA;;;$sid)"
+            $deploy=New-LifecycleRelease $fixture 1 -ExtraPath 'static/new.txt'
+            { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*Delete Child*'
+            $fixture.operations.Count | Should -Be 0
+            (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+            @([IO.Directory]::GetFileSystemEntries($root)).Count | Should -Be 0
+            @(Get-ChildItem -LiteralPath $fixture.layout.deployment -Directory -Filter 'attempt-*').Count | Should -Be 0
+        } finally { Set-LifecycleDacl $root "(A;OICI;FA;;;$sid)" }
+    }
+
+    It 'keeps recovery to empty retryable when a candidate file cannot be removed' -Tag PublicationAdmission {
+        $deploy=New-LifecycleRelease $fixture 1 -ExtraPath 'static/new.txt'
+        $fixture.health=$false
+        { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $root=$fixture.layout.application
+        $parent=Join-Path $root 'static'
+        $entry=Join-Path $parent 'new.txt'
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        $attempt=Get-UnresolvedAttempt $fixture
+        $marker=Join-Path $attempt.root 'before-recovery.json'
+        $live=Get-TestTreeHashes $root
+        try {
+            Set-LifecycleDacl $parent "(D;;0x40;;;$sid)(A;OICI;FA;;;$sid)"
+            Set-LifecycleDacl $entry "(D;;0x10000;;;$sid)(A;;FA;;;$sid)"
+            $fixture.operations.Clear()
+            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture' } |
+                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*Delete Child*static\new.txt*'
+            $fixture.operations.Count | Should -Be 0
+            [IO.File]::Exists($marker) | Should -BeFalse
+            (Get-TestTreeHashes $root) | Should -BeExactly $live
+            (Invoke-TestPrivate Read-ClcLocalRecord @((Join-Path $attempt.root 'attempt.json'),'attempt')).phase |
+                Should -BeExactly 'PreparingRecovery'
+        } finally {
+            if ([IO.File]::Exists($entry)) { Set-LifecycleDacl $entry "(A;;FA;;;$sid)" }
+            Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)"
+        }
+        (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredEmpty'
+        @([IO.Directory]::GetFileSystemEntries($root)).Count | Should -Be 0
+        (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+    }
+
+    It 'rejects a projected <Kind> with worker access and insufficient runner inventory access' -Tag PublicationAdmission -ForEach @(
+        @{Kind='file';Flags='OIIO';Extra='static/new.txt';NewName='new.txt'},
+        @{Kind='directory';Flags='CIIO';Extra='static/new/leaf.txt';NewName='new'}
+    ) {
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        $fixture.runtimeSid=$sid
+        $fixture.useRealRuntimeAccess=$true
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/keep.txt'
+        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        $root=$fixture.layout.application
+        $parent=Join-Path $root 'static'
+        $probe=Join-Path $parent $NewName
+        Protect-LifecycleAcl (Join-Path $parent 'keep.txt')
+        Set-LifecycleDacl $parent "(A;;FA;;;$sid)(A;$Flags;0x1f01fe;;;$sid)(A;OICI;0x1200a9;;;S-1-5-82-1-2-3-4-5)"
+        try {
+            $ioFailure=if ($Kind -ceq 'file') {
+                [IO.File]::WriteAllText($probe,'disposable file')
+                try { $null=[IO.File]::ReadAllBytes($probe) } catch { $_.Exception.GetBaseException() }
+                finally { [IO.File]::Delete($probe) }
+            } else {
+                $null=[IO.Directory]::CreateDirectory($probe)
+                try { $null=[IO.Directory]::GetFileSystemEntries($probe) } catch { $_.Exception.GetBaseException() }
+                finally { [IO.Directory]::Delete($probe) }
+            }
+            $ioFailure | Should -BeOfType ([UnauthorizedAccessException])
+            $live=Get-TestTreeHashes $root
+            $fixture.operations.Clear()
+            $next=New-LifecycleRelease $fixture 2 -ExtraPath @('static/keep.txt',$Extra)
+            { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*static\$NewName*"
+            $fixture.site.State | Should -BeExactly 'Started'
+            $fixture.operations.Count | Should -Be 0
+            (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+            (Get-TestTreeHashes $root) | Should -BeExactly $live
+        } finally { Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)" }
+    }
+
+    It 'does not require Delete when preparation failed with the prior release intact' -Tag PublicationAdmission {
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/keep.txt'
+        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        Mock Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -ParameterFilter { $Root -like '*\stage' } {
+            throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new('Fixture candidate was rejected.'),'Clc.ConfigurationInvalid','InvalidData',$null)
+        }
+        $next=New-LifecycleRelease $fixture 2 -ExtraPath 'static/keep.txt'
+        { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.ConfigurationInvalid*'
+        $attempt=Get-UnresolvedAttempt $fixture
+        $root=$fixture.layout.application
+        $parent=Join-Path $root 'static'
+        $entry=Join-Path $parent 'keep.txt'
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        $live=Get-TestTreeHashes $root
+        try {
+            Set-LifecycleDacl $parent "(D;;0x40;;;$sid)(A;OICI;FA;;;$sid)"
+            Set-LifecycleDacl $entry "(D;;0x10000;;;$sid)(A;;FA;;;$sid)"
+            (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
+            (Get-TestTreeHashes $root) | Should -BeExactly $live
+        } finally {
+            Set-LifecycleDacl $entry "(A;;FA;;;$sid)"
+            Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)"
+        }
+    }
+
+    It 'publishes and verifies content with parent-provided Read Attributes' -Tag PublicationAdmission {
+        $root=$fixture.layout.application
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        $fixture.runtimeSid=$sid
+        $fixture.useRealRuntimeAccess=$true
+        # The runner can list and create entries in directories, read files, and delete both.
+        Set-LifecycleDacl $root "(A;;FA;;;$sid)(A;CIIO;0x130007;;;$sid)(A;OIIO;0x130009;;;$sid)(A;OICI;0x1200a9;;;S-1-5-82-1-2-3-4-5)"
+        try {
+            $deploy=New-LifecycleRelease $fixture 1 -ExtraPath 'static/nested/asset.txt'
+            (Invoke-ClcIisDeployment @deploy).status | Should -BeExactly 'Deployed'
+            (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForDeployment'
+        } finally { Set-LifecycleDacl $root "(A;OICI;FA;;;$sid)" }
+    }
+
+    It 'checks Change permissions on <Temporary> under the attempt' -Tag PublicationAdmission -ForEach @(
+        @{Temporary='replace.tmp';Recovery=$false},
+        @{Temporary='restore.tmp';Recovery=$true}
+    ) {
+        $root=$fixture.layout.application
+        $parent=$fixture.layout.deployment
+        $deploy=New-LifecycleRelease $fixture 1
+        if ($Recovery) {
+            (Invoke-ClcIisDeployment @deploy).status | Should -BeExactly 'Deployed'
+            $fixture.health=$false
+            $next=New-LifecycleRelease $fixture 2
+            { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+            $fixture.health=$true
+            $attempt=Get-UnresolvedAttempt $fixture
+            $parent=$attempt.root
+        }
+        $live=Get-TestTreeHashes $root
+        $fixture.operations.Clear()
+        Set-LifecycleDacl $parent '(D;OIIO;0x40000;;;OW)(A;OICI;0x1301bf;;;AU)'
+        try {
+            $probeDirectory=if ($Recovery) { $parent } else { [IO.Directory]::CreateDirectory((Join-Path $parent 'publication-probe')).FullName }
+            $probe=Join-Path $probeDirectory 'probe.tmp'
+            [IO.File]::WriteAllText($probe,'disposable file')
+            $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($probe)
+            $probeFailure=try { [Clc.Host.Native]::PublishFile($probe,(Join-Path $probeDirectory 'probe-renamed.tmp'),$descriptor,$false) }
+                catch { $_.Exception.GetBaseException() }
+            $probeFailure | Should -BeOfType ([ComponentModel.Win32Exception])
+            $probeFailure.NativeErrorCode | Should -Be 5
+            [IO.File]::Delete($probe)
+            if (-not $Recovery) { [IO.Directory]::Delete($probeDirectory) }
+            if ($Recovery) {
+                { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture' } |
+                    Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*change permissions*$Temporary*"
+                [IO.File]::Exists((Join-Path $attempt.root 'before-recovery.json')) | Should -BeFalse
+            } else {
+                { Invoke-ClcIisDeployment @deploy } |
+                    Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*change permissions*$Temporary*"
+                (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+                @(Get-ChildItem -LiteralPath $parent -Directory -Filter 'attempt-*').Count | Should -Be 0
+            }
+            $fixture.operations.Count | Should -Be 0
+            (Get-TestTreeHashes $root) | Should -BeExactly $live
+        } finally { Set-LifecycleDacl $parent '(A;OICI;FA;;;AU)' }
+        if ($Recovery) {
+            (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
+        } else {
+            (Invoke-ClcIisDeployment @deploy).status | Should -BeExactly 'Deployed'
         }
     }
 

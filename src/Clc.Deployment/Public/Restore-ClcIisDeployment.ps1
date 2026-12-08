@@ -78,9 +78,13 @@ function Restore-ClcIisDeployment {
             }
         }
         $restoreFiles=@(if ($mayHaveReplaced) { $priorFiles })
+        $temporary=Join-Path $paths.root 'restore.tmp'
         Assert-ClcReplacementCapacity $layout $restoreFiles -Recovery
         Assert-ClcEffectContext $context -ProposedApplicationRoot $restoreRoot
-        Assert-ClcApplicationPublication $context $live $restoreFiles -Restoring
+        if ($mayHaveReplaced) {
+            if ($restoreFiles.Count) { Assert-ClcPublicationTemporary $temporary }
+            Assert-ClcApplicationPublication $context $live $restoreFiles -Restoring
+        }
         # Flush the rename metadata before allowing IIS effects. A visible marker still blocks retry.
         Write-ClcLocalRecord $paths.beforeRecovery $attempt
         try { Sync-ClcLocalRecordVolume $paths.beforeRecovery }
@@ -96,7 +100,7 @@ function Restore-ClcIisDeployment {
         $iisEffects=$true
         Stop-ClcApplication $context
         if ($mayHaveReplaced) {
-            Set-ClcApplicationFiles $context $paths.backup $priorFiles $priorFiles (Join-Path $paths.root 'restore.tmp') -Candidate $candidateFiles -Partial
+            Set-ClcApplicationFiles $context $paths.backup $priorFiles $priorFiles $temporary -Candidate $candidateFiles -Partial
         }
         if ($null -ne $context.previous) {
             $iis=Start-ClcApplication $context $context.previous $configuration (Join-Path $paths.root 'recovery-readiness')

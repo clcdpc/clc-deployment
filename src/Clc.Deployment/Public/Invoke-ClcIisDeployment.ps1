@@ -51,7 +51,8 @@ function Invoke-ClcIisDeployment {
         $reference=@{attemptId=[guid]::NewGuid().ToString('D');tag=$tag.tag;archiveSha256=$package.archiveSha256;manifestSha256=$package.manifestSha256}
         $paths=Get-ClcAttemptPaths $layout $reference.attemptId
         Assert-ClcDeploymentPaths $layout $paths $previousFiles $manifest.files
-        Assert-ClcApplicationPublication $context @{files=$previousFiles;directories=$context.liveDirectories} $manifest.files
+        Assert-ClcPublicationTemporary $paths.work -NewAttempt
+        Assert-ClcApplicationPublication $context @{files=$previousFiles;directories=$context.liveDirectories} $manifest.files -CheckRollback
         if ($previousFiles.Count) {
             # Interrupted removal can leave a retiring parent in place with its original ACL.
             $after=@{files=$manifest.files;directories=(Get-ClcApplicationDirectories $manifest.files)}
@@ -75,6 +76,7 @@ function Invoke-ClcIisDeployment {
 
         Assert-ClcReplacementCapacity $layout $previousFiles $manifest.files
         Assert-ClcEffectContext $context -ProposedApplicationRoot $paths.stage
+        Assert-ClcPublicationTemporary $paths.work
         $attempt.phase='Stopping'
         Write-ClcLocalRecord $paths.journal $attempt -Replace
         $iisEffects=$true

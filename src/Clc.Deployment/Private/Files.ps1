@@ -162,8 +162,9 @@ function Get-ClcApplicationDirectories {
 }
 
 function Assert-ClcApplicationPublication {
-    param($Context,$Live,[object[]] $Files,[switch] $Restoring,[string[]] $RetiringDirectories=@())
-    if ($Files.Count -eq 0) { return }
+    param($Context,$Live,[object[]] $Files,[switch] $CheckRollback,[switch] $Restoring,[string[]] $RetiringDirectories=@())
+    # Candidate removals are checked while projecting publication of the candidate.
+    $projectedLive=$PSBoundParameters.ContainsKey('RetiringDirectories')
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $root=$Context.layout.application
     $existingDirectories=[Collections.Generic.HashSet[string]]::new([string[]]@($Live.directories),[StringComparer]::Ordinal)
@@ -200,6 +201,9 @@ function Assert-ClcApplicationPublication {
                             $descriptor=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$true)
                             if ($seen.Add((Get-ClcBytesHash $descriptor))) {
                                 Assert-ClcRuntimeAccess $path $sid Read $groups $accessCache -Descriptor $descriptor
+                                # NTFS supplies Read Attributes through the listable parent.
+                                Assert-ClcCallerAccess $path 0x120001 'enumerate and inspect the application directory' $descriptor $accessCache
+                                if ($CheckRollback) { Assert-ClcCallerCanDelete $path $descriptor $parentDescriptor $accessCache }
                                 $descriptors.Add($descriptor)
                             }
                         }
@@ -217,24 +221,56 @@ function Assert-ClcApplicationPublication {
                 }
                 $inheritedFiles.Add($parent,$creators)
             }
-            $existing=if ($existingFiles.Contains($file.path)) { Get-ClcSecurityDescriptor $path }
+            $existing=if ($existingFiles.Remove($file.path)) { Get-ClcSecurityDescriptor $path }
+            $parentDescriptor=$directoryDescriptors[$parent][0]
+            if ($null -ne $existing -and -not $projectedLive) {
+                Assert-ClcCallerCanDelete $path $existing $parentDescriptor $accessCache
+            }
             foreach ($creator in $inheritedFiles[$parent]) {
                 Assert-ClcDeadline $clock
                 $descriptor=Get-ClcFilePublicationDescriptor $creator $existing
                 Assert-ClcRuntimeAccess $path $sid Read $groups $accessCache -Descriptor $descriptor
+                Assert-ClcCallerAccess $path 0x120009 'read and hash the application file' $descriptor $accessCache
+                if ($CheckRollback) { Assert-ClcCallerCanDelete $path $descriptor $parentDescriptor $accessCache }
+            }
+        }
+        if (-not $projectedLive) {
+            $removedDirectories=@($Live.directories | Where-Object { -not $directoryDescriptors.ContainsKey($_) })
+            foreach ($relative in @($existingFiles)+$removedDirectories) {
+                Assert-ClcDeadline $clock
+                $path=Get-ClcManagedPath $root $relative
+                $parentDescriptor=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($path))
+                Assert-ClcCallerCanDelete $path (Get-ClcSecurityDescriptor $path) $parentDescriptor $accessCache
             }
         }
     } catch {
         $finding=Get-ClcSafeFinding $_
         if ($finding.code -ceq 'Clc.OperationFailed') {
-            $finding=@{code='Clc.InsufficientRuntimeAccess';message="Could not verify publication access for IIS worker '$sid' at '$path'. Check Windows permissions and inheritance."}
+            $finding=@{code='Clc.HostPreflightFailed';message="Could not verify publication access at '$path'. Check Windows permissions and inheritance."}
         }
-        if ($Restoring -and $finding.code -cin @('Clc.InsufficientRuntimeAccess','Clc.InsufficientAccess')) {
+        if ($Restoring -and $Files.Count -and $finding.code -cin @('Clc.InsufficientRuntimeAccess','Clc.InsufficientAccess')) {
             $finding.message="The previous release must be restorable. $($finding.message)"
         }
         Stop-ClcError $finding.code $finding.message
     }
     Assert-ClcDeadline $clock
+}
+
+function Assert-ClcPublicationTemporary {
+    param([string] $Path,[switch] $NewAttempt)
+    $parent=[IO.Path]::GetDirectoryName($Path)
+    $existing=if ($NewAttempt) { [IO.Path]::GetDirectoryName($parent) } else { $parent }
+    Assert-ClcStoragePath $existing -Directory
+    try {
+        $parentDescriptor=Get-ClcSecurityDescriptor $existing
+        if ($NewAttempt) { $parentDescriptor=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$true) }
+        $descriptor=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$false)
+    } catch {
+        Stop-ClcError Clc.HostPreflightFailed "Could not verify inherited publication access at '$Path'. Check Windows permissions on '$existing'."
+    }
+    Assert-ClcCallerAccess $parent 2 "create '$Path'" $parentDescriptor
+    Assert-ClcCallerAccess $Path 0x40000 'change permissions for file publication' $descriptor
+    Assert-ClcCallerCanDelete $Path $descriptor $parentDescriptor
 }
 
 function New-ClcDeploymentDirectory {
@@ -356,12 +392,11 @@ function Publish-ClcApplicationFile {
     # Same-volume publication retains the temporary file's ACL. Use the existing file's DACL
     # or the destination parent's inheritance, since the temporary file was created under Deployment.
     try {
+        $parent=[IO.Path]::GetDirectoryName(($Replace ? $Temporary : $Destination))
+        $created=[Clc.Host.Native]::InheritedDescriptor((Get-ClcSecurityDescriptor $parent),$null,$false)
         if ($Replace) {
-            $descriptor=Get-ClcFilePublicationDescriptor (Get-ClcSecurityDescriptor $Temporary) (Get-ClcSecurityDescriptor $Destination)
-        } else {
-            $parent=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($Destination))
-            $descriptor=[Clc.Host.Native]::InheritedDescriptor($parent,$null,$false)
-        }
+            $descriptor=Get-ClcFilePublicationDescriptor $created (Get-ClcSecurityDescriptor $Destination)
+        } else { $descriptor=$created }
     } catch {
         Stop-ClcError Clc.InsufficientRuntimeAccess "Could not determine the ACL for IIS worker '$($Context.runtimeSid)' to read and execute '$Destination'. Check the destination ACL and inheritance."
     }
