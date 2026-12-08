@@ -161,6 +161,13 @@ function Get-ClcApplicationDirectories {
     return ,$directories
 }
 
+function Assert-ClcApplicationFileWritable {
+    param([string] $Path,[uint32] $Attributes)
+    if ($Attributes -band [IO.FileAttributes]::ReadOnly) {
+        Stop-ClcError Clc.InsufficientAccess "Clear the Read-only attribute on '$Path' before replacing or removing the file."
+    }
+}
+
 function Assert-ClcApplicationPublication {
     param($Context,$Live,[object[]] $Files,[switch] $CheckRollback,[switch] $Restoring,[string[]] $RetiringDirectories=@())
     # Candidate removals are checked while projecting publication of the candidate.
@@ -224,6 +231,7 @@ function Assert-ClcApplicationPublication {
             $existing=if ($existingFiles.Remove($file.path)) { Get-ClcSecurityDescriptor $path }
             $parentDescriptor=$directoryDescriptors[$parent][0]
             if ($null -ne $existing -and -not $projectedLive) {
+                Assert-ClcApplicationFileWritable $path ([IO.File]::GetAttributes($path))
                 Assert-ClcCallerCanDelete $path $existing $parentDescriptor $accessCache
             }
             foreach ($creator in $inheritedFiles[$parent]) {
@@ -239,6 +247,7 @@ function Assert-ClcApplicationPublication {
             foreach ($relative in @($existingFiles)+$removedDirectories) {
                 Assert-ClcDeadline $clock
                 $path=Get-ClcManagedPath $root $relative
+                if ($existingFiles.Contains($relative)) { Assert-ClcApplicationFileWritable $path ([IO.File]::GetAttributes($path)) }
                 $parentDescriptor=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($path))
                 Assert-ClcCallerCanDelete $path (Get-ClcSecurityDescriptor $path) $parentDescriptor $accessCache
             }
@@ -339,17 +348,50 @@ function Copy-ClcVerifiedPayload {
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 
+function Initialize-ClcBackup {
+    param([string] $Backup,[object[]] $Files)
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $parents=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $cache=[Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
+    $path=$Backup
+    try {
+        New-ClcDeploymentDirectory $Backup
+        foreach ($file in $Files) {
+            Assert-ClcDeadline $clock
+            $path=Get-ClcManagedPath $Backup $file.path
+            $parent=[IO.Path]::GetDirectoryName($path)
+            if (-not $parents.Add($parent)) { continue }
+            New-ClcPayloadParent $Backup $path
+            $descriptor=Get-ClcSecurityDescriptor $parent
+            # NTFS grants write access on the create handle. Verification reopens the file.
+            Assert-ClcCallerAccess $parent 2 'create and write backup files' $descriptor $cache
+            $inherited=[Clc.Host.Native]::InheritedDescriptor($descriptor,$null,$false)
+            Assert-ClcCallerAccess $path 0x120009 'read and verify the backup file' $inherited $cache
+        }
+        # Listing each prepared directory also supplies Read Attributes for its files.
+        $path=$Backup
+        $prepared=Get-ClcTreeInventory $Backup $Files -Partial -DeadlineClock $clock
+        if ($prepared.files.Count) { Stop-ClcError Clc.ContentDrift "Prepared backup '$Backup' already contains files." }
+    } catch [UnauthorizedAccessException] {
+        Stop-ClcError Clc.InsufficientAccess "Verify that deployment account '$(Get-ClcCallerSid)' can create and enumerate the backup directories for '$path'."
+    } catch {
+        if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') {
+            Stop-ClcError Clc.UnsafePath "Backup preparation at '$path'. $($_.Exception.Message)"
+        }
+        throw
+    }
+}
+
 function New-ClcBackup {
     param($Context,[string] $Backup,[object[]] $Files)
     Assert-ClcReplacementSafe $Context
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $root=$Context.layout.application
     $null=Get-ClcTreeInventory $root $Files -DeadlineClock $clock -HostContext $Context
-    New-ClcDeploymentDirectory $Backup
     foreach ($file in $Files) {
         Assert-ClcDeadline $clock
         $destination=Get-ClcManagedPath $Backup $file.path
-        New-ClcPayloadParent $Backup $destination
+        Assert-ClcStoragePath ([IO.Path]::GetDirectoryName($destination)) -Directory
         Copy-ClcVerifiedPayload (Get-ClcManagedPath $root $file.path) $destination $file $clock
     }
     $null=Get-ClcTreeInventory $Backup $Files -DeadlineClock $clock
@@ -461,5 +503,6 @@ function Assert-ClcPayloadUnchanged {
     try {
         $observed=Read-ClcHeldFile $Path $handles $File.length -NoCapture -Clock $Clock
         if ($observed.sha256 -cne $File.sha256 -or $observed.stream.Length -ne $File.length) { Stop-ClcError Clc.ContentDrift }
+        Assert-ClcApplicationFileWritable $Path $observed.facts.Attributes
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }

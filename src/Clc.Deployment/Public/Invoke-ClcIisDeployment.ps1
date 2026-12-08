@@ -41,7 +41,7 @@ function Invoke-ClcIisDeployment {
         $target=Read-ClcLocalRecord $layout.hostRecord host
         if ($target.applicationId -cne $ApplicationId -or $target.targetId -cne $TargetId) { Stop-ClcError Clc.TargetMismatch 'Select the initialized application and deployment target.' }
         $lock=Enter-ClcDeploymentLock $layout
-        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment
+        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment -HeldLock $lock
         Assert-ClcRunnableContext $context
         Assert-ClcOrdering $context.state $tag $package.archiveSha256 $context.previous $ExpectedRepository
         $previousFiles=@(if ($null -ne $context.previous) {$context.previous.files})
@@ -75,6 +75,7 @@ function Invoke-ClcIisDeployment {
         $configuration=Invoke-ClcApplicationValidation $context $attempt $paths $manifest $paths.stage
 
         Assert-ClcReplacementCapacity $layout $previousFiles $manifest.files
+        Initialize-ClcBackup $paths.backup $previousFiles
         Assert-ClcEffectContext $context -ProposedApplicationRoot $paths.stage
         Assert-ClcPublicationTemporary $paths.work
         $attempt.phase='Stopping'

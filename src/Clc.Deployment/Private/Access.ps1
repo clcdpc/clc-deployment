@@ -28,11 +28,15 @@ function Get-ClcEffectiveAccess {
 }
 
 function Assert-ClcCallerAccess {
-    param([string] $Path,[long] $Required,[string] $Operation,[byte[]] $Descriptor,$Cache)
+    param([string] $Path,[long] $Required,[string] $Operation,[byte[]] $Descriptor,$Cache,[switch] $AllowParentReadAttributes)
     $sid=Get-ClcCallerSid
     try {
         if ($null -eq $Descriptor) { $Descriptor=Get-ClcSecurityDescriptor $Path }
         $access=Get-ClcEffectiveAccess $Descriptor $sid -Cache $Cache
+        if ($AllowParentReadAttributes -and ($Required -band (-bnot $access)) -eq 0x80) {
+            $parent=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($Path))
+            if (((Get-ClcEffectiveAccess $parent $sid -Cache $Cache) -band 1) -ne 0) { $access=$access -bor 0x80 }
+        }
     }
     catch {
         Stop-ClcError Clc.HostPreflightFailed "Could not verify whether deployment account '$sid' can $Operation at '$Path'. Check effective access in Windows."

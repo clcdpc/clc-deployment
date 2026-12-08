@@ -770,7 +770,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
     }
     AfterEach { Remove-TestWorkspace $fixture.parent }
 
-    It 'validates and deploys an existing host with broader grants, then recovers a previous release' -Tag PublicationPermissions {
+    It 'validates and deploys an existing host with broader grants, then recovers a previous release' -Tag PublicationPermissions,ClosurePermissions {
         $fixture.runtimeSid=Invoke-TestPrivate Get-ClcCallerSid
         $fixture.useRealRuntimeAccess=$true
         $layout=$fixture.layout
@@ -821,6 +821,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $attempt=Get-UnresolvedAttempt $fixture
         $journalPath=Join-Path $attempt.root 'attempt.json'
         $journal=Invoke-TestPrivate Read-ClcLocalRecord @($journalPath,'attempt')
+        $journal.backupVerified | Should -BeTrue
+        (Get-TestTreeHashes (Join-Path $attempt.root 'backup')) | Should -BeExactly $firstTree
         $journal.errorCode='Clc.DeploymentTrustBoundary' # A recorded beta.15 finding must still round-trip.
         & (Get-Module Clc.Deployment) { param($path,$record) Write-ClcLocalRecord $path $record -Replace } $journalPath $journal
         (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
@@ -1053,7 +1055,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         } finally { Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)" }
     }
 
-    It 'does not require Delete when preparation failed with the prior release intact' -Tag PublicationAdmission {
+    It 'recovers an intact prior release with read-only content and without Delete access' -Tag PublicationAdmission,ClosurePermissions {
         $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/keep.txt'
         (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
         Mock Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -ParameterFilter { $Root -like '*\stage' } {
@@ -1067,15 +1069,139 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $entry=Join-Path $parent 'keep.txt'
         $sid=Invoke-TestPrivate Get-ClcCallerSid
         $live=Get-TestTreeHashes $root
+        $attributes=[IO.File]::GetAttributes($entry)
         try {
             Set-LifecycleDacl $parent "(D;;0x40;;;$sid)(A;OICI;FA;;;$sid)"
             Set-LifecycleDacl $entry "(D;;0x10000;;;$sid)(A;;FA;;;$sid)"
+            [IO.File]::SetAttributes($entry,$attributes -bor [IO.FileAttributes]::ReadOnly)
             (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
             (Get-TestTreeHashes $root) | Should -BeExactly $live
+            ([IO.File]::GetAttributes($entry) -band [IO.FileAttributes]::ReadOnly) | Should -Be ([IO.FileAttributes]::ReadOnly)
         } finally {
+            [IO.File]::SetAttributes($entry,$attributes)
             Set-LifecycleDacl $entry "(A;;FA;;;$sid)"
             Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)"
         }
+    }
+
+    It 'detects insufficient backup <Access> for a nested prior release before stopping IIS' -Tag ClosurePermissions -ForEach @(
+        @{Access='root creation';Deny='(D;;0x4;;;CALLER)'},
+        @{Access='nested directory creation';Deny=$null},
+        @{Access='file creation and writing';Deny='(D;CIIO;0x2;;;CALLER)'},
+        @{Access='directory enumeration';Deny='(D;CIIO;0x1;;;CALLER)'},
+        @{Access='file readback';Deny='(D;OIIO;0x1;;;CALLER)'}
+    ) {
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/nested/old.txt'
+        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        $next=New-LifecycleRelease $fixture 2
+        $layout=$fixture.layout
+        $live=Get-TestTreeHashes $layout.application
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        if ($Deny) {
+            $fixture.attemptAces=$Deny.Replace('CALLER',$sid)+"(A;OICI;FA;;;$sid)"
+            # The stage already exists when the actual Windows grant changes on the attempt.
+            Mock Assert-ClcReplacementCapacity -ModuleName Clc.Deployment -ParameterFilter { -not $Recovery } {
+                $target=$global:ClcTestLifecycle
+                Set-LifecycleDacl (Get-UnresolvedAttempt $target).root $target.attemptAces
+            }
+        } else {
+            # Deployment and its immediate attempt directories can create directories. The flat stage needs no deeper directories.
+            Set-LifecycleDacl $layout.deployment "(A;CI;0x1f01fb;;;$sid)(A;OIIO;FA;;;$sid)(A;CINP;0x4;;;$sid)"
+        }
+        $fixture.operations.Clear()
+        try {
+            $failure=try { $null=Invoke-ClcIisDeployment @next } catch { $_ }
+            $failure.Exception.Message | Should -BeLike '*backup*'
+            $code=if ($Access -ceq 'directory enumeration') { '(InsufficientAccess|UnsafePath)' } else { 'InsufficientAccess' }
+            $failure.FullyQualifiedErrorId | Should -Match "^Clc\.$code,Stop-ClcError$"
+            $fixture.operations.Count | Should -Be 0
+            $fixture.site.State | Should -BeExactly 'Started'
+            (Get-TestTreeHashes $layout.application) | Should -BeExactly $live
+            $attempt=Get-UnresolvedAttempt $fixture
+            $backup=Join-Path $attempt.root 'backup'
+            $probe=Join-Path $backup 'probe.txt'
+            $failure=try {
+                switch ($Access) {
+                    'root creation' { $null=[IO.Directory]::CreateDirectory($backup) }
+                    'nested directory creation' { $null=[IO.Directory]::CreateDirectory((Join-Path $backup 'static/nested')) }
+                    'file creation and writing' { [IO.File]::WriteAllText($probe,'fixture') }
+                    'directory enumeration' { $null=[IO.Directory]::GetFileSystemEntries($backup) }
+                    'file readback' {
+                        [IO.File]::WriteAllText($probe,'fixture')
+                        $null=[IO.File]::ReadAllBytes($probe)
+                    }
+                }
+            } catch { $_.Exception.GetBaseException() }
+            $failure | Should -BeOfType ([UnauthorizedAccessException])
+        } finally {
+            Set-LifecycleDacl $layout.deployment "(A;OICI;FA;;;$sid)"
+            if ($Deny -and (Get-LifecycleState $fixture).pending) {
+                Set-LifecycleDacl (Get-UnresolvedAttempt $fixture).root "(A;OICI;FA;;;$sid)"
+            }
+        }
+        $journal=Invoke-TestPrivate Read-ClcLocalRecord @((Join-Path $attempt.root 'attempt.json'),'attempt')
+        $journal.phase | Should -BeExactly 'Preparing'
+        $journal.backupVerified | Should -BeFalse
+        (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
+    }
+
+    It 'rejects a read-only file before <Effect> records an attempt' -Tag ClosurePermissions -ForEach @(
+        @{Effect='replacement';Keep=$true},
+        @{Effect='removal';Keep=$false}
+    ) {
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/locked.txt'
+        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        $root=$fixture.layout.application
+        $file=Join-Path $root 'static/locked.txt'
+        $attributes=[IO.File]::GetAttributes($file)
+        $live=Get-TestTreeHashes $root
+        $next=if ($Keep) { New-LifecycleRelease $fixture 2 -ExtraPath 'static/locked.txt' } else { New-LifecycleRelease $fixture 2 }
+        $fixture.operations.Clear()
+        try {
+            [IO.File]::SetAttributes($file,$attributes -bor [IO.FileAttributes]::ReadOnly)
+            { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*Clear the Read-only attribute*static\locked.txt*'
+            $fixture.operations.Count | Should -Be 0
+            $fixture.site.State | Should -BeExactly 'Started'
+            (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+            @(Get-ChildItem -LiteralPath $fixture.layout.deployment -Directory -Filter 'attempt-*').Count | Should -Be 1
+            (Get-TestTreeHashes $root) | Should -BeExactly $live
+        } finally { [IO.File]::SetAttributes($file,$attributes) }
+    }
+
+    It 'leaves recovery retryable with a read-only file during <Effect>' -Tag ClosurePermissions -ForEach @(
+        @{Effect='removal';Prior=@('static/prior.txt');Result='RestoredPrevious'},
+        @{Effect='replacement';Prior=@('static/locked.txt');Result='RestoredPrevious'},
+        @{Effect='removal to empty';Prior=@();Result='RestoredEmpty'}
+    ) {
+        $root=$fixture.layout.application
+        if ($Prior.Count) {
+            $first=New-LifecycleRelease $fixture 1 -ExtraPath $Prior
+            (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        }
+        $previous=Get-TestTreeHashes $root
+        $next=New-LifecycleRelease $fixture 2 -ExtraPath 'static/locked.txt'
+        $fixture.health=$false
+        { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $fixture.health=$true
+        $attempt=Get-UnresolvedAttempt $fixture
+        $marker=Join-Path $attempt.root 'before-recovery.json'
+        $file=Join-Path $root 'static/locked.txt'
+        $attributes=[IO.File]::GetAttributes($file)
+        $live=Get-TestTreeHashes $root
+        $fixture.operations.Clear()
+        try {
+            [IO.File]::SetAttributes($file,$attributes -bor [IO.FileAttributes]::ReadOnly)
+            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture' } |
+                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*Clear the Read-only attribute*static\locked.txt*'
+            $fixture.operations.Count | Should -Be 0
+            [IO.File]::Exists($marker) | Should -BeFalse
+            (Invoke-TestPrivate Read-ClcLocalRecord @((Join-Path $attempt.root 'attempt.json'),'attempt')).phase |
+                Should -BeExactly 'PreparingRecovery'
+            (Get-TestTreeHashes $root) | Should -BeExactly $live
+        } finally { [IO.File]::SetAttributes($file,$attributes) }
+        (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly $Result
+        (Get-TestTreeHashes $root) | Should -BeExactly $previous
+        [IO.File]::Exists($marker) | Should -BeTrue
     }
 
     It 'publishes and verifies content with parent-provided Read Attributes' -Tag PublicationAdmission {
@@ -1677,7 +1803,44 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $fixture.site.ServerAutoStart | Should -BeFalse
     }
 
-    It 'holds the real exclusive lock and refuses a competing deployment' {
+    It 'honors <Source> Read Attributes on the existing deployment lock' -Tag ClosurePermissions -ForEach @(
+        @{Source='explicit';Mask='0x1f01ff'},
+        @{Source='parent-provided';Mask='0x1f017f'}
+    ) {
+        $path=$fixture.layout.lock
+        (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForFirstDeployment'
+        [IO.File]::Exists($path) | Should -BeFalse
+        [IO.File]::WriteAllBytes($path,[byte[]]::new(0))
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        Set-LifecycleDacl $path "(A;;$Mask;;;$sid)"
+        $held=Invoke-TestPrivate Enter-ClcDeploymentLock @($fixture.layout)
+        try { ($held.CanRead -and $held.CanWrite) | Should -BeTrue } finally { $held.Dispose() }
+        (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForFirstDeployment'
+        $first=New-LifecycleRelease $fixture 1
+        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        $next=New-LifecycleRelease $fixture 2
+        $fixture.health=$false
+        { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $fixture.health=$true
+        $attempt=Get-UnresolvedAttempt $fixture
+        (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
+    }
+
+    It 'rejects a lock missing required write access' -Tag ClosurePermissions {
+        $path=$fixture.layout.lock
+        [IO.File]::WriteAllBytes($path,[byte[]]::new(0))
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        Set-LifecycleDacl $path "(D;;0x2;;;$sid)(A;;FA;;;$sid)"
+        $finding=(Test-ClcDeploymentHost @identity).findings[0]
+        $finding.code | Should -BeExactly 'Clc.InsufficientAccess'
+        $finding.message | Should -BeLike '*deployment.lock*'
+        $deploy=New-LifecycleRelease $fixture 1
+        { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.DeploymentLocked*'
+        $fixture.operations.Count | Should -Be 0
+        (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+    }
+
+    It 'holds the real exclusive lock and refuses a competing deployment' -Tag ClosurePermissions {
         $held=Invoke-TestPrivate Enter-ClcDeploymentLock @($fixture.layout)
         try {
             $deploy=New-LifecycleRelease $fixture 1

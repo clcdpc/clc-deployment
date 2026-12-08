@@ -327,7 +327,7 @@ function Assert-ClcHostDirectoryAccess {
 
 function Open-ClcHostContext {
     param([string] $ApplicationId,[string] $TargetId,[string] $ExpectedRuntimeAccount,[string] $RuntimeEnvironment,
-        [switch] $Recovery)
+        [switch] $Recovery,[IO.FileStream] $HeldLock)
     Assert-ClcId $TargetId
     Assert-ClcPlatform
     $layout=Get-ClcHostLayout $ApplicationId
@@ -356,9 +356,9 @@ function Open-ClcHostContext {
         if (-not $Recovery) {
             Assert-ClcCallerAccess $layout.deployment 6 'create deployment records and attempt directories'
         }
-        if (Test-ClcStorageEntry $layout.lock) {
+        if ($null -eq $HeldLock -and (Test-ClcStorageEntry $layout.lock)) {
             Assert-ClcStoragePath $layout.lock
-            Assert-ClcCallerAccess $layout.lock 0x12019f 'open the deployment lock for reading and writing'
+            Assert-ClcCallerAccess $layout.lock 0x12019f 'open the deployment lock for reading and writing' -AllowParentReadAttributes
         }
         $runtime=Get-ClcHostingRuntime $manager
         $findings=[Collections.Generic.List[object]]::new()

@@ -20,7 +20,7 @@ function Restore-ClcIisDeployment {
         $target=Read-ClcLocalRecord $layout.hostRecord host
         if ($target.targetId -cne $TargetId -or $target.applicationId -cne $ApplicationId) { Stop-ClcError Clc.TargetMismatch 'Select the initialized application and deployment target.' }
         $lock=Enter-ClcDeploymentLock $layout
-        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment -Recovery
+        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment -Recovery -HeldLock $lock
         Assert-ClcRunnableContext $context
         $reference=$context.state.pending
         if ($null -eq $reference -or $reference.attemptId -cne $AttemptId) {
