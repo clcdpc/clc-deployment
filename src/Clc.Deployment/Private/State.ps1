@@ -107,6 +107,11 @@ function Read-ClcLocalRecord {
         return ,$record
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
+function Assert-ClcRecordReadbackAccess {
+    param([string] $Path,[byte[]] $Descriptor,[byte[]] $ParentDescriptor)
+    Assert-ClcCallerAccess $Path 0x120089 'reopen an inherited temporary file for record publication' $Descriptor -AllowParentReadAttributes -ParentDescriptor $ParentDescriptor
+}
+
 function Assert-ClcRecordPublication {
     param([string] $Path,[switch] $Replace,[switch] $ObserveOnly)
     Assert-ClcPathSpelling $Path
@@ -126,7 +131,7 @@ function Assert-ClcRecordPublication {
         if ($Replace) { Assert-ClcCallerCanDelete $Path (Get-ClcSecurityDescriptor $Path) $parentDescriptor }
         Assert-ClcCallerAccess $parent 2 "create a temporary file for '$Path'" $parentDescriptor
         $inherited=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$false)
-        Assert-ClcCallerAccess $Path 0x120089 'reopen an inherited temporary file for record publication' $inherited -AllowParentReadAttributes
+        Assert-ClcRecordReadbackAccess $Path $inherited $parentDescriptor
         Assert-ClcCallerCanDelete $Path $inherited $parentDescriptor -Operation 'rename an inherited temporary file (Delete on the file or Delete Child on its parent) for record publication'
         return
     }

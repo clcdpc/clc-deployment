@@ -384,6 +384,11 @@ function Open-ClcHostContext {
                 Assert-ClcCallerAccess $layout.lock 0x12019f 'reopen a new deployment lock for reading and writing' $descriptor -AllowParentReadAttributes
             }
             Assert-ClcRecordPublication $layout.state -Replace -ObserveOnly
+            if (-not $Recovery) {
+                $prospective=Get-ClcAttemptPaths $layout ([guid]::NewGuid().ToString('D'))
+                Assert-ClcDeploymentPaths $layout $prospective @() @()
+                Assert-ClcPublicationTemporary $prospective.work -NewAttempt
+            }
         }
         $runtime=Get-ClcHostingRuntime $manager
         $findings=[Collections.Generic.List[object]]::new()

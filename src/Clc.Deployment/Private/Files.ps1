@@ -298,6 +298,11 @@ function Assert-ClcPublicationTemporary {
     Assert-ClcCallerAccess $parent 2 "create '$Path'" $parentDescriptor
     Assert-ClcCallerAccess $Path 0x40000 'change permissions for file publication' $descriptor
     Assert-ClcCallerCanDelete $Path $descriptor $parentDescriptor
+    if ($NewAttempt) {
+        Assert-ClcCallerAccess $parent 0x20084 'inspect the attempt directory and create staging directories' $parentDescriptor -AllowParentReadAttributes
+        # The initial journal and retained manifest reopen files with the same inherited descriptor.
+        Assert-ClcRecordReadbackAccess (Join-Path $parent 'attempt.json') $descriptor $parentDescriptor
+    }
 }
 
 function New-ClcDeploymentDirectory {
@@ -461,7 +466,7 @@ function Publish-ClcApplicationFile {
         Stop-ClcError Clc.InsufficientRuntimeAccess "Could not determine the ACL for IIS worker '$($Context.runtimeSid)' to read and execute '$Destination'. Check the destination ACL and inheritance."
     }
     Assert-ClcRuntimeAccess $Destination $Context.runtimeSid Read $Context.workerGroups $Cache -Descriptor $descriptor
-    try { [Clc.Host.Native]::PublishFile($Temporary,$Destination,$descriptor,$Replace) }
+    try { [Clc.Foundation.NativePaths]::PublishFile($Temporary,$Destination,$descriptor,$Replace) }
     catch {
         $cause=$_.Exception.GetBaseException()
         if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 5) {

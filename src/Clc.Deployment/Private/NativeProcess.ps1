@@ -27,39 +27,9 @@ namespace Clc.Host {
         private static extern bool GetExitCodeProcess(SafeProcessHandle h, out uint code);
         [DllImport("kernel32.dll", SetLastError=true)]
         private static extern bool TerminateProcess(SafeProcessHandle h, uint code);
-        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
-        [DllImport("advapi32.dll", SetLastError=true)]
-        private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor);
         [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
         private static extern bool LookupAccountNameW(string system, string account, [Out] byte[] sid, ref uint sidLength,
             System.Text.StringBuilder domain, ref uint domainLength, out int use);
-        [DllImport("kernel32.dll", SetLastError=true)]
-        private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int informationClass, byte[] buffer, uint size);
-        [StructLayout(LayoutKind.Sequential)]
-        private struct FileRenameInfo {
-            public uint ReplaceIfExists;
-            public IntPtr RootDirectory;
-            public uint FileNameLength;
-            public ushort FileName;
-        }
-
-        public static void PublishFile(string path, string destination, byte[] descriptor, bool replace) {
-            // Keep the rename handle open while applying the destination DACL. A destination with
-            // delete-child access need not grant delete on the file while it is still under Deployment.
-            using var handle=CreateFileW(path,0x50000,0,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
-            if (handle.IsInvalid || !SetKernelObjectSecurity(handle,4,descriptor))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-            var name=System.Text.Encoding.Unicode.GetBytes(destination);
-            int nameOffset=(int)Marshal.OffsetOf<FileRenameInfo>(nameof(FileRenameInfo.FileName));
-            int lengthOffset=(int)Marshal.OffsetOf<FileRenameInfo>(nameof(FileRenameInfo.FileNameLength));
-            var rename=new byte[Math.Max(Marshal.SizeOf<FileRenameInfo>(),nameOffset+name.Length)];
-            BitConverter.GetBytes(replace ? 1u : 0u).CopyTo(rename,0);
-            BitConverter.GetBytes((uint)name.Length).CopyTo(rename,lengthOffset);
-            name.CopyTo(rename,nameOffset);
-            if (!SetFileInformationByHandle(handle,3,rename,(uint)rename.Length)) // FileRenameInfo
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-        }
         private static Exception Failure() { return new IOException("Required Windows observation failed."); }
         public static string ResolveUserSid(string account) {
             if (String.IsNullOrWhiteSpace(account) || account.IndexOf('\0') >= 0) throw Failure();

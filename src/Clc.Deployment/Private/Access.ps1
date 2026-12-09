@@ -30,14 +30,14 @@ function Get-ClcEffectiveAccess {
 }
 
 function Assert-ClcCallerAccess {
-    param([string] $Path,[long] $Required,[string] $Operation,[byte[]] $Descriptor,$Cache,[switch] $AllowParentReadAttributes)
+    param([string] $Path,[long] $Required,[string] $Operation,[byte[]] $Descriptor,$Cache,[switch] $AllowParentReadAttributes,[byte[]] $ParentDescriptor)
     $sid=Get-ClcCallerSid
     try {
         if ($null -eq $Descriptor) { $Descriptor=Get-ClcSecurityDescriptor $Path }
         $access=Get-ClcEffectiveAccess $Descriptor $sid Deployment -Cache $Cache
         if ($AllowParentReadAttributes -and ($Required -band (-bnot $access)) -eq 0x80) {
-            $parent=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($Path))
-            if (((Get-ClcEffectiveAccess $parent $sid Deployment -Cache $Cache) -band 1) -ne 0) { $access=$access -bor 0x80 }
+            if ($null -eq $ParentDescriptor) { $ParentDescriptor=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($Path)) }
+            if (((Get-ClcEffectiveAccess $ParentDescriptor $sid Deployment -Cache $Cache) -band 1) -ne 0) { $access=$access -bor 0x80 }
         }
     }
     catch {

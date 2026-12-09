@@ -75,6 +75,10 @@ function Assert-ClcIisStorage {
             Stop-ClcError Clc.InsufficientAccess "Clear the Read-only attribute on '$config' before writing local IIS configuration."
         }
         Assert-ClcCallerAccess $config 2 'write local IIS configuration'
+        try { $handle=[Clc.Foundation.NativePaths]::OpenForWriteData($config) }
+        catch { Stop-ClcError Clc.InsufficientAccess "Could not open '$config' for writing. Close readers that deny write sharing and check Write Data access." }
+        try { Assert-ClcOpenedFileIdentity $handle $facts TrustedSystemDependency }
+        finally { $handle.Dispose() }
     }
 }
 

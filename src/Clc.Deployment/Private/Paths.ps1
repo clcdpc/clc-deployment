@@ -150,6 +150,23 @@ namespace Clc.Foundation {
             if (handle.IsInvalid) { handle.Dispose(); throw Failure(); }
             return handle;
         }
+        [DllImport("kernel32.dll", SetLastError=true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint access, uint share, uint flags);
+        private static int TryReopen(SafeFileHandle handle, uint access) {
+            using var probe = ReOpenFile(handle, access, 7, 0x00200000); // All shares, OPEN_REPARSE_POINT.
+            if (!probe.IsInvalid) return 0;
+            int error = Marshal.GetLastWin32Error();
+            if (error != 5 && error != 32) throw new System.ComponentModel.Win32Exception(error);
+            return error;
+        }
+        public static bool DetectsImageSharingConflict(SafeFileHandle handle, bool replace) {
+            // NTFS checks mapped images on FILE_WRITE_DATA. Access denied cannot identify a mapping.
+            if (TryReopen(handle, 2) != 32) return false;
+            // A reader denying write sharing already prevents classic replacement. For removal,
+            // FILE_APPEND_DATA tests the same ordinary write sharing without testing the image section.
+            return replace || TryReopen(handle, 4) == 0;
+        }
+        public static SafeFileHandle OpenForWriteData(string path) => OpenForPublication(path, 2, 7, false);
         public static SafeFileHandle OpenForAddFile(string path) => OpenForPublication(path, 2, 7, true);
         public static SafeFileHandle OpenForDelete(string path, bool directory, bool replace) {
             // Removal is compatible with existing readers that share Delete.
@@ -201,6 +218,14 @@ namespace Clc.Foundation {
         }
         public static string SecurityHash(SafeFileHandle handle) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(SecurityDescriptor(handle))).ToLowerInvariant();
+        [DllImport("advapi32.dll", SetLastError=true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor);
+        public static void PublishFile(string path, string destination, byte[] descriptor, bool replace) {
+            // Keep DELETE and WRITE_DAC on the handle even if the destination DACL prevents reopening.
+            using var handle = OpenForPublication(path, 0x50000, 0, false);
+            if (!SetKernelObjectSecurity(handle, 4, descriptor)) throw Failure();
+            PublishOutput(handle, destination, replace);
+        }
         public static void PublishOutput(SafeFileHandle handle, string destination, bool replace = false) {
             byte[] name = Encoding.Unicode.GetBytes(destination);
             int rootOffset = IntPtr.Size == 8 ? 8 : 4;
@@ -214,7 +239,7 @@ namespace Clc.Foundation {
                 Marshal.WriteIntPtr(data,rootOffset,IntPtr.Zero);
                 Marshal.WriteInt32(data,lengthOffset,name.Length);
                 Marshal.Copy(name,0,IntPtr.Add(data,nameOffset),name.Length);
-                // FileRenameInfo: build output never replaces; state publication explicitly does.
+                // FileRenameInfo uses classic same-volume rename semantics.
                 if (!SetFileInformationByHandle(handle,3,data,(uint)size)) throw Failure();
             } finally { Marshal.FreeHGlobal(data); }
         }
@@ -406,7 +431,10 @@ function Assert-ClcExistingEntrySharing {
     try {
         $handle=if ($Operation -eq 'PublishFiles') { [Clc.Foundation.NativePaths]::OpenForAddFile($Path) }
             else { [Clc.Foundation.NativePaths]::OpenForDelete($Path,$directory,($Operation -eq 'Replace')) }
-        try { $opened=[Clc.Foundation.NativePaths]::Observe($handle) }
+        try {
+            $opened=[Clc.Foundation.NativePaths]::Observe($handle)
+            $imageConflict=-not $directory -and [Clc.Foundation.NativePaths]::DetectsImageSharingConflict($handle,($Operation -eq 'Replace'))
+        }
         finally { $handle.Dispose() }
     } catch {
         $detail=if ($Operation -eq 'PublishFiles') {
@@ -421,6 +449,9 @@ function Assert-ClcExistingEntrySharing {
         ($opened.Attributes -band 0x400) -ne 0 -or (($opened.Attributes -band 0x10) -ne 0) -ne $directory -or
         (-not $directory -and $opened.LinkCount -ne 1)) {
         Stop-ClcError Clc.UnsafePath "The identity of '$Path' changed during publication preflight."
+    }
+    if ($imageConflict) {
+        Stop-ClcError Clc.InsufficientAccess "Could not $($Operation.ToLowerInvariant()) '$Path'. Close conflicting handles and release mapped executable images before retrying."
     }
 }
 
@@ -530,7 +561,13 @@ function Open-ClcReadFile {
     }
     $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     $Handles.Add($stream)
-    $opened = [Clc.Foundation.NativePaths]::Observe($stream.SafeFileHandle)
+    Assert-ClcOpenedFileIdentity $stream.SafeFileHandle $Facts $Policy
+    return $stream
+}
+
+function Assert-ClcOpenedFileIdentity {
+    param([Microsoft.Win32.SafeHandles.SafeFileHandle] $Handle,$Facts,[string] $Policy)
+    $opened = [Clc.Foundation.NativePaths]::Observe($Handle)
     if (($opened.Attributes -band 0x410) -ne 0) { Stop-ClcError Clc.UnsafePath 'The opened path must be a regular file without a reparse point.' }
     if ($opened.VolumeId -cne $Facts.VolumeId -or $opened.FileId -cne $Facts.FileId -or
         -not $opened.PhysicalPath.Equals($Facts.PhysicalPath,[StringComparison]::OrdinalIgnoreCase)) {
@@ -538,5 +575,4 @@ function Open-ClcReadFile {
     }
     if ($opened.LinkCount -eq 0) { Stop-ClcError Clc.UnsafePath 'The opened file has no active hard link.' }
     if ($Policy -eq 'ManagedStorage' -and $opened.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath 'A managed file must have exactly one hard link.' }
-    return $stream
 }

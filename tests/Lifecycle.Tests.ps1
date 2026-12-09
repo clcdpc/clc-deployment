@@ -24,6 +24,23 @@ namespace Clc.Test {
             return entry;
         }
     }
+    public static class MappedFixture {
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern SafeMemoryMappedFileHandle CreateFileMappingW(SafeFileHandle file, IntPtr security,
+            uint protection, uint high, uint low, IntPtr name);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern SafeMemoryMappedViewHandle MapViewOfFile(SafeMemoryMappedFileHandle section,
+            uint access, uint high, uint low, UIntPtr size);
+        public static SafeMemoryMappedViewHandle Open(string path, string kind) {
+            bool writable = kind == "WritableData";
+            using var file = File.OpenHandle(path, FileMode.Open, writable ? FileAccess.ReadWrite : FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var section = CreateFileMappingW(file, IntPtr.Zero, kind == "Image" ? 0x1000002u : writable ? 4u : 2u, 0, 0, IntPtr.Zero);
+            if (section.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            var view = MapViewOfFile(section, writable ? 2u : 4u, 0, 0, UIntPtr.Zero);
+            if (view.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return view;
+        }
+    }
     public static class LifecycleDirectory {
         [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
         private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share, IntPtr security,
@@ -193,7 +210,7 @@ namespace Clc.Test {
     }
 
     function New-LifecycleRelease {
-        param($Fixture,[int] $Sequence,[string] $ApplicationId='probe',[string] $ReleaseId,[string] $Tag,[string[]] $ExtraPath,[string] $WebConfig)
+        param($Fixture,[int] $Sequence,[string] $ApplicationId='probe',[string] $ReleaseId,[string] $Tag,[string[]] $ExtraPath,[string] $WebConfig,[switch] $NativeImage)
         if (-not $Tag) { $Tag='v1.0.0-dev.'+$Sequence }
         $build=Join-Path $Fixture.parent ('build-'+[guid]::NewGuid().ToString('N'))
         $inputs=New-TestPublish $build
@@ -203,6 +220,7 @@ namespace Clc.Test {
         $metadata.releaseId=if ($ReleaseId) {$ReleaseId} else {$Tag.Replace('.','-')}
         Write-TestJson $inputs.MetadataPath $metadata
         [IO.File]::WriteAllText((Join-Path $inputs.PublishRoot 'Probe.dll'),('synthetic release '+$Sequence))
+        if ($NativeImage) { [IO.File]::Copy((Join-Path ([Environment]::SystemDirectory) 'version.dll'),(Join-Path $inputs.PublishRoot 'Probe.dll'),$true) }
         if ($WebConfig) { [IO.File]::WriteAllText((Join-Path $inputs.PublishRoot 'web.config'),$WebConfig) }
         foreach ($relative in $ExtraPath) {
             $extra=Join-Path $inputs.PublishRoot $relative
@@ -314,6 +332,33 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
             (Get-FileHash -LiteralPath $config).Hash | Should -BeExactly $configHash
             [IO.File]::GetAttributes($config).HasFlag([IO.FileAttributes]::ReadOnly) | Should -BeTrue
         } finally { [IO.File]::SetAttributes($config,$attributes) }
+    }
+
+    It 'checks IIS write sharing only for fresh commissioning' -Tag IisConfigSharing {
+        $config=New-LifecycleIisConfig $fixture
+        $hash=(Get-FileHash $config).Hash
+        $attributes=[IO.File]::GetAttributes($config)
+        $reader=[IO.File]::Open($config,'Open','Read','Read')
+        try {
+            $preview=Initialize-ClcDeploymentHost -Operation Preview @initialize
+            $preview.status | Should -BeExactly 'Blocked'
+            $preview.findings[0].message | Should -BeLike "*'$config'*write sharing*"
+            { Initialize-ClcDeploymentHost -Operation Initialize @initialize } |
+                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*write sharing*'
+            [IO.Directory]::Exists($fixture.layout.root) | Should -BeFalse
+            Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Exactly -Times 0
+        } finally { $reader.Dispose() }
+
+        $reader=[IO.File]::Open($config,'Open','Read','ReadWrite')
+        try {
+            (Initialize-ClcDeploymentHost -Operation Preview @initialize).status | Should -BeExactly 'Preview'
+            (Initialize-ClcDeploymentHost -Operation Initialize @initialize).status | Should -BeExactly 'InitializedNeedsConfiguration'
+        } finally { $reader.Dispose() }
+        $reader=[IO.File]::Open($config,'Open','Read','Read')
+        try { (Initialize-ClcDeploymentHost -Operation Initialize @initialize).status | Should -BeExactly 'AlreadyInitialized' }
+        finally { $reader.Dispose() }
+        (Get-FileHash $config).Hash | Should -BeExactly $hash
+        [IO.File]::GetAttributes($config) | Should -Be $attributes
     }
 
     It 'previews the exact scaffold and stopped IIS settings without writing anything' {
@@ -835,6 +880,44 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
     }
     AfterEach { Remove-TestWorkspace $fixture.parent }
 
+    It 'blocks Validate, deploy and recovery while a reader denies IIS write sharing' -Tag IisConfigSharing {
+        $config=New-LifecycleIisConfig $fixture
+        $layout=$fixture.layout
+        $release=New-LifecycleRelease $fixture 1
+        $state=(Get-FileHash $layout.state).Hash
+        $reader=[IO.File]::Open($config,'Open','Read','Read')
+        try {
+            $result=Test-ClcDeploymentHost @identity
+            $result.ready | Should -BeFalse
+            $result.findings[0].code | Should -BeExactly 'Clc.InsufficientAccess'
+            $result.findings[0].message | Should -BeLike "*'$config'*write sharing*"
+            { Invoke-ClcIisDeployment @release } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*write sharing*'
+            (Get-FileHash $layout.state).Hash | Should -BeExactly $state
+            [IO.Directory]::GetDirectories($layout.deployment,'attempt-*') | Should -BeNullOrEmpty
+            $fixture.operations.Count | Should -Be 0
+        } finally { $reader.Dispose() }
+        $reader=[IO.File]::Open($config,'Open','Read','ReadWrite')
+        try {
+            (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForFirstDeployment'
+            $fixture.health=$false
+            { Invoke-ClcIisDeployment @release } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        } finally { $reader.Dispose() }
+        $fixture.health=$true
+        $attempt=Get-UnresolvedAttempt $fixture
+        $records=@($layout.state,(Join-Path $attempt.root 'attempt.json'))
+        $hashes=(Get-FileHash $records).Hash
+        $fixture.operations.Clear()
+        $reader=[IO.File]::Open($config,'Open','Read','Read')
+        try {
+            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'sharing' } |
+                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*write sharing*'
+            (Get-FileHash $records).Hash | Should -Be $hashes
+            [IO.File]::Exists((Join-Path $attempt.root 'before-recovery.json')) | Should -BeFalse
+            $fixture.operations.Count | Should -Be 0
+        } finally { $reader.Dispose() }
+        (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'released').status | Should -BeExactly 'RestoredEmpty'
+    }
+
     It 'requires writable IIS configuration for Validate, deployment and recovery' -Tag IisConfigAttributes {
         $config=New-LifecycleIisConfig $fixture
         $null=New-Item -ItemType HardLink -Path (Join-Path $fixture.iisConfigDirectory 'config-link') -Target $config
@@ -1030,8 +1113,68 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Invoke-ClcIisDeployment @deploy).status | Should -Be 'Deployed'
     }
 
+    It 'observes native <Operation> with a retained <Mapping> view' -Tag MappedFiles -ForEach @(
+        @{Operation='Remove';Mapping='Image'},@{Operation='Replace';Mapping='Image'},
+        @{Operation='Remove';Mapping='Data'},@{Operation='Replace';Mapping='Data'},
+        @{Operation='Remove';Mapping='WritableData'},@{Operation='Replace';Mapping='WritableData'}
+    ) {
+        $path=Join-Path $fixture.parent 'mapped.dll'
+        [IO.File]::Copy((Join-Path ([Environment]::SystemDirectory) 'version.dll'),$path)
+        $hash=(Get-FileHash $path).Hash
+        $attributes=[IO.File]::GetAttributes($path)
+        $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($path)
+        $temporary=Join-Path $fixture.parent 'replacement.tmp'
+        [IO.File]::WriteAllText($temporary,'replacement')
+        $replace=$Operation -eq 'Replace'
+        $publish={
+            if ($replace) { [Clc.Foundation.NativePaths]::PublishFile($temporary,$path,$descriptor,$true) }
+            else { [IO.File]::Delete($path) }
+        }
+        $image=$Mapping -eq 'image'
+        $view=[Clc.Test.MappedFixture]::Open($path,$Mapping)
+        try {
+            if ($Mapping -eq 'WritableData') {
+                # Inventory must exclude writers while reading the bytes.
+                { [IO.File]::Open($path,'Open','Read','Read').Dispose() } | Should -Throw
+            } else {
+                $handle=[Clc.Foundation.NativePaths]::OpenForDelete($path,$false,$replace)
+                try { [Clc.Foundation.NativePaths]::DetectsImageSharingConflict($handle,$replace) | Should -Be $image }
+                finally { $handle.Dispose() }
+                (Get-FileHash $path).Hash | Should -BeExactly $hash
+            }
+            [IO.File]::GetAttributes($path) | Should -Be $attributes
+            (Invoke-TestPrivate Get-ClcSecurityDescriptor @($path)) | Should -Be $descriptor
+            if ($image) { $publish | Should -Throw } else { & $publish }
+        } finally { $view.Dispose() }
+        if ($image) { & $publish }
+        [IO.File]::Exists($path) | Should -Be $replace
+        if ($replace) { [IO.File]::ReadAllText($path) | Should -BeExactly 'replacement' }
+    }
+
+    It 'gets the same write access denial with and without an image view on a removable file' -Tag MappedFiles {
+        $path=Join-Path $fixture.parent 'restricted.dll'
+        [IO.File]::Copy((Join-Path ([Environment]::SystemDirectory) 'version.dll'),$path)
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        Set-LifecycleDacl $path "(D;;0x2;;;$sid)(A;;FA;;;$sid)"
+        $view=[Clc.Test.MappedFixture]::Open($path,'Image')
+        try {
+            foreach ($mapped in $true,$false) {
+                if (-not $mapped) { $view.Dispose() }
+                $errorCode=try { [Clc.Foundation.NativePaths]::OpenForWriteData($path).Dispose(); 0 }
+                    catch { $_.Exception.GetBaseException().NativeErrorCode }
+                $errorCode | Should -Be 5
+                if ($mapped) { { [IO.File]::Delete($path) } | Should -Throw }
+                else { [IO.File]::Delete($path) }
+            }
+        } finally { $view.Dispose() }
+        [IO.File]::Exists($path) | Should -BeFalse
+    }
+
     It 'honors <Handle> when recovering to <Recovery> from <SiteState>' -Tag ApplicationSharing -ForEach @(
         foreach ($case in @(
+            @{ Handle='a mapped executable image'; Entry='Probe.dll'; Share='Image'; Recovery='RestoredEmpty'; Blocked=$true; Running=$true },
+            @{ Handle='a mapped executable image'; Entry='Probe.dll'; Share='Image'; Recovery='RestoredPrevious'; Blocked=$true; Running=$true },
+            @{ Handle='a reader that permits delete but denies write'; Entry='Probe.dll'; Share='Read,Delete'; Recovery='RestoredEmpty'; Blocked=$false },
             @{ Handle='a read-sharing file reader'; Entry='static\candidate.bin'; Share='Read'; Recovery='RestoredEmpty'; Blocked=$true; Running=$true },
             @{ Handle='a delete-sharing file reader'; Entry='static\candidate.bin'; Share='ReadWrite,Delete'; Recovery='RestoredEmpty'; Blocked=$false; Running=$true },
             @{ Handle='a read-sharing directory handle'; Entry='static'; Share='Read'; Recovery='RestoredEmpty'; Blocked=$true },
@@ -1046,6 +1189,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $case.Clone()
             if ($case['Running']) { $case.SiteState='Started'; $case }
         }
+        @{ Handle='an image released by IIS shutdown'; Entry='Probe.dll'; Share='Image'; Recovery='RestoredPrevious';
+            Blocked=$false; SiteState='Started'; WorkerReader=$true }
         @{ Handle='a reader released by IIS shutdown'; Entry='Probe.dll'; Share='Read'; Recovery='RestoredPrevious';
             Blocked=$false; SiteState='Started'; WorkerReader=$true }
     ) {
@@ -1062,7 +1207,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $null=Invoke-ClcIisDeployment @prior
         }
         $previousTree=Get-TestTreeHashes $layout.application
-        $release=New-LifecycleRelease $fixture 2 -ExtraPath $candidatePaths
+        $release=New-LifecycleRelease $fixture 2 -ExtraPath $candidatePaths -NativeImage:($Share -eq 'Image')
         $fixture.health=$false
         { Invoke-ClcIisDeployment @release } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
         $fixture.health=$true
@@ -1080,7 +1225,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $stateHash=(Get-FileHash -LiteralPath $layout.state).Hash
         if ($SiteState -ceq 'Started') { Start-LifecycleIisFixture $fixture }
         $path=Join-Path $layout.application $Entry
-        $reader=if (-not $Share) { [Clc.Foundation.NativePaths]::Open($path) }
+        $reader=if ($Share -eq 'Image') { [Clc.Test.MappedFixture]::Open($path,'Image') }
+            elseif (-not $Share) { [Clc.Foundation.NativePaths]::Open($path) }
             elseif ([IO.Directory]::Exists($path)) { [Clc.Test.LifecycleDirectory]::OpenForListing($path,$Share) }
             else { [IO.File]::Open($path,'Open','Read',$Share) }
         if ($WorkerReader) {
@@ -1134,10 +1280,11 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         }
     }
 
-    It 'handles a native reader when deploying to a <SiteState> site' -Tag ApplicationSharing -ForEach @(
-        @{SiteState='Started'},@{SiteState='Stopped'}
+    It 'handles <Kind> when deploying to a <SiteState> site' -Tag ApplicationSharing -ForEach @(
+        @{SiteState='Started'; Kind='reader'},@{SiteState='Stopped'; Kind='reader'},
+        @{SiteState='Started'; Kind='image'},@{SiteState='Stopped'; Kind='image'}
     ) {
-        $prior=New-LifecycleRelease $fixture 1
+        $prior=New-LifecycleRelease $fixture 1 -NativeImage:($Kind -eq 'image')
         $null=Invoke-ClcIisDeployment @prior
         $next=New-LifecycleRelease $fixture 2
         $layout=$fixture.layout
@@ -1158,7 +1305,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
                 $f.manager.WorkerProcesses=@()
             }
         }
-        $reader=[IO.File]::Open($path,'Open','Read','Read')
+        $reader=if ($Kind -eq 'image') { [Clc.Test.MappedFixture]::Open($path,'Image') } else { [IO.File]::Open($path,'Open','Read','Read') }
         $fixture.workerReader=$reader
         try {
             if ($SiteState -ceq 'Stopped') {
@@ -1170,7 +1317,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
                 $fixture.operations.Count | Should -Be 0
             } else {
                 $result=Invoke-ClcIisDeployment @next
-                $reader.CanRead | Should -BeFalse
+                if ($Kind -eq 'image') { $reader.IsClosed | Should -BeTrue } else { $reader.CanRead | Should -BeFalse }
             }
         } finally { $reader.Dispose() }
         if ($SiteState -ceq 'Stopped') { $result=Invoke-ClcIisDeployment @next }
@@ -1472,6 +1619,58 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Get-TestTreeHashes $root) | Should -BeExactly $previous
     }
 
+    It 'projects <Right> inside a new attempt without creating anything' -Tag AttemptAdmission -ForEach @(
+        @{Right='Add File'; Message='*create*attempt-*replace.tmp*'},
+        @{Right='record readback'; Message='*reopen*attempt-*attempt.json*'}
+    ) {
+        $parent=$fixture.layout.deployment
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        $release=New-LifecycleRelease $fixture 1
+        $entries=[IO.Directory]::GetFileSystemEntries($parent)
+        try {
+            $aces=if ($Right -eq 'Add File') { "(D;CIIO;0x2;;;$sid)(A;OICI;FA;;;$sid)" }
+                else { "(A;;FA;;;$sid)(A;CIIO;FA;;;$sid)(A;OINPIO;FA;;;$sid)(A;OIIO;0x1f01fe;;;$sid)" }
+            Set-LifecycleDacl $parent $aces
+            $validation=Test-ClcDeploymentHost @identity
+            $validation.ready | Should -BeFalse
+            $validation.findings[0].code | Should -BeExactly 'Clc.InsufficientAccess'
+            $validation.findings[0].message | Should -BeLike $Message
+            [IO.Directory]::GetFileSystemEntries($parent) | Should -Be $entries
+            [IO.File]::Exists($fixture.layout.lock) | Should -BeFalse
+            { Invoke-ClcIisDeployment @release } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage $Message
+            [IO.Directory]::GetDirectories($parent,'attempt-*') | Should -BeNullOrEmpty
+        } finally { Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)" }
+        (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForFirstDeployment'
+        (Invoke-ClcIisDeployment @release).status | Should -BeExactly 'Deployed'
+    }
+
+    It 'accepts parent-provided Read Attributes inside the prospective attempt' -Tag AttemptAdmission {
+        $parent=$fixture.layout.deployment
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        $release=New-LifecycleRelease $fixture 1
+        try {
+            Set-LifecycleDacl $parent "(A;;FA;;;$sid)(A;CIIO;FA;;;$sid)(A;OINPIO;FA;;;$sid)(A;OIIO;0x1f017f;;;$sid)"
+            (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForFirstDeployment'
+            [IO.File]::Exists($fixture.layout.lock) | Should -BeFalse
+            (Invoke-ClcIisDeployment @release).status | Should -BeExactly 'Deployed'
+        } finally { Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)" }
+    }
+
+    It 'recovers an existing attempt when new attempts would inherit insufficient permissions' -Tag AttemptAdmission {
+        $release=New-LifecycleRelease $fixture 1
+        $fixture.health=$false
+        { Invoke-ClcIisDeployment @release } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $fixture.health=$true
+        $attempt=Get-UnresolvedAttempt $fixture
+        Protect-LifecycleAcl $attempt.root
+        $parent=$fixture.layout.deployment
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        try {
+            Set-LifecycleDacl $parent "(D;CIIO;0x2;;;$sid)(A;OICI;FA;;;$sid)"
+            (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'retry').status | Should -BeExactly 'RestoredEmpty'
+        } finally { Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)" }
+    }
+
     It 'accepts a deployment group grant and blocks a deny on creating attempts' {
         $path=$fixture.layout.deployment
         $directory=[IO.DirectoryInfo]::new($path)
@@ -1516,6 +1715,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         try {
             Set-LifecycleDacl $parent "$parentDeny(A;OICI;FA;;;$sid)"
             $inheritance=if ($IsDirectory) { 'OICI' }
+            if (-not $IsDirectory) { $entryDeny+="(D;;0x2;;;$sid)" }
             Set-LifecycleDacl $entry "$entryDeny(A;$inheritance;FA;;;$sid)"
             $selected=@('static/keep.txt')
             if ($Replace) { $selected+=$retiringPath }
@@ -1787,6 +1987,24 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         } finally { Set-LifecycleDacl $root "(A;OICI;FA;;;$sid)" }
     }
 
+    It 'publishes on the held handle when the destination DACL prevents reopening for WRITE_DAC' -Tag PublicationAdmission {
+        $source=Join-Path $fixture.parent 'source.tmp'
+        $destination=Join-Path $fixture.parent 'destination.bin'
+        [IO.File]::WriteAllText($source,'new bytes')
+        [IO.File]::WriteAllText($destination,'old bytes')
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        Set-LifecycleDacl $destination "(D;;0x40000;;;OW)(A;;FA;;;$sid)"
+        $rules=Get-LifecycleFileRules $destination
+        $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($destination)
+        [Clc.Foundation.NativePaths]::PublishFile($source,$destination,$descriptor,$true)
+        [IO.File]::ReadAllText($destination) | Should -BeExactly 'new bytes'
+        (Get-LifecycleFileRules $destination) | Should -Be $rules
+        $failure=try { [Clc.Foundation.NativePaths]::PublishFile($destination,$source,$descriptor,$false) }
+            catch { $_.Exception.GetBaseException() }
+        $failure.NativeErrorCode | Should -Be 5
+        [IO.File]::Exists($source) | Should -BeFalse
+    }
+
     It 'checks Change permissions on <Temporary> under the attempt' -Tag PublicationAdmission -ForEach @(
         @{Temporary='replace.tmp';Recovery=$false},
         @{Temporary='restore.tmp';Recovery=$true}
@@ -1811,7 +2029,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $probe=Join-Path $probeDirectory 'probe.tmp'
             [IO.File]::WriteAllText($probe,'disposable file')
             $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($probe)
-            $probeFailure=try { [Clc.Host.Native]::PublishFile($probe,(Join-Path $probeDirectory 'probe-renamed.tmp'),$descriptor,$false) }
+            $probeFailure=try { [Clc.Foundation.NativePaths]::PublishFile($probe,(Join-Path $probeDirectory 'probe-renamed.tmp'),$descriptor,$false) }
                 catch { $_.Exception.GetBaseException() }
             $probeFailure | Should -BeOfType ([ComponentModel.Win32Exception])
             $probeFailure.NativeErrorCode | Should -Be 5
