@@ -142,7 +142,7 @@ namespace Clc.Test {
         $token=[Clc.Test.BatchLogon]::Open($User.Name,$Password)
         try {
             $security=[IO.FileSystemAclExtensions]::GetAccessControl($keys)
-            $cache=[Collections.Generic.HashSet[string]]::new()
+            $cache=[Collections.Generic.Dictionary[string,long]]::new()
             foreach ($grant in @(
                 @{Mode='MissingAttributes';Aces="(A;;0x100023;;;$sid)(A;OIIO;0x130009;;;$sid)"},
                 @{Mode='Minimum';Aces="(A;;0x1000a3;;;$sid)(A;OIIO;0x130009;;;$sid)"},
@@ -180,14 +180,14 @@ namespace Clc.Test {
         Invoke-TestPrivate Write-ClcLocalBytes @($file.FullName,[Text.Encoding]::UTF8.GetBytes('{"fixture":"configuration access"}'))
         $directoryAcl=[IO.FileSystemAclExtensions]::GetAccessControl($directory)
         $fileAcl=[IO.FileSystemAclExtensions]::GetAccessControl($file)
-        $cache=[Collections.Generic.HashSet[string]]::new()
+        $cache=[Collections.Generic.Dictionary[string,long]]::new()
         $parameters=@($file.FullName,$sid,'ReadFile',@('S-1-5-3'),$cache)
         foreach ($grant in @(
             @{Parent='0x1200a0';File='0x120089';Finding=''},
             @{Parent='0x1200a9';File='0x120009';Finding=''},
             @{Parent='0x1200a0';File='';Finding='Clc.InsufficientRuntimeAccess*'},
             @{Parent='0x1200a9';File='0x120088';Finding='Clc.InsufficientRuntimeAccess*'},
-            @{Parent='0x1200a9';File='0x12008b';Finding='Clc.DeploymentTrustBoundary*'}
+            @{Parent='0x1200a9';File='0x12008b';Finding=''}
         )) {
             $directoryAcl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;$($grant.Parent);;;$sid)",'Access')
             [IO.FileSystemAclExtensions]::SetAccessControl($directory,$directoryAcl)
@@ -219,7 +219,7 @@ namespace Clc.Test {
                 } finally { $configuration.Dispose() }
             })
         } finally { $token.Dispose() }
-        Write-Information 'Native Config preflight accepted direct or parent-provided Read Attributes and rejected traversal-only fallback, missing data read and worker writes. The disposable worker loaded application.json through the ASP.NET Core JSON provider.' -InformationAction Continue
+        Write-Information 'Native Config preflight accepted direct or parent-provided Read Attributes and additional write access. It rejected missing Read Attributes or data read. The disposable worker loaded application.json through the ASP.NET Core JSON provider.' -InformationAction Continue
     }
 
     function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),[string] $ConfigHash,
@@ -274,7 +274,7 @@ namespace Clc.Test {
                     Assert-NativeProbeDirectory $child.FullName $RuntimeSid $grants[$child.Name]
                     foreach ($file in $child.EnumerateFileSystemInfos()) {
                         # The record writer generates this GUID independently of the probe.
-                        if ($child.Name -ceq 'Deployment' -and $file.Name -cmatch '\A\.clc-record-[a-f0-9]{32}\.tmp\z') {
+                        if ($child.Name -ceq 'Deployment' -and $file.Name -cmatch '\A\.clc-(?:record-[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.tmp\z') {
                             Invoke-TestPrivate Stop-ClcError @('Clc.RecordTemporaryPreserved',
                                 'IIS qualification cleanup preserved the scaffold because it could not verify ownership of a record-publication temporary file.')
                         }
@@ -314,7 +314,7 @@ Describe 'Native IIS probe cleanup' {
             hostRecord=(Join-Path $deployment 'host.json');state=(Join-Path $deployment 'state.json')}
         $target=@{ApplicationId="iis-ci-$nonce";TargetId="dev-ci-$nonce";SiteName="site-ci-$nonce";
             ApplicationPoolName="pool-ci-$nonce";applicationRoot=$layout.application}
-        $temporary=Join-Path $deployment ('.clc-record-'+[guid]::NewGuid().ToString('N')+'.tmp')
+        $temporary=Join-Path $deployment ('.clc-'+[guid]::NewGuid().ToString('D')+'.tmp')
         $null=[IO.Directory]::CreateDirectory($deployment)
         [IO.File]::WriteAllText($temporary,'partial record')
         [IO.File]::WriteAllText($layout.state,'state record')
@@ -407,6 +407,19 @@ Describe 'Public native IIS initialization' {
             }
             $configPath=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
             $before=(Get-FileHash -LiteralPath $configPath).Hash
+            if (-not $Configured) {
+                $alias=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-545').Translate([Security.Principal.NTAccount]).Value
+                foreach ($invalidAccount in @('BUILTIN\Administrators',$alias,"$env:COMPUTERNAME\missing-$nonce")) {
+                    $blocked=Initialize-ClcDeploymentHost -Operation Preview @inputs -ExpectedRuntimeAccount $invalidAccount
+                    $blocked.status | Should -BeExactly 'Blocked'
+                    $blocked.findings.code | Should -BeExactly 'Clc.RuntimeIdentity'
+                    { Initialize-ClcDeploymentHost -Operation Initialize @inputs -ExpectedRuntimeAccount $invalidAccount } |
+                        Should -Throw -ErrorId 'Clc.RuntimeIdentity*'
+                    Assert-NativeProbeAbsent $layout $target
+                }
+                (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $before
+                Write-Information 'Native account lookup blocked group, alias and unknown identities before filesystem or IIS changes.' -InformationAction Continue
+            }
             $preview=@(Initialize-ClcDeploymentHost -Operation Preview @inputs @settings)
             $preview.Count | Should -Be 1
             $preview[0] | Should -BeOfType ([pscustomobject])
@@ -500,7 +513,14 @@ Describe 'Public native IIS initialization' {
                     Write-Information "Native orphan HTTP.sys $kind registration blocked SNI and non-SNI Preview and non-SNI Initialize before scaffold changes. The owned registration was unchanged and Preview passed after removal." -InformationAction Continue
                 }
             }
-            $initialized=@(Initialize-ClcDeploymentHost -Operation Initialize @inputs @settings)
+            $adminGroup=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+            if ($directCredential) { Add-LocalGroupMember -SID $adminGroup -Member $user -ErrorAction Stop }
+            try {
+                if ($directCredential) { (Get-LocalGroupMember -SID $adminGroup).SID.Value | Should -Contain $runtimeSid }
+                $initialized=@(Initialize-ClcDeploymentHost -Operation Initialize @inputs @settings)
+            } finally {
+                if ($directCredential) { Remove-LocalGroupMember -SID $adminGroup -Member $user -ErrorAction Stop }
+            }
             $initialized.Count | Should -Be 1
             $initialized[0] | Should -BeOfType ([pscustomobject])
             $initialized[0].status | Should -BeExactly 'InitializedNeedsConfiguration'
@@ -682,7 +702,7 @@ Describe 'Public native IIS initialization' {
                 if ($directCredential) {
                     Assert-NativeKeyRootAccess (Join-Path $TestDrive "key-access-$nonce") $user $password
                     Assert-NativeConfigurationAccess (Join-Path $TestDrive "config-access-$nonce") $user $password
-                    Write-Information 'Native direct credential commissioning verified runtime grants, protected IIS credentials and ReadyForFirstDeployment.' -InformationAction Continue
+                    Write-Information 'Native direct credential commissioning accepted a user in Administrators and verified runtime grants, protected IIS credentials and ReadyForFirstDeployment.' -InformationAction Continue
                 }
             }
 
@@ -703,6 +723,49 @@ Describe 'Public native IIS initialization' {
                 (Initialize-ClcDeploymentHost -Operation Initialize @inputs @repeatSettings).status | Should -BeExactly 'AlreadyInitialized'
                 (Get-FileHash -LiteralPath $preservedFiles).Hash | Should -Be $preservedHashes
                 (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisHash
+            }
+            if ($CredentialHandoff) {
+                $runner=[Security.Principal.SecurityIdentifier]::new((Invoke-TestPrivate Get-ClcCallerSid))
+                $changed=@($layout.application,(Split-Path -Parent $layout.config),$layout.inbox,$layout.deployment,$layout.hostRecord)
+                $original=@{}
+                foreach ($path in $changed) { $original[$path]=(Get-Acl -LiteralPath $path).GetSecurityDescriptorBinaryForm() }
+                Add-LocalGroupMember -SID $adminGroup -Member $user -ErrorAction Stop
+                try {
+                    (Get-LocalGroupMember -SID $adminGroup -ErrorAction Stop).SID.Value | Should -Contain $runtimeSid
+                    (Invoke-TestPrivate Resolve-ClcRuntimeSid @($account)) | Should -BeExactly $runtimeSid
+                    $grant=[Security.AccessControl.FileSystemAccessRule]::new($user.SID,
+                        'FullControl','ContainerInherit, ObjectInherit','None','Allow')
+                    foreach ($path in $changed[0..3]) {
+                        $directory=[IO.DirectoryInfo]::new($path)
+                        $acl=[IO.FileSystemAclExtensions]::GetAccessControl($directory,'Access')
+                        $acl.SetAccessRule($grant)
+                        [IO.FileSystemAclExtensions]::SetAccessControl($directory,$acl)
+                    }
+                    $hostFile=[IO.FileInfo]::new($layout.hostRecord)
+                    $acl=[IO.FileSystemAclExtensions]::GetAccessControl($hostFile,'Access, Owner')
+                    $acl.SetOwner($runner)
+                    $unknown=[Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-3001')
+                    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($unknown,'Write','Allow'))
+                    [IO.FileSystemAclExtensions]::SetAccessControl($hostFile,$acl)
+                    (Get-Acl -LiteralPath $layout.hostRecord).GetOwner([Security.Principal.SecurityIdentifier]) | Should -Be $runner
+                    $broaderAcls=(Get-Acl -LiteralPath ($paths+$preservedFiles)).Sddl
+                    $validation=Test-ClcDeploymentHost -ApplicationId $inputs.ApplicationId -TargetId $inputs.TargetId -ExpectedRuntimeAccount $account -RuntimeEnvironment $settings.RuntimeEnvironment
+                    $validation.status | Should -BeExactly 'ReadyForFirstDeployment' -Because (($validation.findings | ForEach-Object { $_.message }) -join ' ')
+                    $validation.workerCount | Should -Be 0
+                    (Initialize-ClcDeploymentHost -Operation Initialize @inputs @settings).status | Should -BeExactly 'AlreadyInitialized'
+                    (Get-Acl -LiteralPath ($paths+$preservedFiles)).Sddl | Should -Be $broaderAcls
+                    (Get-FileHash -LiteralPath $preservedFiles).Hash | Should -Be $preservedHashes
+                    (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisHash
+                    Write-Information 'Native validation accepted broader grants and an administrator-group runtime account while preserving existing ACLs, ownership, records and stopped IIS state.' -InformationAction Continue
+                } finally {
+                    foreach ($path in $changed) {
+                        $entry=Get-Item -LiteralPath $path
+                        $acl=[IO.FileSystemAclExtensions]::GetAccessControl($entry,'Access')
+                        $acl.SetSecurityDescriptorBinaryForm($original[$path],'Access')
+                        [IO.FileSystemAclExtensions]::SetAccessControl($entry,$acl)
+                    }
+                    Remove-LocalGroupMember -SID $adminGroup -Member $user -ErrorAction Stop
+                }
             }
             Write-Information 'Native Initialize verified all protected directories and both record contracts, including the actual IIS site ID and empty state. Repeated Preview and Initialize returned AlreadyInitialized with unchanged records and IIS configuration.' -InformationAction Continue
         } finally {

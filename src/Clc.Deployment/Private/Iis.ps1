@@ -61,6 +61,27 @@ function Assert-ClcIisPhysicalIsolation {
 }
 
 
+function Assert-ClcIisStorage {
+    param([switch] $Write)
+    $directory=Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32\inetsrv\config'
+    $config=Join-Path $directory 'applicationHost.config'
+    $facts=Assert-ClcStoragePath $config -Policy TrustedSystemDependency -Resource 'Native IIS configuration' -PassThru
+    $redirection=Join-Path $directory 'redirection.config'
+    if (Test-ClcStorageEntry $redirection) {
+        Assert-ClcStoragePath $redirection -Policy TrustedSystemDependency -Resource 'Native IIS configuration redirection'
+    }
+    if ($Write) {
+        if ($facts.Attributes -band [IO.FileAttributes]::ReadOnly) {
+            Stop-ClcError Clc.InsufficientAccess "Clear the Read-only attribute on '$config' before writing local IIS configuration."
+        }
+        Assert-ClcCallerAccess $config 2 'write local IIS configuration'
+        try { $handle=[Clc.Foundation.NativePaths]::OpenForWriteData($config) }
+        catch { Stop-ClcError Clc.InsufficientAccess "Could not open '$config' for writing. Close readers that deny write sharing and check Write Data access." }
+        try { Assert-ClcOpenedFileIdentity $handle $facts TrustedSystemDependency }
+        finally { $handle.Dispose() }
+    }
+}
+
 function Open-ClcIis {
     try { $path = Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32\inetsrv\Microsoft.Web.Administration.dll' }
     catch { Stop-ClcError Clc.IisUnavailable 'Could not resolve the native Windows directory for IIS management.' }
@@ -149,7 +170,7 @@ function Get-ClcIisWorkerGroups {
     }
     if (-not $Prospective) {
         # Resolve the virtual account only after IIS has registered the pool.
-        $poolSid=Resolve-ClcRuntimeSid ('IIS APPPOOL\'+$Pool.Name)
+        $poolSid=Resolve-ClcRuntimeSid ('IIS APPPOOL\'+$Pool.Name) -Pool
         if ($poolSid -notlike 'S-1-5-82-*') { Stop-ClcError Clc.RuntimeIdentity 'Verify the registered IIS pool SID.' }
         $poolSid
     }
@@ -507,7 +528,7 @@ function Assert-ClcAncmAttributeLocks {
 
 function Test-ClcIisEnvironment {
     param($Manager,$Resources,[string] $Environment,[switch] $SkipApplicationConfiguration,[switch] $AllowUnset,
-        [switch] $InspectSiteConfiguration,[string] $RuntimeSid,[string[]] $WorkerGroups=@())
+        [switch] $InspectSiteConfiguration)
     $seen=0
     $values=[Collections.Generic.List[object]]::new()
     $machine=Get-ClcMachineEnvironment
@@ -527,7 +548,6 @@ function Test-ClcIisEnvironment {
     $ancm=$null
     if (-not $SkipApplicationConfiguration -and (Test-ClcStorageEntry $webConfig)) {
         Assert-ClcStoragePath $webConfig
-        $null=Assert-ClcAccess $webConfig $script:ClcAdministrators $script:ClcAdministrators $RuntimeSid $WorkerGroups
         $ancm=$Manager.GetWebConfiguration($Resources.site.Name).GetSection('system.webServer/aspNetCore')
         if ($ancm['hostingModel'].ToString() -ine 'inprocess') { return $false }
     } elseif ($InspectSiteConfiguration) {

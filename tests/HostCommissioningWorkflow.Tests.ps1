@@ -66,7 +66,7 @@ Describe 'Commissioning workflow output' {
                     return [pscustomobject]$result
                 }
                 'ToolkitFailure' {
-                    & $workflowToolkit { Stop-ClcError Clc.DeploymentTrustBoundary "Restrict write access on 'Deployment' to administrators." }
+                    & $workflowToolkit { Stop-ClcError Clc.InsufficientAccess "Grant the deployment account permission to create records in 'Deployment'." }
                 }
                 'NativeFailure' { throw [ComponentModel.Win32Exception]::new(5,($nativeSentinel+$passwordSentinel+$configSentinel)) }
             }
@@ -221,7 +221,7 @@ Describe 'Commissioning workflow output' {
         $fixture.status='ToolkitFailure'
         $result=Invoke-TestHostCommissioning Initialize
         $result.failure | Should -Match 'Host operation did not complete'
-        $result.summary | Should -Match 'Clc\.DeploymentTrustBoundary.*Restrict write access'
+        $result.summary | Should -Match 'Clc\.InsufficientAccess.*permission to create records'
     }
 
     It 'reports a mistyped commissioning object before running the host operation' {

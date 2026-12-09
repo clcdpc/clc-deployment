@@ -20,23 +20,24 @@ function Restore-ClcIisDeployment {
         $target=Read-ClcLocalRecord $layout.hostRecord host
         if ($target.targetId -cne $TargetId -or $target.applicationId -cne $ApplicationId) { Stop-ClcError Clc.TargetMismatch 'Select the initialized application and deployment target.' }
         $lock=Enter-ClcDeploymentLock $layout
-        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment -Recovery
+        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment -Recovery -HeldLock $lock
         Assert-ClcRunnableContext $context
         $reference=$context.state.pending
         if ($null -eq $reference -or $reference.attemptId -cne $AttemptId) {
             Stop-ClcError Clc.RecoveryUnavailable 'Select the unresolved attempt. Completed and already recovered attempts cannot be replayed.'
         }
         $paths=Get-ClcAttemptPaths $layout $AttemptId
-        $null=Assert-ClcAccess $paths.root $script:ClcAdministrators $script:ClcAdministrators $context.runtimeSid $context.workerGroups
-        $journal=Read-ClcLocalRecord $paths.journal attempt $context.runtimeSid $context.workerGroups
+        $journal=Read-ClcLocalRecord $paths.journal attempt
         $attempt=if ($journal.phase -ceq 'PreparingRecovery') { $journal.deployment } else { $journal }
         $priorReference=if ($null -ne $context.state.current) {$context.state.current.release}
         if ($attempt.applicationId -cne $ApplicationId -or $attempt.targetId -cne $TargetId -or
             -not (Test-ClcSameReference $attempt.release $reference) -or
             (($null -eq $attempt.previous) -ne ($null -eq $priorReference)) -or
             ($null -ne $priorReference -and -not (Test-ClcSameReference $attempt.previous $priorReference)) -or
-            $attempt.phase -cin @('Recovering','Restored') -or (Test-ClcStorageEntry $paths.beforeRecovery)) {
-            Stop-ClcError Clc.RecoveryUnavailable 'The attempt and current state disagree or recovery already began. Preserve the evidence and reconcile manually.'
+            $attempt.phase -cin @('Recovering','Restored') -or
+            ($journal.phase -ceq 'PreparingRecovery' -and $journal.errorCode -ceq 'Clc.RecoveryCommitUnconfirmed') -or
+            (Test-ClcStorageEntry $paths.beforeRecovery)) {
+            Stop-ClcError Clc.RecoveryUnavailable 'The attempt and current state disagree, recovery already began, or commitment is uncertain. Preserve the evidence and reconcile manually.'
         }
         Assert-ClcHelperExited $attempt.helper
         if ($journal.phase -ceq 'PreparingRecovery') { Assert-ClcHelperExited $journal.helper }
@@ -50,12 +51,8 @@ function Restore-ClcIisDeployment {
             helper=$null;startedUtc=(Get-ClcUtc);reason=$Reason;errorCode=$null}
         Write-ClcLocalRecord $paths.journal $preparation -Replace
         $preparing=$true
-        $iis=$context.iis
-        if ($iis.siteState -cnotin @('Started','Stopped') -or $iis.poolState -cnotin @('Started','Stopped') -or
-            $iis.workerCount -gt 1 -or ($iis.poolState -ceq 'Stopped' -and $iis.workerCount -ne 0)) {
-            Stop-ClcError Clc.IisStateUnknown 'Wait for stable IIS state and reconcile unexpected workers before explicit recovery.'
-        }
-        $context.configurationFile=Read-ClcHeldFile $layout.config $handles 4194304 -NoCapture
+        Assert-ClcRecoveryIisState $context.iis
+        $context.configurationFile=Read-ClcConfigurationFile $layout $handles
         $priorFiles=@(if ($null -ne $context.previous) {$context.previous.files})
         $candidateFiles=@()
         $mayHaveReplaced=$attempt.phase -cin @('Replacing','Checking','Ready')
@@ -64,10 +61,10 @@ function Restore-ClcIisDeployment {
             $candidateFiles=$candidate.files
             Assert-ClcCompatibleLayout $priorFiles $candidateFiles
         }
-        $live=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -HostContext $context
-        if ($mayHaveReplaced) { Assert-ClcNewApplicationDirectories $context $live.directories $priorFiles }
+        $workerContext=if (-not $mayHaveReplaced) { $context }
+        $live=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -HostContext $workerContext
         if ($attempt.backupVerified) {
-            $null=Get-ClcTreeInventory $paths.backup $priorFiles -HostContext $context -Protected
+            $null=Get-ClcTreeInventory $paths.backup $priorFiles
         } elseif ($mayHaveReplaced) {
             Stop-ClcError Clc.BackupInvalid 'Replacement may have begun and no verified backup is recorded. Preserve the attempt for manual reconciliation.'
         }
@@ -80,13 +77,52 @@ function Restore-ClcIisDeployment {
             }
         }
         $restoreFiles=@(if ($mayHaveReplaced) { $priorFiles })
-        Assert-ClcReplacementCapacity $layout $restoreFiles -Recovery
-        Assert-ClcEffectContext $context -ProposedApplicationRoot $restoreRoot
-        # Flush the rename metadata before allowing IIS effects. A visible marker still blocks retry.
-        Write-ClcLocalRecord $paths.beforeRecovery $attempt
-        try { Sync-ClcLocalRecordVolume $paths.beforeRecovery }
+        $temporary=Join-Path $paths.root 'restore.tmp'
+        foreach ($afterShutdown in @($false,$true)) {
+            if ($afterShutdown) {
+                $live=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial
+            }
+            Assert-ClcReplacementCapacity $layout $restoreFiles -Recovery
+            Assert-ClcEffectContext $context -ProposedApplicationRoot $restoreRoot
+            $needsShutdown=$false
+            if ($mayHaveReplaced) {
+                $iis=Get-ClcLiveIisState $context
+                Assert-ClcRecoveryIisState $iis
+                $stopped=Test-ClcIisStopped $iis
+                $needsShutdown=-not $stopped -or $iis.siteAutoStart -or $iis.poolAutoStart
+                if ($afterShutdown -and $needsShutdown) {
+                    Stop-ClcError Clc.IisStateUnknown 'IIS did not remain quiescent during recovery preparation. Inspect the site, pool and workers before retrying.'
+                }
+                if ($restoreFiles.Count) { Assert-ClcPublicationTemporary $temporary }
+                Assert-ClcApplicationPublication $context $live $restoreFiles -Restoring -CheckSharing:$stopped
+            }
+            Assert-ClcRecordPublication $layout.state -Replace
+            Assert-ClcRecordPublication $paths.journal -Replace
+            if ($null -ne $context.previous) {
+                $readinessRecords=Get-ClcUnusedReadinessRecords (Join-Path $paths.root 'recovery-readiness')
+            }
+            if (-not $needsShutdown) { break }
+            try { Sync-ClcLocalRecordVolume $paths.journal }
+            catch {
+                Stop-ClcError Clc.RecoveryIntentUnconfirmed 'Could not flush recovery preparation before stopping IIS. Preserve the journal and check the deployment volume.'
+            }
+            Stop-ClcApplication $context
+        }
+        if ($mayHaveReplaced) { Assert-ClcQuiescent $context }
+        # Flush the marker before changing application content or activating the prior release.
+        $markerPublished=$false
+        try {
+            Write-ClcLocalRecord $paths.beforeRecovery $attempt
+            $markerPublished=$true
+            Sync-ClcLocalRecordVolume $paths.beforeRecovery
+        }
         catch {
-            Stop-ClcError Clc.RecoveryCommitUnconfirmed 'Could not flush the recovery commit marker to disk. Preserve the marker and check the deployment volume before reconciling the pending attempt.'
+            if (-not $markerPublished) {
+                $markerUncertain=$true
+                try { $markerUncertain=Test-ClcStorageEntry $paths.beforeRecovery } catch { }
+                if (-not $markerUncertain) { throw }
+            }
+            Stop-ClcError Clc.RecoveryCommitUnconfirmed 'Could not confirm publication and durability of the recovery commit marker. Preserve the records and check the deployment volume before reconciling the pending attempt.'
         }
         $preparing=$false
         $attempt.phase='Recovering'
@@ -95,12 +131,13 @@ function Restore-ClcIisDeployment {
         Write-ClcLocalRecord $paths.journal $attempt -Replace
         $recovering=$true
         $iisEffects=$true
-        Stop-ClcApplication $context
         if ($mayHaveReplaced) {
-            Set-ClcApplicationFiles $context $paths.backup $priorFiles $priorFiles (Join-Path $paths.root 'restore.tmp') -Candidate $candidateFiles -Partial
+            Set-ClcApplicationFiles $context $paths.backup $priorFiles $priorFiles $temporary -Candidate $candidateFiles -Partial
+        } else {
+            Stop-ClcApplication $context
         }
         if ($null -ne $context.previous) {
-            $iis=Start-ClcApplication $context $context.previous $configuration (Join-Path $paths.root 'recovery-readiness')
+            $iis=Start-ClcApplication $context $context.previous $configuration $readinessRecords
             $context.state.current=New-ClcCurrent $priorReference $configuration
             $status='RestoredPrevious'
             $releaseId=$context.previous.releaseId
@@ -126,7 +163,7 @@ function Restore-ClcIisDeployment {
         if ($preparing) {
             try {
                 # A helper write can report an error on either side of its atomic rename.
-                $durable=Read-ClcLocalRecord $paths.journal attempt $context.runtimeSid $context.workerGroups
+                $durable=Read-ClcLocalRecord $paths.journal attempt
                 $durable.errorCode=$finding.code
                 Write-ClcLocalRecord $paths.journal $durable -Replace
             } catch { $finding.message+=' Could not record the preparation error. Preserve the journal and inspect the retained evidence.' }

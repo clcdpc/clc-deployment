@@ -19,7 +19,7 @@ namespace Clc.Commissioning {
                 if (!LogonUser(user,domain,secret,logonType,0,out var token)) return false;
                 using (token)
                 using (var identity=new WindowsIdentity(token.DangerousGetHandle()))
-                    return identity.User.Value==sid && !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+                    return identity.User.Value==sid;
             } finally { Marshal.ZeroFreeGlobalAllocUnicode(secret); }
         }
 

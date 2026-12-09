@@ -33,8 +33,10 @@ try {
     & $ActionlintPath -shellcheck= -pyflakes= -ignore $queueDiagnostic docs/examples/check-github-setup.yml docs/examples/shared-conventional-build.yml docs/examples/shared-prequalified-build.yml docs/examples/shared-application-deploy.yml docs/examples/shared-host-commissioning.yml
     if ($LASTEXITCODE -ne 0) { throw 'Consumer example YAML/actionlint validation failed.' }
 } finally { Pop-Location }
-foreach ($file in @((Get-Item -LiteralPath (Join-Path $root 'README.md'))) + @(Get-ChildItem -LiteralPath (Join-Path $root 'docs') -Recurse -File -Filter '*.md')) {
-    $content=Get-Content -LiteralPath $file.FullName -Raw
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+foreach ($file in @(Get-ChildItem -LiteralPath $root -File -Filter '*.md') + @(Get-ChildItem -LiteralPath (Join-Path $root 'docs') -Recurse -File -Filter '*.md')) {
+    try { $content=$utf8.GetString([IO.File]::ReadAllBytes($file.FullName)) }
+    catch [Text.DecoderFallbackException] { throw "Invalid UTF-8 in $($file.FullName): $($_.Exception.Message)" }
     foreach ($match in [regex]::Matches($content,'\[[^\]]*\]\(([^)]+)\)')) {
         $link=$match.Groups[1].Value
         if ($link -match '^[a-z]+://') { continue }
@@ -48,4 +50,4 @@ foreach ($file in @((Get-Item -LiteralPath (Join-Path $root 'README.md'))) + @(G
         }
     }
 }
-Write-Host "GitHub setup: $($result.PassedCount) tests passed; syntax, workflow YAML, actionlint and documentation links passed."
+Write-Host "GitHub setup: $($result.PassedCount) tests passed; syntax, workflow YAML, actionlint, strict UTF-8 and documentation links passed."

@@ -41,25 +41,33 @@ function Invoke-ClcIisDeployment {
         $target=Read-ClcLocalRecord $layout.hostRecord host
         if ($target.applicationId -cne $ApplicationId -or $target.targetId -cne $TargetId) { Stop-ClcError Clc.TargetMismatch 'Select the initialized application and deployment target.' }
         $lock=Enter-ClcDeploymentLock $layout
-        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment
+        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment -HeldLock $lock
         Assert-ClcRunnableContext $context
         Assert-ClcOrdering $context.state $tag $package.archiveSha256 $context.previous $ExpectedRepository
         $previousFiles=@(if ($null -ne $context.previous) {$context.previous.files})
         Assert-ClcCompatibleLayout $previousFiles $manifest.files
-        Assert-ClcNewApplicationDirectories $context $context.liveDirectories $manifest.files
-        $context.configurationFile=Read-ClcHeldFile $layout.config $handles 4194304 -NoCapture
+        $context.configurationFile=Read-ClcConfigurationFile $layout $handles
 
         $reference=@{attemptId=[guid]::NewGuid().ToString('D');tag=$tag.tag;archiveSha256=$package.archiveSha256;manifestSha256=$package.manifestSha256}
         $paths=Get-ClcAttemptPaths $layout $reference.attemptId
         Assert-ClcDeploymentPaths $layout $paths $previousFiles $manifest.files
+        Assert-ClcPublicationTemporary $paths.work -ProspectiveAttempt $paths -CandidateFiles $manifest.files -PreviousFiles $previousFiles
+        $checkSharing=Test-ClcIisStopped (Get-ClcLiveIisState $context)
+        Assert-ClcApplicationPublication $context $context.live $manifest.files -CheckRollback -CheckSharing:$checkSharing
+        if ($previousFiles.Count) {
+            # Interrupted removal can leave a retiring parent in place with its original ACL.
+            $after=@{files=$manifest.files;directories=(Get-ClcApplicationDirectories $manifest.files)}
+            Assert-ClcApplicationPublication $context $after $previousFiles -Restoring -RetiringDirectories $context.live.directories
+        }
         $stageVolume=Get-ClcVolumeCapacity $layout.deployment
         $candidateSize=Get-ClcPayloadFootprint $manifest.files $stageVolume.allocationUnit
         Assert-ClcFreeSpace $stageVolume $candidateSize.bytes
+        Assert-ClcRecordPublication $layout.state -Replace
         $attempt=[ordered]@{schemaVersion=1;recordKind='attempt';applicationId=$ApplicationId;targetId=$TargetId;
             release=$reference;previous=$(if ($null -ne $context.state.current) {$context.state.current.release});
             phase='Preparing';backupVerified=$false;helper=$null;reason=$null;errorCode=$null;
             startedUtc=(Get-ClcUtc);toolkitVersion=(Get-ClcToolkitVersion)}
-        New-ClcHostDirectory $paths.root
+        New-ClcDeploymentDirectory $paths.root
         Write-ClcLocalRecord $paths.journal $attempt
         Write-ClcLocalBytes $paths.manifest $package.manifestBytes
         $context.state.pending=$reference
@@ -67,9 +75,16 @@ function Invoke-ClcIisDeployment {
         Write-ClcAttemptState $context $reference ([ref]$pending)
         Expand-ClcApplication $archive $manifest $paths.stage
         $configuration=Invoke-ClcApplicationValidation $context $attempt $paths $manifest $paths.stage
+        if ($null -ne $context.previous -and $context.state.current.keyStoreCompatibilityId -cne $configuration.keyStoreCompatibilityId) {
+            Stop-ClcError Clc.ConfigurationInvalid 'The candidate must use the persistent key compatibility identity recorded by the current deployment.'
+        }
 
         Assert-ClcReplacementCapacity $layout $previousFiles $manifest.files
+        Initialize-ClcBackup $paths.backup $previousFiles
         Assert-ClcEffectContext $context -ProposedApplicationRoot $paths.stage
+        Assert-ClcPublicationTemporary $paths.work
+        Assert-ClcRecordPublication $layout.state -Replace
+        $readinessRecords=Get-ClcUnusedReadinessRecords (Join-Path $paths.root 'deployment-readiness')
         $attempt.phase='Stopping'
         Write-ClcLocalRecord $paths.journal $attempt -Replace
         $iisEffects=$true
@@ -79,8 +94,7 @@ function Invoke-ClcIisDeployment {
         Write-ClcLocalRecord $paths.journal $attempt -Replace
         if ($null -ne $context.previous) {
             $prior=Invoke-ClcApplicationValidation $context $attempt $paths $context.previous $paths.backup
-            if ($prior.revision -cne $configuration.revision -or $prior.keyStoreCompatibilityId -cne $configuration.keyStoreCompatibilityId -or
-                $context.state.current.keyStoreCompatibilityId -cne $configuration.keyStoreCompatibilityId) {
+            if ($prior.revision -cne $configuration.revision -or $prior.keyStoreCompatibilityId -cne $configuration.keyStoreCompatibilityId) {
                 Stop-ClcError Clc.ConfigurationInvalid 'The candidate and previous release must agree on configuration revision and persistent key compatibility.'
             }
         }
@@ -90,7 +104,7 @@ function Invoke-ClcIisDeployment {
         Set-ClcApplicationFiles $context $paths.stage $manifest.files $previousFiles $paths.work
         $attempt.phase='Checking'
         Write-ClcLocalRecord $paths.journal $attempt -Replace
-        $iis=Start-ClcApplication $context $manifest $configuration (Join-Path $paths.root 'deployment-readiness')
+        $iis=Start-ClcApplication $context $manifest $configuration $readinessRecords
         $attempt.phase='Ready'
         Write-ClcLocalRecord $paths.journal $attempt -Replace
         $context.state.current=New-ClcCurrent $reference $configuration

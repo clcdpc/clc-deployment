@@ -45,6 +45,28 @@ namespace Clc.Foundation {
             public long Size;
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 296)] public string Name;
         }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct UnicodeString {
+            public ushort Length, MaximumLength;
+            public IntPtr Buffer;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ObjectAttributes {
+            public int Length;
+            public IntPtr RootDirectory, ObjectName;
+            public uint Attributes;
+            public IntPtr SecurityDescriptor, SecurityQualityOfService;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoStatusBlock {
+            public IntPtr Status;
+            public UIntPtr Information;
+        }
+        [DllImport("ntdll.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int NtOpenFile(out SafeFileHandle handle, uint access, in ObjectAttributes attributes,
+            out IoStatusBlock status, uint share, uint options);
+        [DllImport("ntdll.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern uint RtlNtStatusToDosError(int status);
         [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
         private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
         [DllImport("kernel32.dll", SetLastError=true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -75,6 +97,8 @@ namespace Clc.Foundation {
         [DllImport("advapi32.dll", SetLastError=true)]
         private static extern bool GetKernelObjectSecurity(SafeFileHandle handle, uint requested, byte[] descriptor, uint length, out uint needed);
         private static IOException Failure() { return new IOException("Windows path observation failed.", new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error())); }
+        // An owned GUID leaf can extend a separately validated managed parent past MAX_PATH.
+        private static string NativePath(string path) => path.Length > 240 ? @"\\?\" + path : path;
         public static void CreateNewDirectory(string path) {
             if (!CreateDirectoryW(path, IntPtr.Zero)) {
                 throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
@@ -83,7 +107,7 @@ namespace Clc.Foundation {
         public static SafeFileHandle Open(string path) {
             // Metadata observation only. Read sharing with metadata-only access
             // does NOT constitute a byte or directory-rename lease.
-            var handle = CreateFileW(path, 0x20080, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+            var handle = CreateFileW(NativePath(path), 0x20080, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
             if (handle.IsInvalid) { handle.Dispose(); throw Failure(); }
             return handle;
         }
@@ -112,11 +136,60 @@ namespace Clc.Foundation {
             throw new IOException("Windows path observation failed.", new System.ComponentModel.Win32Exception(error));
         }
 
-        public static FileStream OpenDeploymentLock(string path) {
+        public static FileStream OpenDeploymentLock(string path, out bool created) {
             var handle = CreateFileW(path, 0xC0000000, 0, IntPtr.Zero, 4, 0x02200000, IntPtr.Zero);
+            int error = Marshal.GetLastWin32Error();
             if (handle.IsInvalid) { handle.Dispose(); throw Failure(); }
+            created = error != 183; // OPEN_ALWAYS reports ERROR_ALREADY_EXISTS for an existing lock.
             try { return new FileStream(handle, FileAccess.ReadWrite); }
             catch { handle.Dispose(); throw; }
+        }
+        private static SafeFileHandle OpenForPublication(string path, uint access, uint share, bool directory) {
+            var handle = CreateFileW(path, access, share, IntPtr.Zero, 3,
+                directory ? 0x02200000u : 0x00200000u, IntPtr.Zero);
+            if (handle.IsInvalid) { handle.Dispose(); throw Failure(); }
+            return handle;
+        }
+        [DllImport("kernel32.dll", SetLastError=true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint access, uint share, uint flags);
+        private static int TryReopen(SafeFileHandle handle, uint access) {
+            using var probe = ReOpenFile(handle, access, 7, 0x00200000); // All shares, OPEN_REPARSE_POINT.
+            if (!probe.IsInvalid) return 0;
+            int error = Marshal.GetLastWin32Error();
+            if (error != 5 && error != 32) throw new System.ComponentModel.Win32Exception(error);
+            return error;
+        }
+        public static bool DetectsImageSharingConflict(SafeFileHandle handle, bool replace) {
+            // NTFS checks mapped images on FILE_WRITE_DATA. Access denied cannot identify a mapping.
+            if (TryReopen(handle, 2) != 32) return false;
+            // A reader denying write sharing already prevents classic replacement. For removal,
+            // FILE_APPEND_DATA tests the same ordinary write sharing without testing the image section.
+            return replace || TryReopen(handle, 4) == 0;
+        }
+        public static SafeFileHandle OpenForWriteData(string path) => OpenForPublication(path, 2, 7, false);
+        public static SafeFileHandle OpenForAddFile(string path) => OpenForPublication(path, 2, 7, true);
+        public static SafeFileHandle OpenForDelete(string path, bool directory, bool replace) {
+            // Removal is compatible with existing readers that share Delete.
+            var handle = OpenForPublication(path, 0x10000, replace ? 0u : 7u, directory);
+            if (!replace) return handle;
+            handle.Dispose();
+            // Classic replacement also conflicts with metadata-only handles, which bypass share checks.
+            // NTFS FILE_RESERVE_OPFILTER rejects existing opens. The caller observes and closes it without requesting an oplock.
+            string nativePath = @"\??\" + path;
+            IntPtr buffer = Marshal.StringToHGlobalUni(nativePath);
+            try {
+                IntPtr name = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());
+                try {
+                    ushort length = checked((ushort)(nativePath.Length * 2));
+                    Marshal.StructureToPtr(new UnicodeString { Length=length, MaximumLength=checked((ushort)(length+2)), Buffer=buffer }, name, false);
+                    var attributes = new ObjectAttributes { Length=Marshal.SizeOf<ObjectAttributes>(), ObjectName=name, Attributes=0x40 };
+                    // FILE_READ_ATTRIBUTES, all shares, FILE_OPEN_REPARSE_POINT | FILE_RESERVE_OPFILTER | FILE_NON_DIRECTORY_FILE.
+                    int status = NtOpenFile(out handle, 0x80, in attributes, out _, 7, 0x00300040);
+                    if (status == 0) return handle;
+                    handle.Dispose();
+                    throw new System.ComponentModel.Win32Exception((int)RtlNtStatusToDosError(status));
+                } finally { Marshal.FreeHGlobal(name); }
+            } finally { Marshal.FreeHGlobal(buffer); }
         }
         public static void FlushVolume(string drive) {
             // GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING.
@@ -135,13 +208,23 @@ namespace Clc.Foundation {
             try { return new FileStream(handle, FileAccess.ReadWrite); }
             catch { DeleteOutput(handle); handle.Dispose(); throw; }
         }
-        public static string SecurityHash(SafeFileHandle handle) {
+        public static byte[] SecurityDescriptor(SafeFileHandle handle) {
             uint needed;
             GetKernelObjectSecurity(handle,7,null,0,out needed);
             if (needed==0 || needed>65536) throw Failure();
             var data=new byte[needed];
             if (!GetKernelObjectSecurity(handle,7,data,needed,out needed)) throw Failure();
-            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant();
+            return data;
+        }
+        public static string SecurityHash(SafeFileHandle handle) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(SecurityDescriptor(handle))).ToLowerInvariant();
+        [DllImport("advapi32.dll", SetLastError=true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor);
+        public static void PublishFile(string path, string destination, byte[] descriptor, bool replace) {
+            // Keep DELETE and WRITE_DAC on the handle even if the destination DACL prevents reopening.
+            using var handle = OpenForPublication(path, 0x50000, 0, false);
+            if (!SetKernelObjectSecurity(handle, 4, descriptor)) throw Failure();
+            PublishOutput(handle, destination, replace);
         }
         public static void PublishOutput(SafeFileHandle handle, string destination, bool replace = false) {
             byte[] name = Encoding.Unicode.GetBytes(destination);
@@ -156,7 +239,7 @@ namespace Clc.Foundation {
                 Marshal.WriteIntPtr(data,rootOffset,IntPtr.Zero);
                 Marshal.WriteInt32(data,lengthOffset,name.Length);
                 Marshal.Copy(name,0,IntPtr.Add(data,nameOffset),name.Length);
-                // FileRenameInfo: build output never replaces; state publication explicitly does.
+                // FileRenameInfo uses classic same-volume rename semantics.
                 if (!SetFileInformationByHandle(handle,3,data,(uint)size)) throw Failure();
             } finally { Marshal.FreeHGlobal(data); }
         }
@@ -181,9 +264,9 @@ namespace Clc.Foundation {
         }
         public static string LongPath(string path) {
             var value = new StringBuilder(1024);
-            uint size = GetLongPathNameW(path, value, 1024);
+            uint size = GetLongPathNameW(NativePath(path), value, 1024);
             if (size == 0 || size >= 1024) throw Failure();
-            return value.ToString();
+            return path.Length > 240 ? value.ToString(4, (int)size-4) : value.ToString();
         }
         public static uint DirectoryCaseFlags(SafeFileHandle handle) {
             uint flags;
@@ -214,7 +297,7 @@ namespace Clc.Foundation {
         }
         public static bool HasNamedStreams(string path) {
             StreamInfo info;
-            IntPtr handle = FindFirstStreamW(path, 0, out info, 0);
+            IntPtr handle = FindFirstStreamW(NativePath(path), 0, out info, 0);
             if (handle == new IntPtr(-1)) {
                 if (Marshal.GetLastWin32Error() == 38) return false; // empty stream enumeration
                 throw Failure();
@@ -267,14 +350,15 @@ function Test-ClcPathAncestry {
 function Assert-ClcPathSpelling {
     param([string] $Path, [switch] $Temporary)
     if (-not $IsWindows) { Stop-ClcError Clc.UnsafePath 'Use native local Windows NTFS storage.' }
-    if ($Path.Length -gt 240 -or $Path -cnotmatch '^[A-Za-z]:\\' -or $Path.Substring(2).Contains(':')) {
+    $ownedLeaf=$Temporary -and $Path -cmatch '\\\.clc-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.tmp\z'
+    $boundedLength=if ($ownedLeaf) { $Path.LastIndexOf('\') } else { $Path.Length }
+    if ($boundedLength -gt 240 -or $Path -cnotmatch '^[A-Za-z]:\\' -or $Path.Substring(2).Contains(':')) {
         Stop-ClcError Clc.UnsafePath 'Use a full local drive path of at most 240 characters without a stream name.'
     }
     if ($Path.Length -gt 3) {
         $components=$Path.Substring(3).Split('\')
         for ($i=0;$i -lt $components.Count;$i++) {
-            $ownedLeaf=$Temporary -and $i -eq $components.Count-1 -and $components[$i] -cmatch '^\.clc-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.tmp$'
-            Assert-ClcPathComponent $components[$i] -AllowTemporary:$ownedLeaf
+            Assert-ClcPathComponent $components[$i] -AllowTemporary:($ownedLeaf -and $i -eq $components.Count-1)
         }
     }
     $driveTarget = [Clc.Foundation.NativePaths]::DriveTarget($Path.Substring(0,2))
@@ -339,6 +423,36 @@ function Get-ClcDirectoryCaseFlags {
     param([Microsoft.Win32.SafeHandles.SafeFileHandle] $Handle)
     try { return [Clc.Foundation.NativePaths]::DirectoryCaseFlags($Handle) }
     catch { Stop-ClcError Clc.UnsafePath 'Could not inspect native directory case sensitivity.' }
+}
+
+function Assert-ClcExistingEntrySharing {
+    param([string] $Path,$Facts,[ValidateSet('Remove','Replace','PublishFiles')][string] $Operation)
+    $directory=[bool]($Facts.Attributes -band [IO.FileAttributes]::Directory)
+    try {
+        $handle=if ($Operation -eq 'PublishFiles') { [Clc.Foundation.NativePaths]::OpenForAddFile($Path) }
+            else { [Clc.Foundation.NativePaths]::OpenForDelete($Path,$directory,($Operation -eq 'Replace')) }
+        try {
+            $opened=[Clc.Foundation.NativePaths]::Observe($handle)
+            $imageConflict=-not $directory -and [Clc.Foundation.NativePaths]::DetectsImageSharingConflict($handle,($Operation -eq 'Replace'))
+        }
+        finally { $handle.Dispose() }
+    } catch {
+        $detail=if ($Operation -eq 'PublishFiles') {
+            "publish files in '$Path'. Close conflicting handles and check Add File on the directory."
+        } else {
+            "$($Operation.ToLowerInvariant()) '$Path'. Close conflicting handles and check Delete on the entry or Delete Child on its parent."
+        }
+        Stop-ClcError Clc.InsufficientAccess "Could not verify that deployment account '$(Get-ClcCallerSid)' can $detail"
+    }
+    if ($opened.VolumeId -cne $Facts.VolumeId -or $opened.FileId -cne $Facts.FileId -or
+        $opened.CanonicalPath -ine $Path -or $opened.PhysicalPath -ine $Facts.PhysicalPath -or
+        ($opened.Attributes -band 0x400) -ne 0 -or (($opened.Attributes -band 0x10) -ne 0) -ne $directory -or
+        (-not $directory -and $opened.LinkCount -ne 1)) {
+        Stop-ClcError Clc.UnsafePath "The identity of '$Path' changed during publication preflight."
+    }
+    if ($imageConflict) {
+        Stop-ClcError Clc.InsufficientAccess "Could not $($Operation.ToLowerInvariant()) '$Path'. Close conflicting handles and release mapped executable images before retrying."
+    }
 }
 
 function Assert-ClcNoNamedStreams {
@@ -447,7 +561,13 @@ function Open-ClcReadFile {
     }
     $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     $Handles.Add($stream)
-    $opened = [Clc.Foundation.NativePaths]::Observe($stream.SafeFileHandle)
+    Assert-ClcOpenedFileIdentity $stream.SafeFileHandle $Facts $Policy
+    return $stream
+}
+
+function Assert-ClcOpenedFileIdentity {
+    param([Microsoft.Win32.SafeHandles.SafeFileHandle] $Handle,$Facts,[string] $Policy)
+    $opened = [Clc.Foundation.NativePaths]::Observe($Handle)
     if (($opened.Attributes -band 0x410) -ne 0) { Stop-ClcError Clc.UnsafePath 'The opened path must be a regular file without a reparse point.' }
     if ($opened.VolumeId -cne $Facts.VolumeId -or $opened.FileId -cne $Facts.FileId -or
         -not $opened.PhysicalPath.Equals($Facts.PhysicalPath,[StringComparison]::OrdinalIgnoreCase)) {
@@ -455,5 +575,4 @@ function Open-ClcReadFile {
     }
     if ($opened.LinkCount -eq 0) { Stop-ClcError Clc.UnsafePath 'The opened file has no active hard link.' }
     if ($Policy -eq 'ManagedStorage' -and $opened.LinkCount -ne 1) { Stop-ClcError Clc.UnsafePath 'A managed file must have exactly one hard link.' }
-    return $stream
 }

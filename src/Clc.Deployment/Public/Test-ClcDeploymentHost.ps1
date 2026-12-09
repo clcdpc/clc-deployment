@@ -22,6 +22,9 @@ function Test-ClcDeploymentHost {
         if ($context.findings.Count) {
             if ($null -eq $context.state.current) { $result.status='InitializedNeedsConfiguration' }
         } else {
+            # Every release publishes web.config and replaces or removes every installed file.
+            $stopped=Test-ClcIisStopped $context.iis
+            Assert-ClcApplicationPublication $context $context.live @(@{path='application/web.config'}) -CheckRollback -CheckSharing:$stopped -KeepUnspecifiedDirectories
             $result.status=if ($null -eq $context.state.current) {'ReadyForFirstDeployment'} else {'ReadyForDeployment'}
             $result.ready=$true
         }

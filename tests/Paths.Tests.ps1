@@ -23,6 +23,24 @@ namespace Clc.Test {
 Describe 'Actual Windows NTFS path scope and identity' {
     BeforeEach { $workspace = New-TestWorkspace; $publishArgs = New-TestPublish $workspace }
     AfterEach { Remove-TestWorkspace $workspace }
+
+    It 'verifies record bytes at the 240-character path limit for create-only and replacement' -Tag ClosureRecords {
+        $parent=Join-Path $workspace ('a' * (237-$workspace.Length))
+        [void][IO.Directory]::CreateDirectory($parent)
+        $path=Join-Path $parent 'r'
+        $path.Length | Should -Be 240
+        & (Get-Module Clc.Deployment) {
+            param($Path)
+            Write-ClcLocalBytes $Path ([byte[]]@(42))
+            [IO.File]::ReadAllBytes($Path) | Should -Be 42
+            Write-ClcLocalBytes $Path ([byte[]]@(43,44)) -Replace
+            [IO.File]::ReadAllBytes($Path) | Should -Be @(43,44)
+            { Write-ClcLocalBytes ($Path+'x') ([byte[]]@(45)) } | Should -Throw -ErrorId 'Clc.UnsafePath*'
+            { Assert-ClcPathSpelling (Join-Path ([IO.Path]::GetDirectoryName($Path)) '.clc-12345678-1234-1234-1234-123456789abc.tmp') } |
+                Should -Throw -ErrorId 'Clc.UnsafePath*'
+        } $path
+        [IO.Directory]::GetFileSystemEntries($parent) | Should -Be $path
+    }
     It 'observes physical file/volume IDs and allows casing aliases without losing identity' {
         & (Get-Module Clc.Deployment) {
             param($Path)

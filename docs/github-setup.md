@@ -38,6 +38,8 @@ Previously released beta.14 workflow revisions retain their original routing and
 
 Use separate dedicated Windows servers and runner labels for DEV and Production. Restrict each privileged runner to its owning application repository and eligible workflows. Labels route jobs. Runner access settings control which workflows may reach the runner. Configure the expected IIS host according to the [setup guide](setup-guide.md).
 
+Use an elevated deployment account and preferably a separate least-privilege IIS account. The infrastructure administrator protects the runner workspace, application configuration, release inputs and deployment records from untrusted changes. Windows grants and ownership remain under administrator control. [Windows host trust and access](contracts.md#runtime-access-policy)
+
 ## 6. Configure the release workflow
 
 Copy the commissioning example to `.github/workflows/initialize-deployment.yml`. Set the expected repository and application identity in the hosted admission step and pin the toolkit checkout to the reviewed shared revision. The job admits the protected `master` workflow before scheduling the self-hosted runner. Preview, Initialize and Validate use the release job's target environment and concurrency group. Routine dispatch uses just the target and operation. [Shared release chain](shared-release-orchestration.md) · [Commissioning workflow example](examples/shared-host-commissioning.yml)

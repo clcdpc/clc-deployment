@@ -8,7 +8,8 @@ Describe 'Sanitized host preflight findings' {
         @{ Exists=$true; Message='*validate the native IIS management assembly*Reparse points*' }
     ) {
         Mock Assert-ClcInitializationAccess -ModuleName Clc.Deployment {}
-        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment { $Exists }
+        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment { $false }
+        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment -ParameterFilter { $Path -like '*\Microsoft.Web.Administration.dll' } { $Exists }
         Mock Get-ClcPathObservation -ModuleName Clc.Deployment {
             & (Get-Module Clc.Deployment) { Stop-ClcError Clc.UnsafePath 'Reparse points are not allowed in the path.' }
         }
@@ -20,7 +21,8 @@ Describe 'Sanitized host preflight findings' {
 
     It 'does not surface raw exception details from an IIS assembly observation' {
         Mock Assert-ClcInitializationAccess -ModuleName Clc.Deployment {}
-        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment { $true }
+        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment { $false }
+        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment -ParameterFilter { $Path -like '*\Microsoft.Web.Administration.dll' } { $true }
         Mock Get-ClcPathObservation -ModuleName Clc.Deployment { throw [IO.IOException]::new('private exception sentinel') }
         $result=Initialize-ClcDeploymentHost -Operation Preview -ApplicationId probe -TargetId probe-dev
         $result.findings[0].code | Should -BeExactly 'Clc.IisUnavailable'
@@ -39,13 +41,15 @@ Describe 'Sanitized host preflight findings' {
     }
 
     It 'names the ACL check and keeps administrator failures distinct' -ForEach @(
-        @{ AclFailure=$true; Code='Clc.HostPreflightFailed'; Message='*verify administrator access to native ProgramData*' }
-        @{ AclFailure=$false; Code='Clc.InsufficientAccess'; Message='*needs write access to local IIS configuration*' }
+        @{ AclFailure=$true; Code='Clc.HostPreflightFailed'; Message='*verify whether deployment account*create the application namespace*ProgramData*' }
+        @{ AclFailure=$false; Code='Clc.InsufficientAccess'; Message='*deployment account*write local IIS configuration*applicationHost.config*' }
     ) {
         Mock Assert-ClcStoragePath -ModuleName Clc.Deployment {}
-        Mock Get-ClcSecurityObservation -ModuleName Clc.Deployment {
+        Mock Assert-ClcStoragePath -ModuleName Clc.Deployment -ParameterFilter { $Path -like '*\applicationHost.config' } { @{Attributes=0} }
+        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment { $false }
+        Mock Get-ClcSecurityDescriptor -ModuleName Clc.Deployment {
             if ($AclFailure) { throw [IO.IOException]::new('private ACL sentinel') }
-            @{bytes=[byte[]]@()}
+            return ,([byte[]]@())
         }
         Mock Get-ClcEffectiveAccess -ModuleName Clc.Deployment { 4 }
         $result=Initialize-ClcDeploymentHost -Operation Preview -ApplicationId probe -TargetId probe-dev

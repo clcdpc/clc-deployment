@@ -19,8 +19,7 @@ function Assert-ClcEffectContext {
             (Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne $Context.runtimeSid -or
             ((Get-ClcIisWorkerGroups $resources.pool) -join ',') -cne ($Context.workerGroups -join ',') -or
             $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature -or
-            -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig `
-                -InspectSiteConfiguration -RuntimeSid $Context.runtimeSid -WorkerGroups $Context.workerGroups)) {
+            -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig -InspectSiteConfiguration)) {
             Stop-ClcError Clc.IisSettings 'The site, pool, worker identity or groups, HTTPS bindings, or runtime environment changed during deployment or recovery.'
         }
         if ($ProposedApplicationRoot) { Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot }
@@ -29,7 +28,7 @@ function Assert-ClcEffectContext {
         Assert-ClcStoragePath (Join-Path $Context.layout.root $name) -Directory
     }
     Assert-ClcHostDirectoryAccess $Context.layout $Context.runtimeSid $Context.workerGroups
-    Assert-ClcRuntimeIisStorage $Context.runtimeSid $Context.workerGroups
+    Assert-ClcIisStorage -Write
     $file=$Context.configurationFile
     $file.stream.Position=0
     try {
@@ -39,11 +38,21 @@ function Assert-ClcEffectContext {
     $Context.bindings=$bindings
 }
 
+function Test-ClcIisStopped {
+    param($Iis)
+    return $Iis.siteState -ceq 'Stopped' -and $Iis.poolState -ceq 'Stopped' -and $Iis.workerCount -eq 0
+}
+function Assert-ClcRecoveryIisState {
+    param($Iis)
+    if ($Iis.siteState -cnotin @('Started','Stopped') -or $Iis.poolState -cnotin @('Started','Stopped') -or
+        $Iis.workerCount -gt 1 -or ($Iis.poolState -ceq 'Stopped' -and $Iis.workerCount -ne 0)) {
+        Stop-ClcError Clc.IisStateUnknown 'Wait for stable IIS state and reconcile unexpected workers before explicit recovery.'
+    }
+}
 function Assert-ClcQuiescent {
     param($Context)
     $iis=Get-ClcLiveIisState $Context
-    if ($iis.siteState -cne 'Stopped' -or $iis.poolState -cne 'Stopped' -or $iis.workerCount -ne 0 -or
-        $iis.siteAutoStart -or $iis.poolAutoStart) {
+    if (-not (Test-ClcIisStopped $iis) -or $iis.siteAutoStart -or $iis.poolAutoStart) {
         Stop-ClcError Clc.IisStateUnknown 'Replacement requires a stopped site, stopped pool, zero workers and disabled automatic startup.'
     }
 }
@@ -62,18 +71,29 @@ function Stop-ClcApplication {
     Assert-ClcQuiescent $Context
 }
 
+function Get-ClcUnusedReadinessRecords {
+    param([string] $DiagnosticPrefix)
+    $records=@{startup=$DiagnosticPrefix+'-startup.json';commissioned=$DiagnosticPrefix+'-commissioned.json'}
+    foreach ($path in $records.Values) {
+        if (Test-ClcStorageEntry $path) {
+            Stop-ClcError Clc.ContentDrift "The readiness record '$path' already exists. Preserve it and inspect the attempt."
+        }
+    }
+    return $records
+}
+
 function Start-ClcApplication {
-    param($Context,$Manifest,$Configuration,[string] $DiagnosticPrefix)
+    param($Context,$Manifest,$Configuration,$ReadinessRecords)
     $Context.ignoreLiveWebConfig=$false
     Assert-ClcReplacementSafe $Context
     Invoke-ClcIisChange $Context StartPool
     Invoke-ClcIisChange $Context StartSite
     $null=Wait-ClcIisState $Context Started
-    $null=Wait-ClcApplicationReady $Context $Manifest $Configuration ($DiagnosticPrefix+'-startup.json')
+    $null=Wait-ClcApplicationReady $Context $Manifest $Configuration $ReadinessRecords.startup
     Assert-ClcEffectContext $Context
     $null=Get-ClcTreeInventory $Context.layout.application $Manifest.files -HostContext $Context
     Invoke-ClcIisChange $Context EnableStartup
-    $iis=Wait-ClcApplicationReady $Context $Manifest $Configuration ($DiagnosticPrefix+'-commissioned.json')
+    $iis=Wait-ClcApplicationReady $Context $Manifest $Configuration $ReadinessRecords.commissioned
     if (-not $iis.siteAutoStart -or -not $iis.poolAutoStart -or $iis.siteState -cne 'Started' -or
         $iis.poolState -cne 'Started' -or $iis.workerCount -ne 1) {
         Stop-ClcError Clc.IisStateUnknown 'Could not confirm the commissioned IIS site, pool, worker and automatic-start flags.'
