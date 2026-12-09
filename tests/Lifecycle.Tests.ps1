@@ -920,16 +920,24 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         @{ Handle='a read-sharing directory handle'; Entry='static'; Share='Read'; Recovery='RestoredEmpty'; Blocked=$true },
         @{ Handle='a delete-sharing directory handle'; Entry='static'; Share='ReadWrite,Delete'; Recovery='RestoredEmpty'; Blocked=$false },
         @{ Handle='a delete-sharing file reader'; Entry='Probe.dll'; Share='ReadWrite,Delete'; Recovery='RestoredPrevious'; Blocked=$true },
-        @{ Handle='a metadata-only file handle'; Entry='Probe.dll'; Share=$null; Recovery='RestoredPrevious'; Blocked=$true }
+        @{ Handle='a metadata-only file handle'; Entry='Probe.dll'; Share=$null; Recovery='RestoredPrevious'; Blocked=$true },
+        @{ Handle='a directory reader that blocks publication'; Entry='static'; Share='Read'; Recovery='RestoredPrevious'; Blocked=$true },
+        @{ Handle='a directory reader that permits publication'; Entry='static'; Share='ReadWrite'; Recovery='RestoredPrevious'; Blocked=$false }
     ) {
         $layout=$fixture.layout
         $restorePrevious=$Recovery -ceq 'RestoredPrevious'
+        $candidatePaths=@('static\candidate.bin')
         if ($restorePrevious) {
-            $prior=New-LifecycleRelease $fixture 1
+            $priorPaths=@()
+            if ($Entry -ceq 'static') {
+                $priorPaths=@('static\prior.bin','static\retained.bin')
+                $candidatePaths+='static\retained.bin'
+            }
+            $prior=New-LifecycleRelease $fixture 1 -ExtraPath $priorPaths
             $null=Invoke-ClcIisDeployment @prior
         }
         $previousTree=Get-TestTreeHashes $layout.application
-        $release=New-LifecycleRelease $fixture 2 -ExtraPath 'static\candidate.bin'
+        $release=New-LifecycleRelease $fixture 2 -ExtraPath $candidatePaths
         $fixture.health=$false
         { Invoke-ClcIisDeployment @release } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
         $fixture.health=$true
@@ -961,7 +969,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
                 $fixture.operations.Count | Should -Be 0
             } else {
                 $result=Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'sharing'
-                @([IO.Directory]::GetFileSystemEntries($layout.application)).Count | Should -Be 0
+                (Get-TestTreeHashes $layout.application) | Should -BeExactly $previousTree
             }
         } finally { $reader.Dispose() }
         if ($Blocked) { $result=Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'sharing' }

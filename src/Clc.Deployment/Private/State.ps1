@@ -117,7 +117,7 @@ function Assert-ClcRecordPublication {
         if ($facts.Attributes -band [IO.FileAttributes]::ReadOnly) {
             Stop-ClcError Clc.InsufficientAccess "Clear the Read-only attribute on '$Path' before replacing the deployment record."
         }
-        if (-not $ObserveOnly) { Assert-ClcExistingEntrySharing $Path $facts -Replace }
+        if (-not $ObserveOnly) { Assert-ClcExistingEntrySharing $Path $facts Replace }
     } elseif (Test-ClcStorageEntry $Path) {
         Stop-ClcError Clc.ContentDrift "The deployment record '$Path' already exists. Preserve it and inspect the attempt."
     }

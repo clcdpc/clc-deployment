@@ -117,6 +117,7 @@ function Get-ClcTreeInventory {
         }
         $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $pathFacts=[Collections.Generic.Dictionary[string,Clc.Foundation.PathFacts]]::new([StringComparer]::Ordinal)
+        $pathFacts.Add('application',$rootFacts)
         $actualDirectories=[Collections.Generic.List[string]]::new()
         $queue=[Collections.Generic.Queue[object]]::new(); $queue.Enqueue(@{path=$Root;facts=$rootFacts})
         $files=[Collections.Generic.List[object]]::new(); $total=0L; $count=0
@@ -227,9 +228,14 @@ function Assert-ClcApplicationPublication {
             $path=Get-ClcManagedPath $root $file.path
             if (-not $inheritedFiles.ContainsKey($parent)) {
                 $creators=[Collections.Generic.List[byte[]]]::new()
+                $parentPath=[IO.Path]::GetDirectoryName($path)
                 foreach ($parentDescriptor in $directoryDescriptors[$parent]) {
-                    Assert-ClcCallerAccess ([IO.Path]::GetDirectoryName($path)) 2 'publish application files' $parentDescriptor $accessCache
+                    Assert-ClcCallerAccess $parentPath 2 'publish application files' $parentDescriptor $accessCache
                     $creators.Add([Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$false))
+                }
+                # FileRenameInfo opens the destination directory for Add File.
+                if ($CheckSharing -and -not $projectedLive -and $Live.pathFacts.ContainsKey($parent)) {
+                    Assert-ClcExistingEntrySharing $parentPath $Live.pathFacts[$parent] PublishFiles
                 }
                 $inheritedFiles.Add($parent,$creators)
             }
@@ -238,7 +244,7 @@ function Assert-ClcApplicationPublication {
             if ($null -ne $existing -and -not $projectedLive) {
                 Assert-ClcApplicationFileWritable $path ([IO.File]::GetAttributes($path))
                 Assert-ClcCallerCanDelete $path $existing $parentDescriptor $accessCache
-                if ($CheckSharing) { Assert-ClcExistingEntrySharing $path $Live.pathFacts[$file.path] -Replace }
+                if ($CheckSharing) { Assert-ClcExistingEntrySharing $path $Live.pathFacts[$file.path] Replace }
             }
             $creators=$inheritedFiles[$parent]
             for ($i=0;$i -lt $creators.Count;$i++) {
@@ -258,7 +264,7 @@ function Assert-ClcApplicationPublication {
                 if ($existingFiles.Contains($relative)) { Assert-ClcApplicationFileWritable $path ([IO.File]::GetAttributes($path)) }
                 $parentDescriptor=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($path))
                 Assert-ClcCallerCanDelete $path (Get-ClcSecurityDescriptor $path) $parentDescriptor $accessCache
-                if ($CheckSharing) { Assert-ClcExistingEntrySharing $path $Live.pathFacts[$relative] }
+                if ($CheckSharing) { Assert-ClcExistingEntrySharing $path $Live.pathFacts[$relative] Remove }
             }
         }
     } catch {

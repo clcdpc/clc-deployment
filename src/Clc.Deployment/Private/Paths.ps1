@@ -144,11 +144,16 @@ namespace Clc.Foundation {
             try { return new FileStream(handle, FileAccess.ReadWrite); }
             catch { handle.Dispose(); throw; }
         }
-        public static SafeFileHandle OpenForDelete(string path, bool directory, bool replace) {
-            // Removal is compatible with existing readers that share Delete.
-            var handle = CreateFileW(path, 0x10000, replace ? 0u : 7u, IntPtr.Zero, 3,
+        private static SafeFileHandle OpenForPublication(string path, uint access, uint share, bool directory) {
+            var handle = CreateFileW(path, access, share, IntPtr.Zero, 3,
                 directory ? 0x02200000u : 0x00200000u, IntPtr.Zero);
             if (handle.IsInvalid) { handle.Dispose(); throw Failure(); }
+            return handle;
+        }
+        public static SafeFileHandle OpenForAddFile(string path) => OpenForPublication(path, 2, 7, true);
+        public static SafeFileHandle OpenForDelete(string path, bool directory, bool replace) {
+            // Removal is compatible with existing readers that share Delete.
+            var handle = OpenForPublication(path, 0x10000, replace ? 0u : 7u, directory);
             if (!replace) return handle;
             handle.Dispose();
             // Classic replacement also conflicts with metadata-only handles, which bypass share checks.
@@ -396,15 +401,20 @@ function Get-ClcDirectoryCaseFlags {
 }
 
 function Assert-ClcExistingEntrySharing {
-    param([string] $Path,$Facts,[switch] $Replace)
+    param([string] $Path,$Facts,[ValidateSet('Remove','Replace','PublishFiles')][string] $Operation)
     $directory=[bool]($Facts.Attributes -band [IO.FileAttributes]::Directory)
     try {
-        $handle=[Clc.Foundation.NativePaths]::OpenForDelete($Path,$directory,[bool]$Replace)
+        $handle=if ($Operation -eq 'PublishFiles') { [Clc.Foundation.NativePaths]::OpenForAddFile($Path) }
+            else { [Clc.Foundation.NativePaths]::OpenForDelete($Path,$directory,($Operation -eq 'Replace')) }
         try { $opened=[Clc.Foundation.NativePaths]::Observe($handle) }
         finally { $handle.Dispose() }
     } catch {
-        $operation=if ($Replace) { 'replace' } else { 'remove' }
-        Stop-ClcError Clc.InsufficientAccess "Could not verify that deployment account '$(Get-ClcCallerSid)' can $operation '$Path'. Close conflicting handles and check Delete on the entry or Delete Child on its parent."
+        $detail=if ($Operation -eq 'PublishFiles') {
+            "publish files in '$Path'. Close conflicting handles and check Add File on the directory."
+        } else {
+            "$($Operation.ToLowerInvariant()) '$Path'. Close conflicting handles and check Delete on the entry or Delete Child on its parent."
+        }
+        Stop-ClcError Clc.InsufficientAccess "Could not verify that deployment account '$(Get-ClcCallerSid)' can $detail"
     }
     if ($opened.VolumeId -cne $Facts.VolumeId -or $opened.FileId -cne $Facts.FileId -or
         $opened.CanonicalPath -ine $Path -or $opened.PhysicalPath -ine $Facts.PhysicalPath -or
