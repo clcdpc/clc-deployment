@@ -42,6 +42,13 @@ function Test-ClcIisStopped {
     param($Iis)
     return $Iis.siteState -ceq 'Stopped' -and $Iis.poolState -ceq 'Stopped' -and $Iis.workerCount -eq 0
 }
+function Assert-ClcRecoveryIisState {
+    param($Iis)
+    if ($Iis.siteState -cnotin @('Started','Stopped') -or $Iis.poolState -cnotin @('Started','Stopped') -or
+        $Iis.workerCount -gt 1 -or ($Iis.poolState -ceq 'Stopped' -and $Iis.workerCount -ne 0)) {
+        Stop-ClcError Clc.IisStateUnknown 'Wait for stable IIS state and reconcile unexpected workers before explicit recovery.'
+    }
+}
 function Assert-ClcQuiescent {
     param($Context)
     $iis=Get-ClcLiveIisState $Context

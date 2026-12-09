@@ -83,7 +83,7 @@ namespace Clc.Test {
             Mock Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment {}
         }
         Mock Get-ClcHostLayout -ModuleName Clc.Deployment { $global:ClcTestLifecycle.layout }
-        Mock Assert-ClcInitializationAccess -ModuleName Clc.Deployment {}
+        Mock Assert-ClcInitializationAccess -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['iisConfigDirectory'] } {}
         Mock Open-ClcIis -ModuleName Clc.Deployment { $global:ClcTestLifecycle.manager }
         Mock Get-ClcHostingRuntime -ModuleName Clc.Deployment { 'mock-dotnet' }
         Mock Get-ClcIisResources -ModuleName Clc.Deployment {
@@ -109,7 +109,7 @@ namespace Clc.Test {
                 }
             } $Resources $Plan
         }
-        Mock Assert-ClcIisStorage -ModuleName Clc.Deployment {}
+        Mock Assert-ClcIisStorage -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['iisConfigDirectory'] } {}
         Mock Assert-ClcIisPhysicalIsolation -ModuleName Clc.Deployment {}
         Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment {
             if ($Account -ieq 'example\probe-service') {
@@ -259,12 +259,62 @@ namespace Clc.Test {
         $attemptId=$state.pending.attemptId
         return @{id=$attemptId;root=(Join-Path $Fixture.layout.deployment ('attempt-'+$attemptId))}
     }
+
+    function New-LifecycleIisConfig($Fixture) {
+        $directory=Join-Path $Fixture.parent 'iis-config'
+        $null=[IO.Directory]::CreateDirectory($directory)
+        $config=Join-Path $directory 'applicationHost.config'
+        [IO.File]::WriteAllText($config,'<configuration />')
+        $Fixture.iisConfigDirectory=$directory
+        Mock Join-Path -ModuleName Clc.Deployment -ParameterFilter { $ChildPath -ceq 'System32\inetsrv\config' } {
+            $global:ClcTestLifecycle.iisConfigDirectory
+        }
+        Invoke-TestPrivate Assert-ClcCallerAccess @($config,2,'write fixture IIS configuration')
+        return $config
+    }
+
+    function Start-LifecycleIisFixture($Fixture) {
+        $Fixture.site.State=$Fixture.pool.State='Started'
+        $Fixture.site.ServerAutoStart=$Fixture.pool.AutoStart=$true
+        $Fixture.manager.WorkerProcesses=@(@{AppPoolName=$Fixture.pool.Name})
+        $Fixture.operations.Clear()
+    }
 }
 AfterAll { Remove-Variable ClcTestLifecycle -Scope Global -ErrorAction SilentlyContinue }
 
 Describe 'Host initialization and validation with synthetic IIS observations' {
     BeforeEach { $fixture=New-LifecycleFixture; Set-LifecycleMocks; $initialize=$fixture.init; $identity=$fixture.identity }
     AfterEach { Remove-TestWorkspace $fixture.parent }
+
+    It 'blocks fresh commissioning with read-only IIS configuration and preserves matching initialization' -Tag IisConfigAttributes {
+        $config=New-LifecycleIisConfig $fixture
+        $attributes=[IO.File]::GetAttributes($config)
+        $configHash=(Get-FileHash -LiteralPath $config).Hash
+        $message="*Clear the Read-only attribute on '$config'*"
+        try {
+            [IO.File]::SetAttributes($config,($attributes -bor [IO.FileAttributes]::ReadOnly))
+            $preview=Initialize-ClcDeploymentHost -Operation Preview @initialize
+            $preview.status | Should -BeExactly 'Blocked'
+            $preview.findings[0].code | Should -BeExactly 'Clc.InsufficientAccess'
+            $preview.findings[0].message | Should -BeLike $message
+            { Initialize-ClcDeploymentHost -Operation Initialize @initialize } |
+                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage $message
+            [IO.Directory]::Exists($fixture.layout.root) | Should -BeFalse
+            $fixture.created | Should -BeFalse
+            Should -Invoke Open-ClcIis -ModuleName Clc.Deployment -Times 0 -Exactly
+
+            [IO.File]::SetAttributes($config,$attributes)
+            (Initialize-ClcDeploymentHost -Operation Preview @initialize).status | Should -BeExactly 'Preview'
+            (Initialize-ClcDeploymentHost -Operation Initialize @initialize).status | Should -BeExactly 'InitializedNeedsConfiguration'
+            $records=@($fixture.layout.hostRecord,$fixture.layout.state)
+            $recordHashes=(Get-FileHash -LiteralPath $records).Hash
+            [IO.File]::SetAttributes($config,($attributes -bor [IO.FileAttributes]::ReadOnly))
+            (Initialize-ClcDeploymentHost -Operation Initialize @initialize).status | Should -BeExactly 'AlreadyInitialized'
+            (Get-FileHash -LiteralPath $records).Hash | Should -Be $recordHashes
+            (Get-FileHash -LiteralPath $config).Hash | Should -BeExactly $configHash
+            [IO.File]::GetAttributes($config).HasFlag([IO.FileAttributes]::ReadOnly) | Should -BeTrue
+        } finally { [IO.File]::SetAttributes($config,$attributes) }
+    }
 
     It 'previews the exact scaffold and stopped IIS settings without writing anything' {
         $results=@(Initialize-ClcDeploymentHost -Operation Preview @initialize)
@@ -785,6 +835,72 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
     }
     AfterEach { Remove-TestWorkspace $fixture.parent }
 
+    It 'requires writable IIS configuration for Validate, deployment and recovery' -Tag IisConfigAttributes {
+        $config=New-LifecycleIisConfig $fixture
+        $null=New-Item -ItemType HardLink -Path (Join-Path $fixture.iisConfigDirectory 'config-link') -Target $config
+        Set-Content -LiteralPath $config -Stream 'fixture' -Value 'IIS system stream'
+        $attributes=[IO.File]::GetAttributes($config)
+        $configHash=(Get-FileHash -LiteralPath $config).Hash
+        $message="*Clear the Read-only attribute on '$config'*"
+        $layout=$fixture.layout
+        $deploy=New-LifecycleRelease $fixture 1
+        $stateHash=(Get-FileHash -LiteralPath $layout.state).Hash
+        try {
+            [IO.File]::SetAttributes($config,($attributes -bor [IO.FileAttributes]::ReadOnly))
+            $writeError=try { [IO.File]::Open($config,'Open','Write','None').Dispose() }
+                catch { $_.Exception.GetBaseException() }
+            $writeError | Should -BeOfType ([UnauthorizedAccessException])
+            $validation=Test-ClcDeploymentHost @identity
+            $validation.status | Should -BeExactly 'InvalidConfiguration'
+            $validation.findings[0].code | Should -BeExactly 'Clc.InsufficientAccess'
+            $validation.findings[0].message | Should -BeLike $message
+            { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage $message
+            (Get-FileHash -LiteralPath $layout.state).Hash | Should -BeExactly $stateHash
+            @(Get-ChildItem -LiteralPath $layout.deployment -Directory -Filter 'attempt-*').Count | Should -Be 0
+            $fixture.operations.Count | Should -Be 0
+
+            [IO.File]::SetAttributes($config,$attributes)
+            (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForFirstDeployment'
+            $fixture.health=$false
+            { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+            $fixture.health=$true
+            Start-LifecycleIisFixture $fixture
+            $attempt=Get-UnresolvedAttempt $fixture
+            $journal=Join-Path $attempt.root 'attempt.json'
+            $records=@($layout.state,$journal)
+            $hashes=(Get-FileHash -LiteralPath $records).Hash
+            $tree=Get-TestTreeHashes $layout.application
+            [IO.File]::SetAttributes($config,($attributes -bor [IO.FileAttributes]::ReadOnly))
+            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'readonly' } |
+                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage $message
+            (Get-FileHash -LiteralPath $records).Hash | Should -Be $hashes
+            $fixture.operations.Count | Should -Be 0
+
+            [IO.File]::SetAttributes($config,$attributes)
+            $fixture.markConfigAtPreparation=$true
+            $fixture.iisConfig=$config
+            Mock Assert-ClcReplacementCapacity -ModuleName Clc.Deployment -ParameterFilter {
+                $Recovery -and $global:ClcTestLifecycle.markConfigAtPreparation
+            } {
+                $file=$global:ClcTestLifecycle.iisConfig
+                [IO.File]::SetAttributes($file,([IO.File]::GetAttributes($file) -bor [IO.FileAttributes]::ReadOnly))
+            }
+            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'readonly' } |
+                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage $message
+            $fixture.operations.Count | Should -Be 0
+            (Get-FileHash -LiteralPath $layout.state).Hash | Should -BeExactly $hashes[0]
+            (Get-TestTreeHashes $layout.application) | Should -BeExactly $tree
+            [IO.File]::Exists((Join-Path $attempt.root 'before-recovery.json')) | Should -BeFalse
+
+            $fixture.markConfigAtPreparation=$false
+            [IO.File]::SetAttributes($config,$attributes)
+            (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'corrected').status | Should -BeExactly 'RestoredEmpty'
+            (Invoke-ClcIisDeployment @deploy).status | Should -BeExactly 'Deployed'
+            (Get-FileHash -LiteralPath $config).Hash | Should -BeExactly $configHash
+            (Get-Content -LiteralPath $config -Stream 'fixture') | Should -BeExactly 'IIS system stream'
+        } finally { [IO.File]::SetAttributes($config,$attributes) }
+    }
+
     It 'publishes state with Delete supplied by <Grant>' -Tag ClosureRecords -ForEach @(
         @{Grant='the record';ParentMask='0x1f01bf';StateMask='FRSD'},
         @{Grant='its parent';ParentMask='FA';StateMask='FR'}
@@ -914,15 +1030,24 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Invoke-ClcIisDeployment @deploy).status | Should -Be 'Deployed'
     }
 
-    It 'honors <Handle> when recovering to <Recovery>' -Tag ApplicationSharing -ForEach @(
-        @{ Handle='a read-sharing file reader'; Entry='static\candidate.bin'; Share='Read'; Recovery='RestoredEmpty'; Blocked=$true },
-        @{ Handle='a delete-sharing file reader'; Entry='static\candidate.bin'; Share='ReadWrite,Delete'; Recovery='RestoredEmpty'; Blocked=$false },
-        @{ Handle='a read-sharing directory handle'; Entry='static'; Share='Read'; Recovery='RestoredEmpty'; Blocked=$true },
-        @{ Handle='a delete-sharing directory handle'; Entry='static'; Share='ReadWrite,Delete'; Recovery='RestoredEmpty'; Blocked=$false },
-        @{ Handle='a delete-sharing file reader'; Entry='Probe.dll'; Share='ReadWrite,Delete'; Recovery='RestoredPrevious'; Blocked=$true },
-        @{ Handle='a metadata-only file handle'; Entry='Probe.dll'; Share=$null; Recovery='RestoredPrevious'; Blocked=$true },
-        @{ Handle='a directory reader that blocks publication'; Entry='static'; Share='Read'; Recovery='RestoredPrevious'; Blocked=$true },
-        @{ Handle='a directory reader that permits publication'; Entry='static'; Share='ReadWrite'; Recovery='RestoredPrevious'; Blocked=$false }
+    It 'honors <Handle> when recovering to <Recovery> from <SiteState>' -Tag ApplicationSharing -ForEach @(
+        foreach ($case in @(
+            @{ Handle='a read-sharing file reader'; Entry='static\candidate.bin'; Share='Read'; Recovery='RestoredEmpty'; Blocked=$true; Running=$true },
+            @{ Handle='a delete-sharing file reader'; Entry='static\candidate.bin'; Share='ReadWrite,Delete'; Recovery='RestoredEmpty'; Blocked=$false; Running=$true },
+            @{ Handle='a read-sharing directory handle'; Entry='static'; Share='Read'; Recovery='RestoredEmpty'; Blocked=$true },
+            @{ Handle='a delete-sharing directory handle'; Entry='static'; Share='ReadWrite,Delete'; Recovery='RestoredEmpty'; Blocked=$false },
+            @{ Handle='a delete-sharing file reader'; Entry='Probe.dll'; Share='ReadWrite,Delete'; Recovery='RestoredPrevious'; Blocked=$true; Running=$true },
+            @{ Handle='a metadata-only file handle'; Entry='Probe.dll'; Share=$null; Recovery='RestoredPrevious'; Blocked=$true; Running=$true },
+            @{ Handle='a directory reader that blocks publication'; Entry='static'; Share='Read'; Recovery='RestoredPrevious'; Blocked=$true; Running=$true },
+            @{ Handle='a directory reader that permits publication'; Entry='static'; Share='ReadWrite'; Recovery='RestoredPrevious'; Blocked=$false }
+        )) {
+            $case.SiteState='Stopped'
+            $case.WorkerReader=$false
+            $case.Clone()
+            if ($case['Running']) { $case.SiteState='Started'; $case }
+        }
+        @{ Handle='a reader released by IIS shutdown'; Entry='Probe.dll'; Share='Read'; Recovery='RestoredPrevious';
+            Blocked=$false; SiteState='Started'; WorkerReader=$true }
     ) {
         $layout=$fixture.layout
         $restorePrevious=$Recovery -ceq 'RestoredPrevious'
@@ -948,14 +1073,26 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $attempt=Get-UnresolvedAttempt $fixture
         $marker=Join-Path $attempt.root 'before-recovery.json'
         $journal=Join-Path $attempt.root 'attempt.json'
+        $original=[IO.File]::ReadAllText($journal)
         (Invoke-TestPrivate Read-ClcLocalRecord @($journal,'attempt')).backupVerified | Should -BeTrue
         $manifest=Get-Content -LiteralPath (Join-Path $attempt.root 'manifest.json') -Raw | ConvertFrom-Json -AsHashtable
         $failedTree=Get-TestTreeHashes $layout.application
         $stateHash=(Get-FileHash -LiteralPath $layout.state).Hash
+        if ($SiteState -ceq 'Started') { Start-LifecycleIisFixture $fixture }
         $path=Join-Path $layout.application $Entry
         $reader=if (-not $Share) { [Clc.Foundation.NativePaths]::Open($path) }
             elseif ([IO.Directory]::Exists($path)) { [Clc.Test.LifecycleDirectory]::OpenForListing($path,$Share) }
             else { [IO.File]::Open($path,'Open','Read',$Share) }
+        if ($WorkerReader) {
+            $fixture.workerReader=$reader
+            Mock Invoke-ClcIisChange -ModuleName Clc.Deployment -ParameterFilter { $Operation -ceq 'StopPool' } {
+                $f=$global:ClcTestLifecycle
+                $f.operations.Add($Operation)
+                $f.workerReader.Dispose()
+                $f.pool.State='Stopped'
+                $f.manager.WorkerProcesses=@()
+            }
+        }
         try {
             $inventory=Invoke-TestPrivate Get-ClcTreeInventory @($layout.application,$manifest.files)
             $inventory.files.Count | Should -Be $manifest.files.Count
@@ -963,10 +1100,19 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
                 { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'sharing' } |
                     Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*'$path'*Close conflicting handles*"
                 [IO.File]::Exists($marker) | Should -BeFalse
-                (Invoke-TestPrivate Read-ClcLocalRecord @($journal,'attempt')).phase | Should -BeExactly 'PreparingRecovery'
+                $prep=Invoke-TestPrivate Read-ClcLocalRecord @($journal,'attempt')
+                $prep.phase | Should -BeExactly 'PreparingRecovery'
+                ($prep.deployment | ConvertTo-Json -Compress -Depth 16) | Should -BeExactly $original
                 (Get-FileHash -LiteralPath $layout.state).Hash | Should -BeExactly $stateHash
                 (Get-TestTreeHashes $layout.application) | Should -BeExactly $failedTree
-                $fixture.operations.Count | Should -Be 0
+                if ($SiteState -ceq 'Started') {
+                    ($fixture.operations -join ',') | Should -BeExactly 'DisableStartup,StopSite,StopPool'
+                    $fixture.site.State | Should -BeExactly 'Stopped'
+                    $fixture.pool.State | Should -BeExactly 'Stopped'
+                    $fixture.manager.WorkerProcesses.Count | Should -Be 0
+                    $fixture.site.ServerAutoStart | Should -BeFalse
+                    $fixture.pool.AutoStart | Should -BeFalse
+                } else { $fixture.operations.Count | Should -Be 0 }
             } else {
                 $result=Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'sharing'
                 (Get-TestTreeHashes $layout.application) | Should -BeExactly $previousTree
@@ -975,6 +1121,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         if ($Blocked) { $result=Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'sharing' }
         $result.attemptId | Should -BeExactly $attempt.id
         $result.status | Should -BeExactly $Recovery
+        if ($SiteState -ceq 'Started') { @($fixture.operations | Where-Object { $_ -ceq 'StopPool' }).Count | Should -Be 1 }
+        [IO.File]::ReadAllText($marker) | Should -BeExactly $original
         (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
         (Get-TestTreeHashes $layout.application) | Should -BeExactly $previousTree
         if ($restorePrevious) {
@@ -2436,7 +2584,10 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $fixture.pool | Add-Member ScriptMethod GetCollection { @() }
             $fixture.manager | Add-Member ScriptMethod GetWebConfiguration {
                 $f=$global:ClcTestLifecycle
-                if ($f.rejectLiveWebConfig -and -not $f.operations.Contains('StopPool')) { throw 'IIS cannot load the failed release configuration.' }
+                $path=Join-Path $f.layout.application 'web.config'
+                if ($f.rejectLiveWebConfig -and -not [IO.File]::ReadAllText($path).Contains('shutdownTimeLimit="60"')) {
+                    throw 'IIS cannot load the failed release configuration.'
+                }
                 $this
             }
             Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { @{} }
@@ -2589,21 +2740,97 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
         }
 
-        It 'keeps a committed recovery pending after the first <Effect> mutation' -ForEach @(
-            @{Effect='IIS'},@{Effect='file'}
+        It 'keeps shutdown preparation retryable after <Fault>' -ForEach @(
+            @{Fault='flush';Code='Clc.RecoveryIntentUnconfirmed';Operations=''},
+            @{Fault='StopSite';Code='Clc.OperationFailed';Operations='DisableStartup,StopSite'},
+            @{Fault='StopPool';Code='Clc.OperationFailed';Operations='DisableStartup,StopSite,StopPool'},
+            @{Fault='timeout';Code='Clc.IisStateUnknown';Operations='DisableStartup,StopSite,StopPool'},
+            @{Fault='readiness record drift';Code='Clc.ContentDrift';Operations='DisableStartup,StopSite,StopPool'}
         ) {
-            if ($Effect -eq 'IIS') {
-                Mock Invoke-ClcIisChange -ModuleName Clc.Deployment -ParameterFilter { $Operation -ceq 'StopSite' } { throw 'Injected stop failure' }
-            } else {
-                Mock Assert-ClcPayloadUnchanged -ModuleName Clc.Deployment -ParameterFilter { $Path -like '*\Probe.runtimeconfig.json' } { throw 'Injected replacement failure' }
+            Start-LifecycleIisFixture $fixture
+            $fixture.shutdownFault=$Fault
+            $fixture.obstruction=Join-Path $failed.root 'recovery-readiness-commissioned.json'
+            Mock Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment -ParameterFilter {
+                $Path -ceq $global:ClcTestLifecycle.journal -and
+                    (Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json).helper.status -ceq 'Exited'
+            } {
+                $f=$global:ClcTestLifecycle
+                $f.flushedBeforeShutdown=$f.operations.Count -eq 0
+                if ($f.shutdownFault -ceq 'flush') { throw 'Injected preparation flush failure' }
             }
+            Mock Invoke-ClcIisChange -ModuleName Clc.Deployment -ParameterFilter {
+                $Operation -ceq $global:ClcTestLifecycle.shutdownFault -or
+                    ($Operation -ceq 'StopPool' -and $global:ClcTestLifecycle.shutdownFault -ceq 'readiness record drift')
+            } {
+                $f=$global:ClcTestLifecycle
+                $f.operations.Add($Operation)
+                if ($f.shutdownFault -cne 'readiness record drift') { throw 'Injected shutdown interruption' }
+                $f.pool.State='Stopped'
+                $f.manager.WorkerProcesses=@()
+                [IO.File]::WriteAllText($f.obstruction,'retained evidence')
+            }
+            Mock Wait-ClcIisState -ModuleName Clc.Deployment -ParameterFilter {
+                $State -ceq 'Stopped' -and $global:ClcTestLifecycle.shutdownFault -ceq 'timeout'
+            } {
+                $f=$global:ClcTestLifecycle
+                $f.pool.State='Stopping'
+                $f.manager.WorkerProcesses=@(@{AppPoolName=$f.pool.Name})
+                & (Get-Module Clc.Deployment) { Stop-ClcError Clc.IisStateUnknown 'Injected worker drain timeout.' }
+            }
+            Mock Write-ClcLocalBytes -ModuleName Clc.Deployment -ParameterFilter {
+                $f=$global:ClcTestLifecycle
+                $f.shutdownFault -ceq 'StopSite' -and $Path -ceq $f.journal -and
+                    (ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($Bytes))).errorCode
+            } { throw 'Interrupted diagnostic write' }
+
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId "$Code*"
+            $fixture.flushedBeforeShutdown | Should -BeTrue
+            ($fixture.operations -join ',') | Should -BeExactly $Operations
+            [IO.File]::Exists($commitment) | Should -BeFalse
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+            $prep=Invoke-TestPrivate Read-ClcLocalRecord @($fixture.journal,'attempt')
+            $prep.phase | Should -BeExactly 'PreparingRecovery'
+            $prep.helper.status | Should -BeExactly 'Exited'
+            ($prep.deployment | ConvertTo-Json -Compress -Depth 16) | Should -BeExactly $original
+            $fixture.site.ServerAutoStart | Should -Be ($Fault -ceq 'flush')
+            $fixture.pool.AutoStart | Should -Be ($Fault -ceq 'flush')
+            if ($Fault -ceq 'StopSite') {
+                $fixture.site.State | Should -BeExactly 'Started'
+                $fixture.pool.State | Should -BeExactly 'Started'
+                $prep.errorCode | Should -BeNullOrEmpty
+            }
+            if ($Fault -ceq 'StopPool') {
+                $fixture.site.State | Should -BeExactly 'Stopped'
+                $fixture.pool.State | Should -BeExactly 'Started'
+            }
+            if ($Fault -ceq 'readiness record drift') {
+                $fixture.site.State | Should -BeExactly 'Stopped'
+                $fixture.pool.State | Should -BeExactly 'Stopped'
+                [IO.File]::ReadAllText($fixture.obstruction) | Should -BeExactly 'retained evidence'
+                [IO.File]::Delete($fixture.obstruction)
+            }
+
+            $fixture.shutdownFault=''
+            $fixture.operations.Clear()
+            if ($Fault -ceq 'timeout') {
+                { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.IisStateUnknown*'
+                $fixture.operations.Count | Should -Be 0
+                [IO.File]::Exists($commitment) | Should -BeFalse
+                $fixture.pool.State='Started'
+            }
+            (Restore-ClcIisDeployment @restore).status | Should -BeExactly 'RestoredPrevious'
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
+            (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+        }
+
+        It 'keeps a committed recovery pending after application replacement fails' {
+            Mock Assert-ClcPayloadUnchanged -ModuleName Clc.Deployment -ParameterFilter { $Path -like '*\Probe.runtimeconfig.json' } { throw 'Injected replacement failure' }
             { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.OperationFailed*'
             (Get-Content -Raw -LiteralPath $commitment) | Should -BeExactly $original
             (Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json).phase | Should -BeExactly 'Recovering'
             $fixture.operations | Should -Contain 'DisableStartup'
-            if ($Effect -eq 'file') {
-                [IO.File]::ReadAllText((Join-Path $fixture.layout.application 'Probe.dll')) | Should -BeExactly 'synthetic release 1'
-            }
+            [IO.File]::ReadAllText((Join-Path $fixture.layout.application 'Probe.dll')) | Should -BeExactly 'synthetic release 1'
             (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
             $fixture.operations.Clear()
             { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'
@@ -2629,7 +2856,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $fixture.operations.Count | Should -Be 0
         }
 
-        It 'preserves the published marker and blocks IIS changes and retry when the volume flush fails' {
+        It 'preserves the published marker and blocks restoration and retry when its flush fails after shutdown' {
+            Start-LifecycleIisFixture $fixture
             $fixture.markerAtFlush=$false
             Mock Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment -ParameterFilter { $Path -like '*\before-recovery.json' } {
                 $global:ClcTestLifecycle.markerAtFlush=[IO.File]::Exists($Path)
@@ -2644,9 +2872,12 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
             { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'
+            # Simulate a lost rename after the unconfirmed flush while the journal remains readable.
+            [IO.File]::Delete($commitment)
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'
             Should -Invoke Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter { $Path -like '*\before-recovery.json' }
             $fixture.launches | Should -Be 1
-            $fixture.operations.Count | Should -Be 0
+            ($fixture.operations -join ',') | Should -BeExactly 'DisableStartup,StopSite,StopPool'
         }
 
         It 'admits the next request from durable evidence after interruption <Side> <Point>' -ForEach @(
@@ -2664,6 +2895,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
                 { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.ConfigurationInvalid*'
                 $fixture.fault=''
             }
+            $shutdownAtCommit=$Point -in @('Commit','Recovering')
+            if ($shutdownAtCommit) { Start-LifecycleIisFixture $fixture }
             $fixture.point=$Point
             $fixture.publish=$Side -eq 'after'
             $fixture.frozen=$false
@@ -2691,7 +2924,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             }
             { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.*'
             $fixture.frozen | Should -BeTrue
-            $fixture.operations.Count | Should -Be 0
+            $expectedOperations=if ($shutdownAtCommit) { 'DisableStartup,StopSite,StopPool' } else { '' }
+            ($fixture.operations -join ',') | Should -BeExactly $expectedOperations
             (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
             $journal=Get-Content -Raw -LiteralPath $fixture.journal | ConvertFrom-Json
@@ -2706,6 +2940,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             if ($Point -eq 'Archive') { @(Get-ChildItem $failed.root -Filter 'prep-*.json').Count | Should -Be ([int]$fixture.publish) }
             $fixture.point=''
             $fixture.fault=''
+            $fixture.operations.Clear()
             $launches=$fixture.launches
             if ($durable -eq 'Committed') {
                 { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'

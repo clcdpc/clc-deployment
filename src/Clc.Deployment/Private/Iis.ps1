@@ -65,12 +65,17 @@ function Assert-ClcIisStorage {
     param([switch] $Write)
     $directory=Join-Path ([Clc.Foundation.NativePaths]::WindowsDirectory()) 'System32\inetsrv\config'
     $config=Join-Path $directory 'applicationHost.config'
-    Assert-ClcStoragePath $config -Policy TrustedSystemDependency -Resource 'Native IIS configuration'
+    $facts=Assert-ClcStoragePath $config -Policy TrustedSystemDependency -Resource 'Native IIS configuration' -PassThru
     $redirection=Join-Path $directory 'redirection.config'
     if (Test-ClcStorageEntry $redirection) {
         Assert-ClcStoragePath $redirection -Policy TrustedSystemDependency -Resource 'Native IIS configuration redirection'
     }
-    if ($Write) { Assert-ClcCallerAccess $config 2 'write local IIS configuration' }
+    if ($Write) {
+        if ($facts.Attributes -band [IO.FileAttributes]::ReadOnly) {
+            Stop-ClcError Clc.InsufficientAccess "Clear the Read-only attribute on '$config' before writing local IIS configuration."
+        }
+        Assert-ClcCallerAccess $config 2 'write local IIS configuration'
+    }
 }
 
 function Open-ClcIis {

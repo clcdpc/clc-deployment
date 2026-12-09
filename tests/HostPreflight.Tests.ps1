@@ -44,7 +44,7 @@ Describe 'Sanitized host preflight findings' {
         @{ AclFailure=$true; Code='Clc.HostPreflightFailed'; Message='*verify whether deployment account*create the application namespace*ProgramData*' }
         @{ AclFailure=$false; Code='Clc.InsufficientAccess'; Message='*deployment account*write local IIS configuration*applicationHost.config*' }
     ) {
-        Mock Assert-ClcStoragePath -ModuleName Clc.Deployment {}
+        Mock Assert-ClcStoragePath -ModuleName Clc.Deployment { if ($PassThru) { @{Attributes=0} } }
         Mock Test-ClcStorageEntry -ModuleName Clc.Deployment { $false }
         Mock Get-ClcSecurityDescriptor -ModuleName Clc.Deployment {
             if ($AclFailure) { throw [IO.IOException]::new('private ACL sentinel') }
