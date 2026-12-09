@@ -1828,7 +1828,9 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $check=Test-ClcDeploymentHost @identity
             $check.findings[0].code | Should -BeExactly 'Clc.InsufficientAccess'
             $check.findings[0].message | Should -BeLike '*read and hash*web.config*'
-            { Invoke-ClcIisDeployment @release } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*read and hash*web.config*'
+            { Invoke-ClcIisDeployment @release } |
+                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*read and hash the application file*'
+            (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
             $fixture.operations.Count | Should -Be 0
         } finally {
             Set-LifecycleDacl $root "(A;OICI;FA;;;$sid)"

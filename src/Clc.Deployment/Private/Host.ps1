@@ -195,7 +195,6 @@ function Assert-ClcPersistentStorage {
     Assert-ClcSafeDescendants $Layout.keys
 }
 
-
 function Read-ClcConfigurationFile {
     param($Layout,[Collections.Generic.List[IDisposable]] $Handles)
     try { return Read-ClcHeldFile $Layout.config $Handles 4194304 -NoCapture }
