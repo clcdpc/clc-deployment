@@ -269,6 +269,37 @@ namespace Clc.Test {
         return $rule
     }
 
+    function Test-LifecycleReadOnlyValidation($Fixture) {
+        $layout=$Fixture.layout
+        $snapshot={
+            foreach ($item in @(Get-Item -LiteralPath $layout.root)+@(Get-ChildItem -LiteralPath $layout.root -Recurse -Force | Sort-Object FullName)) {
+                $hash=if (-not $item.PSIsContainer) { (Get-FileHash -LiteralPath $item.FullName).Hash }
+                "$($item.FullName)|$($item.Attributes)|$((Get-Acl -LiteralPath $item.FullName).Sddl)|$hash"
+            }
+            $Fixture.site.State; $Fixture.pool.State; $Fixture.site.ServerAutoStart; $Fixture.pool.AutoStart
+            $Fixture.manager.WorkerProcesses.Count; $Fixture.operations.Count
+        }
+        $lockReader=if ([IO.File]::Exists($layout.lock)) { [IO.File]::Open($layout.lock,'Open','Read','Read') }
+        $watcher=[IO.FileSystemWatcher]::new($layout.root)
+        $watcher.IncludeSubdirectories=$true
+        $eventId=[guid]::NewGuid().ToString()
+        try {
+            $null=Register-ObjectEvent $watcher Created -SourceIdentifier $eventId
+            $watcher.EnableRaisingEvents=$true
+            $before=@(& $snapshot)
+            $identity=$Fixture.identity
+            $result=Test-ClcDeploymentHost @identity
+            @(& $snapshot) | Should -Be $before
+            Get-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+            return $result
+        } finally {
+            Unregister-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue
+            Remove-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue
+            $watcher.Dispose()
+            if ($lockReader) { $lockReader.Dispose() }
+        }
+    }
+
     function Get-LifecycleState($Fixture) {
         Get-Content -LiteralPath $Fixture.layout.state -Raw | ConvertFrom-Json -AsHashtable
     }
@@ -1327,6 +1358,9 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $reader=if ($Kind -eq 'image') { [Clc.Test.MappedFixture]::Open($path,'Image') } else { [IO.File]::Open($path,'Open','Read','Read') }
         $fixture.workerReader=$reader
         try {
+            if ($SiteState -ceq 'Started' -and $Kind -ceq 'reader') {
+                (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForDeployment'
+            }
             if ($SiteState -ceq 'Stopped') {
                 { Invoke-ClcIisDeployment @next } |
                     Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*'$path'*Close conflicting handles*"
@@ -1636,6 +1670,104 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
         [IO.File]::Exists($marker) | Should -BeTrue
         (Get-TestTreeHashes $root) | Should -BeExactly $previous
+    }
+
+    It 'checks an installed nested file before <State> deployment and accepts <Correction>' -Tag MandatoryPublication -ForEach @(
+        @{State='Started';Correction='clearing Read-only'},
+        @{State='Stopped';Correction='file Delete'},
+        @{State='Started';Correction='parent Delete Child'}
+    ) {
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath @('static/keep.txt','static/nested/old.bin','static/nested/stay.bin')
+        $null=Invoke-ClcIisDeployment @first
+        $next=New-LifecycleRelease $fixture 2 -ExtraPath @('static/keep.txt','static/nested/stay.bin')
+        $parent=Join-Path $fixture.layout.application 'static/nested'
+        $file=Join-Path $parent 'old.bin'
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        if ($State -ceq 'Stopped') {
+            $fixture.site.State=$fixture.pool.State='Stopped'
+            $fixture.manager.WorkerProcesses=@()
+        }
+        $original=[IO.File]::GetAttributes($parent)
+        try {
+            # The next release keeps this directory even though it removes old.bin.
+            [IO.File]::SetAttributes($parent,$original -bor [IO.FileAttributes]::ReadOnly)
+            if ($Correction -ceq 'clearing Read-only') {
+                [IO.File]::SetAttributes($file,[IO.FileAttributes]::ReadOnly)
+            } else {
+                Set-LifecycleDacl $parent "(D;;0x40;;;$sid)(A;OICI;FA;;;$sid)"
+                Set-LifecycleDacl $file "(D;;0x10002;;;$sid)(A;;FA;;;$sid)"
+            }
+            $stateHash=(Get-FileHash $fixture.layout.state).Hash
+            $attempts=@([IO.Directory]::GetDirectories($fixture.layout.deployment,'attempt-*'))
+            $check=Test-LifecycleReadOnlyValidation $fixture
+            $check.ready | Should -BeFalse
+            $check.findings[0].code | Should -BeExactly 'Clc.InsufficientAccess'
+            $check.findings[0].message | Should -BeLike "*'$file'*"
+            { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*'$file'*"
+            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+            @([IO.Directory]::GetDirectories($fixture.layout.deployment,'attempt-*')) | Should -Be $attempts
+            switch ($Correction) {
+                'clearing Read-only' { [IO.File]::SetAttributes($file,[IO.FileAttributes]::Normal) }
+                'file Delete' { Set-LifecycleDacl $file "(D;;0x2;;;$sid)(A;;FA;;;$sid)" }
+                'parent Delete Child' { Set-LifecycleDacl $parent "(A;;0x40;;;AU)(A;OICI;0x1f01bf;;;$sid)" }
+            }
+            (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForDeployment'
+            (Invoke-ClcIisDeployment @next).status | Should -BeExactly 'Deployed'
+            [IO.File]::Exists($file) | Should -BeFalse
+        } finally {
+            [IO.File]::SetAttributes($parent,$original)
+            Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)"
+        }
+    }
+
+    It 'observes <Entry> with <Share> sharing before deployment' -Tag MandatoryPublication -ForEach @(
+        @{Entry='Application';Share='Read';Blocked=$true},
+        @{Entry='Application';Share='ReadWrite';Blocked=$false},
+        @{Entry='web.config';Share='ReadWrite,Delete';Blocked=$true},
+        @{Entry='state.json';Share='ReadWrite,Delete';Blocked=$true},
+        @{Entry='Deployment';Share='Read';Blocked=$true},
+        @{Entry='Deployment';Share='ReadWrite';Blocked=$false},
+        @{Entry='old.bin';Share='Read';Blocked=$true},
+        @{Entry='old.bin';Share='Read,Delete';Blocked=$false}
+    ) {
+        $layout=$fixture.layout
+        if ($Entry -cne 'Application') {
+            $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/old.bin'
+            $null=Invoke-ClcIisDeployment @first
+            if ($Entry -cnotin @('state.json','Deployment')) {
+                $fixture.site.State=$fixture.pool.State='Stopped'
+                $fixture.manager.WorkerProcesses=@()
+            }
+        }
+        $next=New-LifecycleRelease $fixture 2
+        $path=switch ($Entry) {
+            Application { $layout.application }
+            Deployment { $layout.deployment }
+            'state.json' { $layout.state }
+            'web.config' { Join-Path $layout.application $Entry }
+            'old.bin' { Join-Path $layout.application 'static/old.bin' }
+        }
+        $reader=if ([IO.Directory]::Exists($path)) { [Clc.Test.LifecycleDirectory]::OpenForListing($path,$Share) }
+            else { [IO.File]::Open($path,'Open','Read',$Share) }
+        try {
+            $check=Test-LifecycleReadOnlyValidation $fixture
+            $check.ready | Should -Be (-not $Blocked)
+            if ($Blocked) {
+                $check.findings[0].code | Should -BeExactly 'Clc.InsufficientAccess'
+                $check.findings[0].message | Should -BeLike "*'$path'*"
+                { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.InsufficientAccess*'
+            } else {
+                if ($Entry -ceq 'old.bin') {
+                    $retain=New-LifecycleRelease $fixture 2 -ExtraPath 'static/old.bin'
+                    { Invoke-ClcIisDeployment @retain } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*replace '$path'*"
+                }
+                (Invoke-ClcIisDeployment @next).status | Should -BeExactly 'Deployed'
+            }
+        } finally { $reader.Dispose() }
+        if ($Blocked) {
+            (Test-LifecycleReadOnlyValidation $fixture).ready | Should -BeTrue
+            (Invoke-ClcIisDeployment @next).status | Should -BeExactly 'Deployed'
+        }
     }
 
     It 'requires Add File on Application for <Ready> without changing the validated host' -Tag RootPublication -ForEach @(

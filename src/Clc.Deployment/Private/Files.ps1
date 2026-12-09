@@ -173,7 +173,7 @@ function Assert-ClcApplicationEntryWritable {
 
 function Assert-ClcApplicationPublication {
     param($Context,$Live,[object[]] $Files,[switch] $CheckRollback,[switch] $Restoring,[string[]] $RetiringDirectories=@(),
-        [switch] $CheckSharing)
+        [switch] $CheckSharing,[switch] $KeepUnspecifiedDirectories)
     # Candidate removals are checked while projecting publication of the candidate.
     $projectedLive=$PSBoundParameters.ContainsKey('RetiringDirectories')
     $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -257,7 +257,9 @@ function Assert-ClcApplicationPublication {
             }
         }
         if (-not $projectedLive) {
-            $removedDirectories=@($Live.directories | Where-Object { -not $directoryDescriptors.ContainsKey($_) })
+            $removedDirectories=@(if (-not $KeepUnspecifiedDirectories) {
+                $Live.directories | Where-Object { -not $directoryDescriptors.ContainsKey($_) }
+            })
             foreach ($relative in @($existingFiles)+$removedDirectories) {
                 Assert-ClcDeadline $clock
                 $path=Get-ClcManagedPath $root $relative
