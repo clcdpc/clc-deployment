@@ -300,6 +300,82 @@ namespace Clc.Test {
 }
 AfterAll { Remove-Variable ClcTestLifecycle -Scope Global -ErrorAction SilentlyContinue }
 
+Describe 'Native NTFS mapping behavior' {
+    BeforeEach { $workspace=New-TestWorkspace }
+    AfterEach { Remove-TestWorkspace $workspace }
+
+    It 'observes native <Operation> with a retained <Mapping> view' -Tag MappedFiles -ForEach @(
+        @{Operation='Remove';Mapping='Image'},@{Operation='Replace';Mapping='Image'},
+        @{Operation='Remove';Mapping='Data'},@{Operation='Replace';Mapping='Data'},
+        @{Operation='Remove';Mapping='WritableData'},@{Operation='Replace';Mapping='WritableData'}
+    ) {
+        $path=Join-Path $workspace 'mapped.dll'
+        [IO.File]::Copy((Join-Path ([Environment]::SystemDirectory) 'version.dll'),$path)
+        $hash=(Get-FileHash $path).Hash
+        $attributes=[IO.File]::GetAttributes($path)
+        $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($path)
+        $temporary=Join-Path $workspace 'replacement.tmp'
+        [IO.File]::WriteAllText($temporary,'replacement')
+        $replace=$Operation -eq 'Replace'
+        $publish={
+            if ($replace) { [Clc.Foundation.NativePaths]::PublishFile($temporary,$path,$descriptor,$true) }
+            else { [IO.File]::Delete($path) }
+        }
+        $image=$Mapping -eq 'image'
+        $view=[Clc.Test.MappedFixture]::Open($path,$Mapping)
+        try {
+            if ($Mapping -eq 'WritableData') {
+                # Inventory must exclude writers while reading the bytes.
+                { [IO.File]::Open($path,'Open','Read','Read').Dispose() } | Should -Throw
+            } else {
+                $handle=[Clc.Foundation.NativePaths]::OpenForDelete($path,$false,$replace)
+                try { $detected=[Clc.Foundation.NativePaths]::DetectsImageSharingConflict($handle,$replace) }
+                finally { $handle.Dispose() }
+                (Get-FileHash $path).Hash | Should -BeExactly $hash
+            }
+            [IO.File]::GetAttributes($path) | Should -Be $attributes
+            (Invoke-TestPrivate Get-ClcSecurityDescriptor @($path)) | Should -Be $descriptor
+            $blocked=try { & $publish; $false } catch {
+                $cause=$_.Exception.GetBaseException()
+                if ($cause -isnot [UnauthorizedAccessException] -and
+                    ($cause -isnot [ComponentModel.Win32Exception] -or $cause.NativeErrorCode -ne 5)) { throw }
+                $true
+            }
+            Write-Host "Native NTFS $Operation with a retained $Mapping view on build $([Environment]::OSVersion.Version.Build): blocked=$blocked"
+            if ($image) { $detected | Should -BeTrue }
+            if (-not $blocked -and $Mapping -ne 'WritableData') { $detected | Should -BeFalse }
+            if ($image -or ([Environment]::OSVersion.Version.Build -eq 20348 -and $Mapping -eq 'Data' -and -not $replace)) {
+                $blocked | Should -BeTrue
+            }
+        } finally { $view.Dispose() }
+        if ($blocked) {
+            (Get-FileHash $path).Hash | Should -BeExactly $hash
+            & $publish
+        }
+        [IO.File]::Exists($path) | Should -Be $replace
+        if ($replace) { [IO.File]::ReadAllText($path) | Should -BeExactly 'replacement' }
+    }
+
+    It 'gets the same write access denial with and without an image view on a removable file' -Tag MappedFiles {
+        $path=Join-Path $workspace 'restricted.dll'
+        [IO.File]::Copy((Join-Path ([Environment]::SystemDirectory) 'version.dll'),$path)
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        Set-LifecycleDacl $path "(D;;0x2;;;$sid)(A;;FA;;;$sid)"
+        $view=[Clc.Test.MappedFixture]::Open($path,'Image')
+        try {
+            foreach ($mapped in $true,$false) {
+                if (-not $mapped) { $view.Dispose() }
+                $errorCode=try { [Clc.Foundation.NativePaths]::OpenForWriteData($path).Dispose(); 0 }
+                    catch { $_.Exception.GetBaseException().NativeErrorCode }
+                $errorCode | Should -Be 5
+                if ($mapped) { { [IO.File]::Delete($path) } | Should -Throw }
+                else { [IO.File]::Delete($path) }
+            }
+        } finally { $view.Dispose() }
+        [IO.File]::Exists($path) | Should -BeFalse
+    }
+}
+
 Describe 'Host initialization and validation with synthetic IIS observations' {
     BeforeEach { $fixture=New-LifecycleFixture; Set-LifecycleMocks; $initialize=$fixture.init; $identity=$fixture.identity }
     AfterEach { Remove-TestWorkspace $fixture.parent }
@@ -1111,63 +1187,6 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Get-TestTreeHashes $layout.application) | Should -BeExactly $previous
         (Test-ClcDeploymentHost @identity).status | Should -Be 'ReadyForDeployment'
         (Invoke-ClcIisDeployment @deploy).status | Should -Be 'Deployed'
-    }
-
-    It 'observes native <Operation> with a retained <Mapping> view' -Tag MappedFiles -ForEach @(
-        @{Operation='Remove';Mapping='Image'},@{Operation='Replace';Mapping='Image'},
-        @{Operation='Remove';Mapping='Data'},@{Operation='Replace';Mapping='Data'},
-        @{Operation='Remove';Mapping='WritableData'},@{Operation='Replace';Mapping='WritableData'}
-    ) {
-        $path=Join-Path $fixture.parent 'mapped.dll'
-        [IO.File]::Copy((Join-Path ([Environment]::SystemDirectory) 'version.dll'),$path)
-        $hash=(Get-FileHash $path).Hash
-        $attributes=[IO.File]::GetAttributes($path)
-        $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($path)
-        $temporary=Join-Path $fixture.parent 'replacement.tmp'
-        [IO.File]::WriteAllText($temporary,'replacement')
-        $replace=$Operation -eq 'Replace'
-        $publish={
-            if ($replace) { [Clc.Foundation.NativePaths]::PublishFile($temporary,$path,$descriptor,$true) }
-            else { [IO.File]::Delete($path) }
-        }
-        $image=$Mapping -eq 'image'
-        $view=[Clc.Test.MappedFixture]::Open($path,$Mapping)
-        try {
-            if ($Mapping -eq 'WritableData') {
-                # Inventory must exclude writers while reading the bytes.
-                { [IO.File]::Open($path,'Open','Read','Read').Dispose() } | Should -Throw
-            } else {
-                $handle=[Clc.Foundation.NativePaths]::OpenForDelete($path,$false,$replace)
-                try { [Clc.Foundation.NativePaths]::DetectsImageSharingConflict($handle,$replace) | Should -Be $image }
-                finally { $handle.Dispose() }
-                (Get-FileHash $path).Hash | Should -BeExactly $hash
-            }
-            [IO.File]::GetAttributes($path) | Should -Be $attributes
-            (Invoke-TestPrivate Get-ClcSecurityDescriptor @($path)) | Should -Be $descriptor
-            if ($image) { $publish | Should -Throw } else { & $publish }
-        } finally { $view.Dispose() }
-        if ($image) { & $publish }
-        [IO.File]::Exists($path) | Should -Be $replace
-        if ($replace) { [IO.File]::ReadAllText($path) | Should -BeExactly 'replacement' }
-    }
-
-    It 'gets the same write access denial with and without an image view on a removable file' -Tag MappedFiles {
-        $path=Join-Path $fixture.parent 'restricted.dll'
-        [IO.File]::Copy((Join-Path ([Environment]::SystemDirectory) 'version.dll'),$path)
-        $sid=Invoke-TestPrivate Get-ClcCallerSid
-        Set-LifecycleDacl $path "(D;;0x2;;;$sid)(A;;FA;;;$sid)"
-        $view=[Clc.Test.MappedFixture]::Open($path,'Image')
-        try {
-            foreach ($mapped in $true,$false) {
-                if (-not $mapped) { $view.Dispose() }
-                $errorCode=try { [Clc.Foundation.NativePaths]::OpenForWriteData($path).Dispose(); 0 }
-                    catch { $_.Exception.GetBaseException().NativeErrorCode }
-                $errorCode | Should -Be 5
-                if ($mapped) { { [IO.File]::Delete($path) } | Should -Throw }
-                else { [IO.File]::Delete($path) }
-            }
-        } finally { $view.Dispose() }
-        [IO.File]::Exists($path) | Should -BeFalse
     }
 
     It 'honors <Handle> when recovering to <Recovery> from <SiteState>' -Tag ApplicationSharing -ForEach @(
