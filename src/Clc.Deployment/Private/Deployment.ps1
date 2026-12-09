@@ -14,20 +14,22 @@ function Assert-ClcEffectContext {
         Assert-ClcIisOwnership $manager $target $resources
         Assert-ClcIisPhysicalIsolation $manager $target
         $bindings=Get-ClcIisBindingSnapshot $manager $resources.site
+        $logonSettings=Get-ClcIisLogonSettings $resources.pool
         if ($resources.site.Id -ne $Context.siteId -or -not (Test-ClcIisPoolSettings $resources.pool) -or
             $resources.pool.ProcessModel.IdentityType.ToString() -cne 'SpecificUser' -or
             (Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne $Context.runtimeSid -or
-            ((Get-ClcIisWorkerGroups $resources.pool) -join ',') -cne ($Context.workerGroups -join ',') -or
+            $logonSettings.logonType -ne $Context.logonSettings.logonType -or
+            $logonSettings.manualGroupMembership -ne $Context.logonSettings.manualGroupMembership -or
             $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature -or
             -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig -InspectSiteConfiguration)) {
-            Stop-ClcError Clc.IisSettings 'The site, pool, worker identity or groups, HTTPS bindings, or runtime environment changed during deployment or recovery.'
+            Stop-ClcError Clc.IisSettings 'The site, pool identity or logon settings, HTTPS bindings, or runtime environment changed during deployment or recovery.'
         }
         if ($ProposedApplicationRoot) { Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot }
     } finally { $manager.Dispose() }
     foreach ($name in $script:ClcHostDirectories) {
         Assert-ClcStoragePath (Join-Path $Context.layout.root $name) -Directory
     }
-    Assert-ClcHostDirectoryAccess $Context.layout $Context.runtimeSid $Context.workerGroups
+    Assert-ClcPersistentStorage $Context.layout
     Assert-ClcIisStorage -Write
     $file=$Context.configurationFile
     $file.stream.Position=0
@@ -91,7 +93,7 @@ function Start-ClcApplication {
     $null=Wait-ClcIisState $Context Started
     $null=Wait-ClcApplicationReady $Context $Manifest $Configuration $ReadinessRecords.startup
     Assert-ClcEffectContext $Context
-    $null=Get-ClcTreeInventory $Context.layout.application $Manifest.files -HostContext $Context
+    $null=Get-ClcTreeInventory $Context.layout.application $Manifest.files
     Invoke-ClcIisChange $Context EnableStartup
     $iis=Wait-ClcApplicationReady $Context $Manifest $Configuration $ReadinessRecords.commissioned
     if (-not $iis.siteAutoStart -or -not $iis.poolAutoStart -or $iis.siteState -cne 'Started' -or

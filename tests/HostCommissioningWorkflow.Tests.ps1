@@ -102,7 +102,7 @@ Describe 'Commissioning workflow output' {
                 site='Reports Site';applicationPool='Reports.Pool';siteState='Stopped';poolState='Stopped'
                 configuredBindings=2;validBindings=2
                 findings=@(if (-not $ready) {
-                    @{code='Clc.InsufficientRuntimeAccess';message="Grant the IIS worker inherited Modify access on 'Logs'."}
+                    @{code='Clc.InsufficientAccess';message="Grant the deployment account permission to open 'deployment.lock' for writing."}
                 })
             }
         }
@@ -205,7 +205,7 @@ Describe 'Commissioning workflow output' {
         $fixture.status='Invalid'
         $result=Invoke-TestHostCommissioning Validate
         $result.failure | Should -Match 'Host operation did not complete'
-        $result.summary | Should -Match 'Clc\.InsufficientRuntimeAccess.*Grant the IIS worker inherited Modify access'
+        $result.summary | Should -Match 'Clc\.InsufficientAccess.*Grant the deployment account permission'
     }
 
     It 'reports blocked Preview and neutralizes runner commands and Markdown in a finding' {

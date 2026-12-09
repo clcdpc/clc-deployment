@@ -131,7 +131,7 @@ function Assert-ClcRecordPublication {
         $parentDescriptor=Get-ClcSecurityDescriptor $parent
         if ($Replace) { Assert-ClcCallerCanDelete $Path (Get-ClcSecurityDescriptor $Path) $parentDescriptor }
         Assert-ClcCallerAccess $parent 2 "create a temporary file for '$Path'" $parentDescriptor
-        $inherited=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$false)
+        $inherited=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$false)
         Assert-ClcRecordReadbackAccess $Path $inherited $parentDescriptor
         Assert-ClcCallerCanDelete $Path $inherited $parentDescriptor -Operation 'rename an inherited temporary file (Delete on the file or Delete Child on its parent) for record publication'
         return
@@ -293,5 +293,5 @@ function Assert-ClcHostState {
         Stop-ClcError Clc.IisSettings 'Verify both automatic-start flags on the commissioned site and pool.'
     }
     $files=@(if ($null -ne $Context.previous) { $Context.previous.files })
-    $Context.live=Get-ClcTreeInventory $Context.layout.application $files -HostContext $Context
+    $Context.live=Get-ClcTreeInventory $Context.layout.application $files
 }

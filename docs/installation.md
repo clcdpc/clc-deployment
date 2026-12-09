@@ -15,7 +15,7 @@ The extractor verifies the format-4 archive and module inventory and creates a n
 
 Use a fresh PowerShell process when switching pinned toolkit revisions. PowerShell retains loaded native helper types for the lifetime of the process. Legacy toolkits can still operate on their original single-binding schema 1 hosts. See the [local record contracts](contracts.md#local-deployment-records) before selecting an older release.
 
-When qualifying an existing host, Validate checks Logs directory access and permissions inherited by new log files and directories. Existing application logs can have different permissions. Verify access to the files the application reopens, appends to or rotates during application acceptance. [Runtime access policy](contracts.md#runtime-access-policy)
+Existing supported hosts can adopt the reviewed beta.17 pin and proceed directly to read-only Validate with their installed IIS resources, ACLs and records. Verify actual runtime access during startup and application acceptance, including access to the logs the application reopens, appends to or rotates. [Runtime access policy](contracts.md#runtime-access-policy)
 
 ## Preview an unpublished candidate
 

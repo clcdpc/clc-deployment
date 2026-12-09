@@ -124,12 +124,12 @@ function Initialize-ClcDeploymentHost {
         $runtimeRights=[ordered]@{Application='ReadAndExecute';Config='ReadAndExecute';Keys='Modify';Logs='Modify'}
         $result.runtimeAccount=$null
         $result.runtimeGrants=[ordered]@{}
-        $groups=@()
+        $logonSettings=$null
         if ($sid) {
             $result.runtimeAccount=$ExpectedRuntimeAccount
             $result.runtimeGrants=$runtimeRights
             $result.runtimeRootAccess='Traverse'
-            $groups=@(Get-ClcIisWorkerGroups $resources.pool -Prospective)
+            $logonSettings=Get-ClcIisLogonSettings $resources.pool
         } else { $result.administratorActions+=@('Grant the expected IIS worker inherited Read and Execute on Application and Config and Modify on Keys and Logs.') }
         if ($null -eq $RuntimeCredential) { $result.administratorActions+=@('Set the dedicated pool to the expected specific Windows account using approved credentials.') }
         if (-not $RuntimeEnvironment) { $result.administratorActions+=@('Confirm or set the expected ASP.NET Core runtime environment on the dedicated pool.') }
@@ -154,7 +154,7 @@ function Initialize-ClcDeploymentHost {
         })
         Set-ClcIisCommissioning $manager $resources $result.iis
         if ($null -ne $RuntimeCredential) {
-            Set-ClcIisSpecificIdentity $resources.pool $RuntimeCredential $sid $groups -Preview:($Operation -eq 'Preview')
+            Set-ClcIisSpecificIdentity $resources.pool $RuntimeCredential $sid $logonSettings.logonType -Preview:($Operation -eq 'Preview')
             $result.iis.initialIdentity='SpecificUser'
         }
         if ($Operation -eq 'Preview') { return [pscustomobject]$result }
@@ -167,7 +167,7 @@ function Initialize-ClcDeploymentHost {
                 New-ClcHostDirectory (Join-Path $layout.root $name) $sid $rights -InheritRuntimeRights
             }
         } catch { Stop-ClcError Clc.IisInitializationFailed 'Could not create the protected host directories and their runtime grants.' }
-        if ($sid) { Assert-ClcHostDirectoryAccess $layout $sid $groups -Scaffold }
+        Assert-ClcPersistentStorage $layout
         if ($null -ne $configuration) {
             try {
                 Write-ClcLocalBytes $layout.config $configuration.bytes
@@ -175,7 +175,6 @@ function Initialize-ClcDeploymentHost {
                 try {
                     $file=Read-ClcHeldFile $layout.config $handles 4194304 -NoCapture -Seconds 30
                     if ($file.sha256 -cne $configuration.sha256) { throw 'Configuration copy could not be verified.' }
-                    if ($sid) { Assert-ClcRuntimeAccess $layout.config $sid ReadFile $groups }
                 } finally { foreach ($handle in $handles) { $handle.Dispose() } }
             } catch { Stop-ClcError Clc.ConfigurationInvalid 'Could not provision and verify the protected Config\application.json. Check the destination and its inherited permissions.' }
             $result.configurationProvisioned=$true
@@ -226,12 +225,12 @@ function Initialize-ClcDeploymentHost {
             Stop-ClcError Clc.RuntimeCredential 'Could not verify the expected IIS account and protected credential storage after commit.'
         }
         if ($sid) {
-            $observedGroups=@(Get-ClcIisWorkerGroups $resources.pool)
-            if ($null -ne $RuntimeCredential -and $observedGroups[-1] -cne $groups[-1]) {
+            $observedLogonSettings=Get-ClcIisLogonSettings $resources.pool
+            if ($null -ne $RuntimeCredential -and $observedLogonSettings.logonType -ne $logonSettings.logonType) {
                 Stop-ClcError Clc.RuntimeCredential 'The committed IIS pool logon type differs from the one used to verify the credential.'
             }
-            Assert-ClcHostDirectoryAccess $layout $sid $observedGroups -Scaffold
         }
+        Assert-ClcPersistentStorage $layout
         $result.iis.siteState=$iis.siteState
         $result.iis.poolState=$iis.poolState
         $target.siteId=[long]$resources.site.Id

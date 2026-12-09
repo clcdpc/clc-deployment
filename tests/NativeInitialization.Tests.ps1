@@ -111,6 +111,7 @@ namespace Clc.Test {
         if ($Rights) {
             $matching=@($rules | Where-Object { $_.IdentityReference.Value -ceq $RuntimeSid -and -not $_.IsInherited -and
                 $_.AccessControlType -eq 'Allow' -and $_.InheritanceFlags -eq [Security.AccessControl.InheritanceFlags]$Inheritance -and
+                $_.PropagationFlags -eq 'None' -and
                 ($_.FileSystemRights -band (-bnot [Security.AccessControl.FileSystemRights]::Synchronize)) -eq [Security.AccessControl.FileSystemRights]$Rights })
             if ($matching.Count -ne 1) { throw 'The probe directory lacks the intended SID-based runtime grant.' }
         }
@@ -131,7 +132,11 @@ namespace Clc.Test {
         $sid=$User.SID.Value
         $keys=[IO.DirectoryInfo]::new((Join-Path $Root 'Keys'))
         Invoke-TestPrivate New-ClcHostDirectory @($Root,$sid,'Traverse')
-        Invoke-TestPrivate New-ClcHostDirectory @($keys.FullName)
+        & (Get-Module Clc.Deployment) {
+            param($Path,$Sid)
+            New-ClcHostDirectory $Path $Sid Modify -InheritRuntimeRights
+        } $keys.FullName $sid
+        Assert-NativeProbeDirectory $keys.FullName $sid Modify
         Assert-NativeProbeDirectory $Root $sid Traverse None
 
         Import-NativeProbeRuntimeAssemblies @('Microsoft.Extensions.Logging.Abstractions','Microsoft.Extensions.DependencyInjection.Abstractions',
@@ -141,69 +146,26 @@ namespace Clc.Test {
         $entry=[Xml.Linq.XElement]::Parse('<key>native-key-fixture</key>')
         $token=[Clc.Test.BatchLogon]::Open($User.Name,$Password)
         try {
-            $security=[IO.FileSystemAclExtensions]::GetAccessControl($keys)
-            $cache=[Collections.Generic.Dictionary[string,long]]::new()
-            foreach ($grant in @(
-                @{Mode='MissingAttributes';Aces="(A;;0x100023;;;$sid)(A;OIIO;0x130009;;;$sid)"},
-                @{Mode='Minimum';Aces="(A;;0x1000a3;;;$sid)(A;OIIO;0x130009;;;$sid)"},
-                @{Mode='Modify';Aces="(A;OICI;0x1301bf;;;$sid)"},
-                @{Mode='FullControl';Aces="(A;OICI;FA;;;$sid)"}
-            )) {
-                $security.SetSecurityDescriptorSddlForm(('D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)'+$grant.Aces),'Access')
-                [IO.FileSystemAclExtensions]::SetAccessControl($keys,$security)
-                $parameters=@($keys.FullName,$sid,'Root',$cache,@('S-1-5-3'))
-                if ($grant.Mode -ceq 'MissingAttributes') {
-                    { Invoke-TestPrivate Assert-ClcKeyAccess $parameters } |
-                        Should -Throw -ErrorId 'Clc.KeyStoreAccess*' -ExpectedMessage '*Read Attributes*'
-                    continue
+            [Security.Principal.WindowsIdentity]::RunImpersonated($token,[Action]{
+                $repository.StoreElement($entry,'qualification')
+                $reopened=$repository.GetAllElements()
+                if ($reopened.Count -ne 1 -or $reopened[0].Value -cne 'native-key-fixture') {
+                    throw 'The native key fixture was not reopened under the runtime identity.'
                 }
-                Invoke-TestPrivate Assert-ClcKeyAccess $parameters
-                if ($grant.Mode -ceq 'Minimum') {
-                    [Security.Principal.WindowsIdentity]::RunImpersonated($token,[Action]{
-                        $repository.StoreElement($entry,'qualification')
-                        $reopened=$repository.GetAllElements()
-                        if ($reopened.Count -ne 1 -or $reopened[0].Value -cne 'native-key-fixture') {
-                            throw 'The native key fixture was not reopened under the runtime identity.'
-                        }
-                    })
-                }
-            }
+            })
         } finally { $token.Dispose() }
-        Write-Information 'Native key preflight rejected missing Read Attributes. The disposable worker wrote and reopened a key with the corrected minimum. Modify and Full Control also passed.' -InformationAction Continue
+        Write-Information 'The disposable account wrote and reopened a key using the default Keys permissions.' -InformationAction Continue
     }
 
     function Assert-NativeConfigurationAccess([string] $Root,$User,[Security.SecureString] $Password) {
         $sid=$User.SID.Value
-        $directory=[IO.DirectoryInfo]::new($Root)
-        $file=[IO.FileInfo]::new((Join-Path $Root 'application.json'))
-        Invoke-TestPrivate New-ClcHostDirectory @($Root)
-        Invoke-TestPrivate Write-ClcLocalBytes @($file.FullName,[Text.Encoding]::UTF8.GetBytes('{"fixture":"configuration access"}'))
-        $directoryAcl=[IO.FileSystemAclExtensions]::GetAccessControl($directory)
-        $fileAcl=[IO.FileSystemAclExtensions]::GetAccessControl($file)
-        $cache=[Collections.Generic.Dictionary[string,long]]::new()
-        $parameters=@($file.FullName,$sid,'ReadFile',@('S-1-5-3'),$cache)
-        foreach ($grant in @(
-            @{Parent='0x1200a0';File='0x120089';Finding=''},
-            @{Parent='0x1200a9';File='0x120009';Finding=''},
-            @{Parent='0x1200a0';File='';Finding='Clc.InsufficientRuntimeAccess*'},
-            @{Parent='0x1200a9';File='0x120088';Finding='Clc.InsufficientRuntimeAccess*'},
-            @{Parent='0x1200a9';File='0x12008b';Finding=''}
-        )) {
-            $directoryAcl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;$($grant.Parent);;;$sid)",'Access')
-            [IO.FileSystemAclExtensions]::SetAccessControl($directory,$directoryAcl)
-            # Keep the file descriptor and cache intact when removing parent listing.
-            if ($grant.File) {
-                $fileAcl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;$($grant.File);;;$sid)",'Access')
-                [IO.FileSystemAclExtensions]::SetAccessControl($file,$fileAcl)
-            }
-            if ($grant.Finding) {
-                { Invoke-TestPrivate Assert-ClcRuntimeAccess $parameters } | Should -Throw -ErrorId $grant.Finding
-            } else { Invoke-TestPrivate Assert-ClcRuntimeAccess $parameters }
-        }
-
-        $fileAcl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x120009;;;$sid)",'Access')
-        [IO.FileSystemAclExtensions]::SetAccessControl($file,$fileAcl)
-        Invoke-TestPrivate Assert-ClcRuntimeAccess $parameters
+        $file=Join-Path $Root 'application.json'
+        & (Get-Module Clc.Deployment) {
+            param($Path,$Sid)
+            New-ClcHostDirectory $Path $Sid ReadAndExecute -InheritRuntimeRights
+        } $Root $sid
+        Assert-NativeProbeDirectory $Root $sid ReadAndExecute
+        Invoke-TestPrivate Write-ClcLocalBytes @($file,[Text.Encoding]::UTF8.GetBytes('{"fixture":"configuration access"}'))
         Import-NativeProbeRuntimeAssemblies @('Microsoft.Extensions.Primitives','Microsoft.Extensions.Configuration.Abstractions',
             'Microsoft.Extensions.Configuration','Microsoft.Extensions.FileProviders.Abstractions','Microsoft.Extensions.FileSystemGlobbing',
             'Microsoft.Extensions.FileProviders.Physical','Microsoft.Extensions.Configuration.FileExtensions','Microsoft.Extensions.Configuration.Json')
@@ -219,7 +181,7 @@ namespace Clc.Test {
                 } finally { $configuration.Dispose() }
             })
         } finally { $token.Dispose() }
-        Write-Information 'Native Config preflight accepted direct or parent-provided Read Attributes and additional write access. It rejected missing Read Attributes or data read. The disposable worker loaded application.json through the ASP.NET Core JSON provider.' -InformationAction Continue
+        Write-Information 'The disposable account loaded application.json with the default Config permissions.' -InformationAction Continue
     }
 
     function Remove-NativeProbe($Target,[string] $Nonce,[string] $Root,[string] $RuntimeSid,[object[]] $ExpectedBindings=@(),[string] $ConfigHash,
@@ -702,6 +664,22 @@ Describe 'Public native IIS initialization' {
                 if ($directCredential) {
                     Assert-NativeKeyRootAccess (Join-Path $TestDrive "key-access-$nonce") $user $password
                     Assert-NativeConfigurationAccess (Join-Path $TestDrive "config-access-$nonce") $user $password
+                    $configurationFile=[IO.FileInfo]::new($layout.config)
+                    $configAcl=[IO.FileSystemAclExtensions]::GetAccessControl($configurationFile,'Access')
+                    $originalConfigAcl=$configAcl.GetSecurityDescriptorBinaryForm()
+                    try {
+                        $configAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user.SID,'ReadData','Deny'))
+                        [IO.FileSystemAclExtensions]::SetAccessControl($configurationFile,$configAcl)
+                        $beforeDenyCheck=(Get-Acl -LiteralPath $layout.config).Sddl
+                        $iisBeforeDenyCheck=(Get-FileHash -LiteralPath $configPath).Hash
+                        $validation=Test-ClcDeploymentHost -ApplicationId $inputs.ApplicationId -TargetId $inputs.TargetId -ExpectedRuntimeAccount $account -RuntimeEnvironment $settings.RuntimeEnvironment
+                        $validation.status | Should -BeExactly 'ReadyForFirstDeployment' -Because (($validation.findings | ForEach-Object { $_.message }) -join ' ')
+                        (Get-Acl -LiteralPath $layout.config).Sddl | Should -BeExactly $beforeDenyCheck
+                        (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisBeforeDenyCheck
+                    } finally {
+                        $configAcl.SetSecurityDescriptorBinaryForm($originalConfigAcl,'Access')
+                        [IO.FileSystemAclExtensions]::SetAccessControl($configurationFile,$configAcl)
+                    }
                     Write-Information 'Native direct credential commissioning accepted a user in Administrators and verified runtime grants, protected IIS credentials and ReadyForFirstDeployment.' -InformationAction Continue
                 }
             }

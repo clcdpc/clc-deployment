@@ -174,3 +174,16 @@ Describe 'Read-only native IIS preflight' {
         }
     }
 }
+
+Describe 'Native account type admission' {
+    It 'rejects <Kind> when resolving an IIS SpecificUser' -ForEach @(
+        @{Kind='the Administrators alias';Sid='S-1-5-32-544'},
+        @{Kind='Authenticated Users';Sid='S-1-5-11'},
+        @{Kind='an unknown account';Sid=$null}
+    ) {
+        $account=if ($Sid) { [Security.Principal.SecurityIdentifier]::new($Sid).Translate([Security.Principal.NTAccount]).Value }
+            else { "$env:COMPUTERNAME\clc-absent-$([guid]::NewGuid().ToString('N'))" }
+        { Invoke-TestPrivate Resolve-ClcRuntimeSid @($account) } |
+            Should -Throw -ErrorId 'Clc.RuntimeIdentity*' -ExpectedMessage '*local or domain Windows user account*'
+    }
+}

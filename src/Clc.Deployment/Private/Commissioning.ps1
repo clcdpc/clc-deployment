@@ -250,7 +250,7 @@ function Assert-ClcIisCommissioning {
 }
 
 function Set-ClcIisSpecificIdentity {
-    param($Pool,[pscredential] $Credential,[string] $Sid,[string[]] $WorkerGroups,[switch] $Preview)
+    param($Pool,[pscredential] $Credential,[string] $Sid,[int] $LogonType,[switch] $Preview)
     try {
         $model=$Pool.ProcessModel
         if (-not $model.Attributes['password'].Schema.IsEncrypted) { throw 'IIS password encryption is unavailable.' }
@@ -259,8 +259,7 @@ function Set-ClcIisSpecificIdentity {
         $model.UserName=$account
         if (-not $Preview) {
             $parts=$account.Split('\',2)
-            $logon=if ($WorkerGroups -contains 'S-1-5-6') { 5 } else { 4 }
-            if (-not [Clc.Commissioning.Native]::VerifyCredential($parts[1],$parts[0],$Credential.Password,$logon,$Sid) -or
+            if (-not [Clc.Commissioning.Native]::VerifyCredential($parts[1],$parts[0],$Credential.Password,$LogonType,$Sid) -or
                 -not [Clc.Commissioning.Native]::SetIisPassword($model,$Credential.Password)) { throw 'IIS credential preflight failed.' }
         }
     } catch {

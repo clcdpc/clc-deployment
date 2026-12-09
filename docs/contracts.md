@@ -5,7 +5,7 @@ Import the manifest from a trusted checkout or verified distribution. The module
 | Command | Required parameters | Result |
 | --- | --- | --- |
 | `Initialize-ClcDeploymentHost` | `Operation` Preview or Initialize, `ApplicationId`, `TargetId`. See optional inputs below. | Preview, Blocked, InitializedNeedsConfiguration, or AlreadyInitialized |
-| `Test-ClcDeploymentHost` | `ApplicationId`, `TargetId`, `ExpectedRuntimeAccount`, `RuntimeEnvironment` | NotInitialized, InitializedNeedsConfiguration, ReadyForFirstDeployment, ReadyForDeployment, InvalidConfiguration, or RecoveryRequired |
+| `Test-ClcDeploymentHost` | `ApplicationId`, `TargetId`, `ExpectedRuntimeAccount`, `RuntimeEnvironment` | Read-only host, pool identity and deployment-access checks. Returns NotInitialized, InitializedNeedsConfiguration, ReadyForFirstDeployment, ReadyForDeployment, InvalidConfiguration, or RecoveryRequired. |
 | `New-ClcRelease` | `PublishRoot`, `MetadataPath`, `OutputPath` | New deterministic ZIP and digests |
 | `Test-ClcRelease` | `ArchivePath` or `ReleaseTag` | Archive integrity and identity, or release tag identity |
 | `Invoke-ClcIisDeployment` | Host validation parameters plus `ArchivePath`, `ExpectedSha256`, `ReleaseTag`, `ExpectedSourceCommit`, `ExpectedRepository` | Deployed with release, attempt and IIS state |
@@ -39,29 +39,27 @@ Initialization verifies HTTPS using the same checks as deployment. It also check
 
 ### Runtime access policy
 
-Clc.Deployment assumes a trusted, administrator-managed Windows host. Separate administrative deployment and least-privilege IIS accounts are recommended. The administrator controls account and group membership, Windows ownership, ACLs and inheritance. Validate accepts any grants that supply the required effective access, including inherited and group grants. The administrator governs all other access.
+Clc.Deployment assumes a trusted, administrator-managed Windows host. Separate administrative deployment and least-privilege IIS accounts are recommended. The administrator maintains runtime permissions and controls account and group membership, Windows ownership, ACLs and inheritance. Matching Initialize and Validate preserve existing ACLs and ownership.
 
-Fresh initialization provisions the following recommended defaults. The Administrators and SYSTEM grants inherit to descendants. Worker grants use the configured SID.
+Fresh initialization sets Administrators ownership and provisions the following recommended defaults. The Administrators and SYSTEM grants inherit to descendants. IIS worker grants are assigned directly to the configured account SID.
 
 | Resource | Administrators and SYSTEM | IIS worker |
 | --- | --- | --- |
-| Namespace root | Full Control | Traverse on the root |
-| Application | Full Control | Inherited Read and Execute |
-| Config | Full Control | Inherited Read and Execute |
-| Keys | Full Control | Inherited Modify |
-| Logs | Full Control | Inherited Modify |
+| Namespace root | Full Control | Traverse on the root only |
+| Application | Full Control | Inheritable Read and Execute |
+| Config | Full Control | Inheritable Read and Execute |
+| Keys | Full Control | Inheritable Modify |
+| Logs | Full Control | Inheritable Modify |
 | Inbox | Full Control | No default grant |
 | Deployment | Full Control | No default grant |
 
 - `Clc.InsufficientAccess` identifies a missing deployment prerequisite such as an enabled elevated administrator token, directory creation in native ProgramData during fresh initialization, writes to native IIS configuration, creation of local deployment records and attempts, or publication access. Deployment checks use the current process token. Publication requires creation and removal of application entries, read access for inventory verification, and access to set permissions and rename the temporary file under the deployment attempt. Delete on the entry or Delete Child on its parent can satisfy removal.
-- `Clc.InsufficientRuntimeAccess` identifies missing access to Application or its installed or planned contents, directory access to Config, read access to `application.json`, or the permissions modeled for creating and maintaining new logs. Listing the parent can supply Read Attributes. Installed content with sufficient explicit grants can be replaced in place. The publication plan checks inheritance where the release or its recovery would create files or directories.
-- `Clc.KeyStoreAccess` identifies missing key directory access, effective Read Attributes on the Keys root, reads of existing keys, or inheritance needed to create, rename and read new keys. Listing the namespace can supply Read Attributes on its Keys child. File Delete or parent Delete Child can satisfy rename. Key files are application data. Validators must parse them safely without activating types or executing their contents.
 
 Fresh Preview and Initialize, Validate, deployment, and recovery check that local `applicationHost.config` can be written. A Read-only attribute produces `Clc.InsufficientAccess` even when the account has Write Data access. Matching initialization only inspects the existing IIS configuration and resources.
 
-Validate checks effective access to the Logs directory and inherited access for newly created log files and directories. The model covers the relevant read, write and rotation rights for new logs, including Delete on the file or Delete Child on its parent. Existing application-specific log files are outside this check and can have explicit permissions that differ from current inheritance. Access to the files an application reopens, appends to or rotates is part of that application's operational setup. Logging can still fail after Validate succeeds. The application and its logging implementation handle and report actual logging failures.
+Preflight evaluates effective access only for the current deployment token, including when it has the same user SID as the configured IIS account. The toolkit resolves the expected Windows user and checks the pool's SpecificUser identity and supported logon settings. Fresh Initialize can verify Batch or Service logon when the administrator supplies a credential. Beta.17 removes the modeled worker authorization context and its Kerberos S4U dependency.
 
-Worker checks model Windows authorization for the configured user, including when the deployment account and IIS user share a SID. Windows resolves account group memberships, and the toolkit applies the pool SID, configured Batch or Service logon group, and `IIS_IUSRS` when IIS adds it. The model excludes memberships specific to the observation logon and evaluates applicable allows and denies. Windows account lookup and modeled access can differ from the eventual IIS token. Validate leaves credential and logon-right verification to the administrator and IIS. Exact readiness exercises the real worker and its filtered pool configuration. [Windows authorization contexts](https://learn.microsoft.com/en-us/windows/win32/api/authz/nf-authz-authzinitializecontextfromsid) · [IIS configuration isolation](https://learn.microsoft.com/en-us/troubleshoot/iis/understanding-identities#understanding-configuration-isolation)
+`ReadyForFirstDeployment` and `ReadyForDeployment` mean the host passed the documented predeployment checks. IIS startup and exact readiness exercise Windows logon and the application under the configured worker identity. Insufficient worker permissions can surface during startup or later application operation. Application acceptance covers features and dependencies such as external configuration, logging and rotation, persistent keys, authentication and database access. Key files are application data. Validators must parse them safely without activating types or executing their contents.
 
 Deployment and application validators run elevated. Protect application binaries, configuration, credentials, artifacts, staging, backups, records and IIS configuration from untrusted changes. The administrator is responsible for exposure created by a grant that lets an untrusted principal modify those inputs. Package verification and path checks verify release bytes and filesystem targets. Windows access controls provide protection from other local users.
 
@@ -103,13 +101,13 @@ When recovery will change application files, the engine can flush the preparatio
 
 New initializations write host schema 2 with the site name, pool name, assigned numeric site ID and canonical root. Initial state uses schema 1 with `current`, `highWater` and `pending` set to `null`. A matching repeat returns `AlreadyInitialized` and preserves both records. Host schema 1 still requires its original valid readiness URI. Both host formats use current IIS bindings at runtime. Reading or deploying preserves the original host record bytes. Older toolkit pins require schema 1 and its single matching binding. Existing immutable tags keep their original toolkit pin. Use a release admitted with the new toolkit for host schema 2 or multiple bindings.
 
-Beta.15 initialized hosts and historical attempt error codes remain readable with beta.16. Select the new immutable toolkit revision and run read-only Validate against the existing records and ACLs. Matching Initialize keeps the existing resources and permissions.
+Existing supported initialized hosts, including hosts set up with beta.16 or earlier supported releases, can adopt beta.17 by changing the immutable pin and running read-only Validate with their existing records and ACLs. Historical attempt codes such as `Clc.InsufficientRuntimeAccess`, `Clc.RuntimeAccess` and `Clc.KeyStoreAccess` remain readable.
 
 Validate observes deployment lock access without creating or opening a lock exclusively. An existing lock must be empty and writable. Listing the Deployment directory can supply Read Attributes on the lock file. Deployment and recovery use the verified exclusive handle. If they create the lock, they check that its actual inherited permissions also allow subsequent opens.
 
 Every deployment replaces or removes every installed application file, including files whose bytes match the next release. Validate checks the verified inventory for the Read-only attribute and for effective Delete on each file or Delete Child on its parent. With the site and pool stopped and zero workers, it also checks sharing for removal. A reader that shares Delete can permit removal of an optional file. The candidate manifest determines which files require classic replacement, which directories must be removed and which new paths must be created.
 
-Every release publishes `Application\web.config`. Validate checks Add File on the Application root, the permissions a new file would inherit or a replacement would retain, deployment access to read and remove the result, and worker access to read and execute it. On a stopped target it also checks Add File sharing on the root and classic replacement sharing on an installed `web.config`. On a running target deployment checks application sharing after shutdown and worker drain.
+Every release publishes `Application\web.config`. Validate checks Add File on the Application root and the deployment account's ability to read and remove the resulting file under the new or retained ACL. On a stopped target it also checks Add File sharing on the root and classic replacement sharing on an installed `web.config`. On a running target deployment checks application sharing after shutdown and worker drain.
 
 Every deployment replaces `Deployment\state.json` before shutdown. Validate observes replacement sharing on the record and Add File sharing on its directory regardless of IIS state. These native observations close their handles before Validate returns. Later opens or permission changes can still block deployment.
 
