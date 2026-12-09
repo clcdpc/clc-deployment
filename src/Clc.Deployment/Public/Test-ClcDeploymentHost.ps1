@@ -22,6 +22,10 @@ function Test-ClcDeploymentHost {
         if ($context.findings.Count) {
             if ($null -eq $context.state.current) { $result.status='InitializedNeedsConfiguration' }
         } else {
+            # Every admitted release publishes this file. Other paths depend on the candidate.
+            $webConfig=@{path='application/web.config'}
+            $installed=@(if ($context.live.pathFacts.ContainsKey($webConfig.path)) { $webConfig })
+            Assert-ClcApplicationPublication $context @{files=$installed;directories=@()} @($webConfig) -CheckRollback
             $result.status=if ($null -eq $context.state.current) {'ReadyForFirstDeployment'} else {'ReadyForDeployment'}
             $result.ready=$true
         }

@@ -1638,6 +1638,89 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Get-TestTreeHashes $root) | Should -BeExactly $previous
     }
 
+    It 'requires Add File on Application for <Ready> without changing the validated host' -Tag RootPublication -ForEach @(
+        @{Installed=$false;Ready='ReadyForFirstDeployment'},@{Installed=$true;Ready='ReadyForDeployment'}
+    ) {
+        $layout=$fixture.layout
+        $root=$layout.application
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        $fixture.runtimeSid=$sid
+        $fixture.useRealRuntimeAccess=$true
+        if ($Installed) {
+            $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/keep.txt'
+            (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        }
+        $release=New-LifecycleRelease $fixture 2
+        $fixture.operations.Clear()
+        $attempts=@([IO.Directory]::GetDirectories($layout.deployment,'attempt-*'))
+        $state=(Get-FileHash -LiteralPath $layout.state).Hash
+        $before=Get-TestTreeHashes $root
+        $source=Join-Path $fixture.parent 'publication.tmp'
+        [IO.File]::WriteAllText($source,'fixture')
+        $config=Join-Path $root 'web.config'
+        $snapshot={
+            [IO.Directory]::GetFileSystemEntries($layout.root,'*','AllDirectories') | Sort-Object
+            Get-TestTreeHashes $layout.root
+            (Get-Acl -LiteralPath $root).Sddl
+            $fixture.site.State; $fixture.site.ServerAutoStart; $fixture.pool.State; $fixture.pool.AutoStart
+            $fixture.manager.WorkerProcesses.Count; $fixture.operations.Count
+        }
+        try {
+            Set-LifecycleDacl $root "(D;;0x2;;;$sid)(A;OICI;FA;;;$sid)"
+            Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Read')
+            $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($source)
+            $denial=try { [Clc.Foundation.NativePaths]::PublishFile($source,$config,$descriptor,$Installed) }
+                catch { $_.Exception.GetBaseException() }
+            $denial.NativeErrorCode | Should -Be 5
+            (Get-TestTreeHashes $root) | Should -BeExactly $before
+
+            $observed=@(& $snapshot)
+            $check=Test-ClcDeploymentHost @identity
+            $check.ready | Should -BeFalse
+            $check.findings[0].code | Should -BeExactly 'Clc.InsufficientAccess'
+            $check.findings[0].message | Should -BeLike "*Add File*'$root'*"
+            @(& $snapshot) | Should -Be $observed
+
+            { Invoke-ClcIisDeployment @release } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*Add File*'$root'*"
+            [IO.Directory]::GetDirectories($layout.deployment,'attempt-*') | Should -Be $attempts
+            (Get-FileHash -LiteralPath $layout.state).Hash | Should -BeExactly $state
+            $fixture.operations.Count | Should -Be 0
+
+            # Authenticated Users supplies Add File. The explicit account grant still omits it on the root.
+            Set-LifecycleDacl $root "(A;;0x1f01fd;;;$sid)(A;OICIIO;FA;;;$sid)(A;;0x2;;;AU)"
+            $observed=@(& $snapshot)
+            (Test-ClcDeploymentHost @identity).status | Should -BeExactly $Ready
+            @(& $snapshot) | Should -Be $observed
+            (Invoke-ClcIisDeployment @release).status | Should -BeExactly 'Deployed'
+        } finally { Set-LifecycleDacl $root "(A;OICI;FA;;;$sid)" }
+    }
+
+    It 'checks the new web.config grant on first publication and the installed attribute on replacement' -Tag RootPublication {
+        $fixture.runtimeSid=Invoke-TestPrivate Get-ClcCallerSid
+        $fixture.useRealRuntimeAccess=$true
+        $root=$fixture.layout.application
+        $rule=Add-LifecycleWorkerDeny $root ObjectInherit
+        try {
+            $check=Test-ClcDeploymentHost @identity
+            $check.findings[0].code | Should -BeExactly 'Clc.InsufficientRuntimeAccess'
+            $check.findings[0].message | Should -BeLike '*web.config*'
+        } finally {
+            $acl=Get-Acl -LiteralPath $root
+            $acl.RemoveAccessRuleSpecific($rule)
+            Set-Acl -LiteralPath $root -AclObject $acl
+        }
+        $release=New-LifecycleRelease $fixture 1
+        (Invoke-ClcIisDeployment @release).status | Should -BeExactly 'Deployed'
+        $config=Join-Path $root 'web.config'
+        $attributes=[IO.File]::GetAttributes($config)
+        try {
+            [IO.File]::SetAttributes($config,$attributes -bor [IO.FileAttributes]::ReadOnly)
+            $check=Test-ClcDeploymentHost @identity
+            $check.findings[0].code | Should -BeExactly 'Clc.InsufficientAccess'
+            $check.findings[0].message | Should -BeLike "*Read-only*'$config'*"
+        } finally { [IO.File]::SetAttributes($config,$attributes) }
+    }
+
     It 'projects <Right> inside a new attempt without creating anything' -Tag AttemptAdmission -ForEach @(
         @{Right='Add File'; Message='*create*attempt-*replace.tmp*'},
         @{Right='record readback'; Message='*reopen*attempt-*attempt.json*'}
@@ -1926,7 +2009,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         } finally { Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)" }
     }
 
-    It 'recovers an intact prior release with a reader, read-only content and without Delete access' -Tag PublicationAdmission,ClosurePermissions,ApplicationSharing {
+    It 'recovers an intact prior release with a reader, read-only content and without Delete access' -Tag PublicationAdmission,ClosurePermissions,ApplicationSharing,RootPublication {
         $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/keep.txt'
         (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
         Mock Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -ParameterFilter { $Root -like '*\stage' } {
@@ -1945,6 +2028,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $fixture.manager.WorkerProcesses=@()
         $reader=$null
         try {
+            Set-LifecycleDacl $root "(D;;0x2;;;$sid)(A;OICI;FA;;;$sid)"
             Set-LifecycleDacl $parent "(D;;0x40;;;$sid)(A;OICI;FA;;;$sid)"
             Set-LifecycleDacl $entry "(D;;0x10000;;;$sid)(A;;FA;;;$sid)"
             [IO.File]::SetAttributes($entry,$attributes -bor [IO.FileAttributes]::ReadOnly)
@@ -1954,6 +2038,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             ([IO.File]::GetAttributes($entry) -band [IO.FileAttributes]::ReadOnly) | Should -Be ([IO.FileAttributes]::ReadOnly)
         } finally {
             if ($reader) { $reader.Dispose() }
+            Set-LifecycleDacl $root "(A;OICI;FA;;;$sid)"
             [IO.File]::SetAttributes($entry,$attributes)
             Set-LifecycleDacl $entry "(A;;FA;;;$sid)"
             Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)"

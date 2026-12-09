@@ -230,7 +230,7 @@ function Assert-ClcApplicationPublication {
                 $creators=[Collections.Generic.List[byte[]]]::new()
                 $parentPath=[IO.Path]::GetDirectoryName($path)
                 foreach ($parentDescriptor in $directoryDescriptors[$parent]) {
-                    Assert-ClcCallerAccess $parentPath 2 'publish application files' $parentDescriptor $accessCache
+                    Assert-ClcCallerAccess $parentPath 2 'publish application files (Add File)' $parentDescriptor $accessCache
                     $creators.Add([Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$false))
                 }
                 # FileRenameInfo opens the destination directory for Add File.
