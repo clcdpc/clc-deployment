@@ -198,7 +198,9 @@ function Assert-ClcApplicationPublication {
                     $exists=$existingDirectories.Contains($directory)
                     if ($exists -or $retiring.Contains($directory)) {
                         Assert-ClcStoragePath $path -Directory
-                        $descriptors.Add((Get-ClcSecurityDescriptor $path))
+                        $descriptor=Get-ClcSecurityDescriptor $path
+                        Assert-ClcRuntimeAccess $path $sid Read $groups $accessCache -Descriptor $descriptor
+                        $descriptors.Add($descriptor)
                     }
                     if (-not $exists) {
                         $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -207,7 +209,7 @@ function Assert-ClcApplicationPublication {
                             Assert-ClcCallerAccess ([IO.Path]::GetDirectoryName($path)) 4 "create '$path'" $parentDescriptor $accessCache
                             $descriptor=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$true)
                             if ($seen.Add((Get-ClcBytesHash $descriptor))) {
-                                Assert-ClcRuntimeAccess $path $sid Read $groups $accessCache -Descriptor $descriptor
+                                Assert-ClcRuntimeAccess $path $sid Read $groups $accessCache -Descriptor $descriptor -ParentDescriptor $parentDescriptor
                                 # NTFS supplies Read Attributes through the listable parent.
                                 Assert-ClcCallerAccess $path 0x120001 'enumerate and inspect the application directory' $descriptor $accessCache
                                 if ($CheckRollback) { Assert-ClcCallerCanDelete $path $descriptor $parentDescriptor $accessCache }
@@ -234,10 +236,12 @@ function Assert-ClcApplicationPublication {
                 Assert-ClcApplicationFileWritable $path ([IO.File]::GetAttributes($path))
                 Assert-ClcCallerCanDelete $path $existing $parentDescriptor $accessCache
             }
-            foreach ($creator in $inheritedFiles[$parent]) {
+            $creators=$inheritedFiles[$parent]
+            for ($i=0;$i -lt $creators.Count;$i++) {
                 Assert-ClcDeadline $clock
-                $descriptor=Get-ClcFilePublicationDescriptor $creator $existing
-                Assert-ClcRuntimeAccess $path $sid Read $groups $accessCache -Descriptor $descriptor
+                $parentDescriptor=$directoryDescriptors[$parent][$i]
+                $descriptor=Get-ClcFilePublicationDescriptor $creators[$i] $existing
+                Assert-ClcRuntimeAccess $path $sid Read $groups $accessCache -Descriptor $descriptor -ParentDescriptor $parentDescriptor
                 Assert-ClcCallerAccess $path 0x120009 'read and hash the application file' $descriptor $accessCache
                 if ($CheckRollback) { Assert-ClcCallerCanDelete $path $descriptor $parentDescriptor $accessCache }
             }
@@ -270,6 +274,9 @@ function Assert-ClcPublicationTemporary {
     $parent=[IO.Path]::GetDirectoryName($Path)
     $existing=if ($NewAttempt) { [IO.Path]::GetDirectoryName($parent) } else { $parent }
     Assert-ClcStoragePath $existing -Directory
+    if (-not $NewAttempt -and (Test-ClcStorageEntry $Path)) {
+        Stop-ClcError Clc.ContentDrift "The application publication temporary file '$Path' already exists. Preserve it and inspect the attempt."
+    }
     try {
         $parentDescriptor=Get-ClcSecurityDescriptor $existing
         if ($NewAttempt) { $parentDescriptor=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$true) }
@@ -460,7 +467,8 @@ function Set-ClcApplicationFiles {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     Assert-ClcReplacementSafe $Context
     $null=Get-ClcTreeInventory $Source $Selected -DeadlineClock $clock
-    $live=Get-ClcTreeInventory $root $Previous -OtherFiles $Candidate -Partial:$Partial -DeadlineClock $clock -HostContext $Context
+    $workerContext=if (-not $Partial) { $Context }
+    $live=Get-ClcTreeInventory $root $Previous -OtherFiles $Candidate -Partial:$Partial -DeadlineClock $clock -HostContext $workerContext
     Assert-ClcApplicationPublication $Context $live $Selected -Restoring:$Partial
     $old=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($file in $live.files) { $old.Add($file.path,$file) }

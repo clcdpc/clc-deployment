@@ -112,7 +112,10 @@ namespace Clc.Host {
         private static extern bool AuthzInitializeContextFromSid(uint flags, byte[] sid, IntPtr rm, IntPtr expires, Luid id, IntPtr args, out IntPtr context);
         [DllImport("authz.dll", SetLastError=true)]
         private static extern bool AuthzInitializeContextFromToken(uint flags, IntPtr token, IntPtr rm, IntPtr expires, Luid id, IntPtr args, out IntPtr context);
-        [StructLayout(LayoutKind.Sequential)] private struct SingleTokenGroup { public uint Count; public IntPtr Sid; public uint Attributes; }
+        [StructLayout(LayoutKind.Sequential)] private struct TokenGroup { public IntPtr Sid; public uint Attributes; }
+        [StructLayout(LayoutKind.Sequential)] private struct SingleTokenGroup { public uint Count; public TokenGroup Group; }
+        [DllImport("authz.dll", SetLastError=true)]
+        private static extern bool AuthzGetInformationFromContext(IntPtr context, uint info, uint size, out uint needed, IntPtr buffer);
         [DllImport("authz.dll", SetLastError=true)]
         private static extern bool AuthzModifySids(IntPtr context, uint sidClass, ref uint operation, ref SingleTokenGroup group);
         [DllImport("authz.dll", SetLastError=true)]
@@ -146,19 +149,43 @@ namespace Clc.Host {
             } finally { DestroyPrivateObjectSecurity(ref child); }
         }
 
-        private static void SetContextGroup(IntPtr context, string group, bool enabled) {
+        private static void AddContextGroup(IntPtr context, string group) {
             var groupSid=new SecurityIdentifier(group);
             var bytes=new byte[groupSid.BinaryLength];
             groupSid.GetBinaryForm(bytes,0);
             var pinned=GCHandle.Alloc(bytes,GCHandleType.Pinned);
             try {
-                var entry=new SingleTokenGroup { Count=1, Sid=pinned.AddrOfPinnedObject(), Attributes=enabled ? 4u : 0u }; // SE_GROUP_ENABLED
+                var entry=new SingleTokenGroup { Count=1, Group=new TokenGroup { Sid=pinned.AddrOfPinnedObject(), Attributes=4 } }; // SE_GROUP_ENABLED
                 uint replace=4; // AUTHZ_SID_OPERATION_REPLACE also adds a missing SID.
                 if (!AuthzModifySids(context,2,ref replace,ref entry)) throw Failure(); // AuthzContextInfoGroupsSids
             } finally { pinned.Free(); }
         }
 
-        private static uint Access(byte[] sd, string sid, bool current, string[] workerGroups) {
+        private static void RemoveObservationGroups(IntPtr context) {
+            const uint groups=2; // AuthzContextInfoGroupsSids
+            if (AuthzGetInformationFromContext(context,groups,0,out uint size,IntPtr.Zero) || Marshal.GetLastWin32Error()!=122) throw Failure();
+            int offset=(int)Marshal.OffsetOf<SingleTokenGroup>(nameof(SingleTokenGroup.Group));
+            int stride=Marshal.SizeOf<TokenGroup>();
+            var buffer=Marshal.AllocHGlobal(checked((int)size));
+            try {
+                if (!AuthzGetInformationFromContext(context,groups,size,out uint used,buffer) || used<offset) throw Failure();
+                int count=Marshal.ReadInt32(buffer);
+                if (count<0 || count>(used-offset)/stride) throw Failure();
+                for (int i=0; i<count; i++) {
+                    var group=Marshal.PtrToStructure<TokenGroup>(IntPtr.Add(buffer,offset+i*stride));
+                    var sid=new SecurityIdentifier(group.Sid).Value;
+                    // S4U can supply groups for its own logon and authentication package.
+                    if (!(sid is "S-1-2-0" or "S-1-2-1" or "S-1-5-2" or "S-1-5-3" or "S-1-5-4" or "S-1-5-6" or "S-1-5-13" or "S-1-5-14") &&
+                        !sid.StartsWith("S-1-5-5-",StringComparison.Ordinal) && !sid.StartsWith("S-1-5-64-",StringComparison.Ordinal) &&
+                        !sid.StartsWith("S-1-18-",StringComparison.Ordinal)) continue;
+                    var entry=new SingleTokenGroup { Count=1,Group=group };
+                    uint delete=3; // AUTHZ_SID_OPERATION_DELETE
+                    if (!AuthzModifySids(context,groups,ref delete,ref entry)) throw Failure();
+                }
+            } finally { Marshal.FreeHGlobal(buffer); }
+        }
+
+        private static uint Access(byte[] sd, string sid, bool deployment, string[] workerGroups) {
             var descriptor=new RawSecurityDescriptor(sd,0);
             bool mapped=false;
             if (descriptor.DiscretionaryAcl!=null) {
@@ -178,10 +205,10 @@ namespace Clc.Host {
                 descriptor.GetBinaryForm(sd,0);
             }
             IntPtr rm=IntPtr.Zero, context=IntPtr.Zero, granted=IntPtr.Zero, error=IntPtr.Zero;
-            using (var identity=WindowsIdentity.GetCurrent()) {
+            using (var identity=deployment ? WindowsIdentity.GetCurrent() : null) {
                 try {
                     if (!AuthzInitializeResourceManager(1,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,"CLC read-only access observation",out rm)) throw Failure();
-                    if (current) {
+                    if (deployment) {
                         if (identity.User.Value!=sid || !AuthzInitializeContextFromToken(0,identity.Token,rm,IntPtr.Zero,new Luid(),IntPtr.Zero,out context)) throw Failure();
                     } else {
                         var user=new SecurityIdentifier(sid); byte[] data=new byte[user.BinaryLength]; user.GetBinaryForm(data,0);
@@ -193,13 +220,8 @@ namespace Clc.Host {
                             if (name.StartsWith(Environment.MachineName+"\\",StringComparison.OrdinalIgnoreCase)) flags=0;
                         } catch (IdentityNotMappedException) { }
                         if (!AuthzInitializeContextFromSid(flags,data,rm,IntPtr.Zero,new Luid(),IntPtr.Zero,out context)) throw Failure();
-                    }
-                    if (workerGroups.Length != 0) {
-                        // Discard membership specific to the observation logon. IIS uses Batch or Service.
-                        foreach (string logon in new[] { "S-1-5-2", "S-1-5-3", "S-1-5-4", "S-1-5-6", "S-1-5-14" }) {
-                            if (Array.IndexOf(workerGroups,logon)<0) SetContextGroup(context,logon,false);
-                        }
-                        foreach (string group in workerGroups) SetContextGroup(context,group,true);
+                        RemoveObservationGroups(context);
+                        foreach (string group in workerGroups) AddContextGroup(context,group);
                     }
                     granted=Marshal.AllocHGlobal(4); error=Marshal.AllocHGlobal(4);
                     Marshal.WriteInt32(granted,0); Marshal.WriteInt32(error,0);
@@ -217,8 +239,8 @@ namespace Clc.Host {
                 }
             }
         }
-        public static uint AccessBounded(byte[] sd, string sid, bool current, params string[] workerGroups) {
-            var task=Task.Run(()=>Access(sd,sid,current,workerGroups));
+        public static uint AccessBounded(byte[] sd, string sid, bool deployment, params string[] workerGroups) {
+            var task=Task.Run(()=>Access(sd,sid,deployment,workerGroups));
             if (!task.Wait(10000)) throw Failure();
             return task.GetAwaiter().GetResult();
         }

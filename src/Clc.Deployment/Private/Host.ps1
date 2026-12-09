@@ -112,9 +112,13 @@ function Test-ClcStorageEntry {
 }
 function Assert-ClcStoragePath {
     param([string] $Path,[switch] $Directory,
-        [ValidateSet('ManagedStorage','TrustedSystemDependency')][string] $Policy='ManagedStorage',[string] $Resource='Managed application storage')
+        [ValidateSet('ManagedStorage','TrustedSystemDependency')][string] $Policy='ManagedStorage',
+        [string] $Resource='Managed application storage',[switch] $PassThru)
     $handles=[Collections.Generic.List[IDisposable]]::new()
-    try { $null=Get-ClcPathObservation $Path $handles -Directory:$Directory -Policy $Policy }
+    try {
+        $facts=Get-ClcPathObservation $Path $handles -Directory:$Directory -Policy $Policy
+        if ($PassThru) { return $facts }
+    }
     catch [NotSupportedException] { Stop-ClcError Clc.UnsafePath "$Resource. The path must use a native local NTFS volume." }
     catch {
         if ($_.FullyQualifiedErrorId -ceq 'Clc.UnsafePath,Stop-ClcError') { Stop-ClcError Clc.UnsafePath "$Resource. $($_.Exception.Message)" }
@@ -166,7 +170,7 @@ function Get-ClcWorkerAccess {
     param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups,[string] $Operation,[byte[]] $Descriptor,$Cache)
     try {
         if ($null -eq $Descriptor) { $Descriptor=Get-ClcSecurityDescriptor $Path }
-        return Get-ClcEffectiveAccess $Descriptor $RuntimeSid $WorkerGroups $Cache
+        return Get-ClcEffectiveAccess $Descriptor $RuntimeSid Worker $WorkerGroups $Cache
     } catch {
         Stop-ClcError Clc.InsufficientRuntimeAccess "Could not verify whether IIS worker '$RuntimeSid' can $Operation at '$Path'. Check effective access in Windows."
     }
@@ -180,14 +184,14 @@ function Assert-ClcRuntimeMinimum {
 }
 
 function Test-ClcRuntimeCanListParent {
-    param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups)
+    param([string] $Path,[string] $RuntimeSid,[string[]] $WorkerGroups,[byte[]] $ParentDescriptor,$Cache)
     $parent=[IO.Path]::GetDirectoryName($Path)
-    return ((Get-ClcWorkerAccess $parent $RuntimeSid $WorkerGroups 'list the parent directory for Read Attributes') -band 0x1) -ne 0
+    return ((Get-ClcWorkerAccess $parent $RuntimeSid $WorkerGroups 'list the parent directory for Read Attributes' $ParentDescriptor $Cache) -band 0x1) -ne 0
 }
 
 function Assert-ClcRuntimeAccess {
     param([string] $Path,[string] $RuntimeSid,[ValidateSet('Read','ReadFile','Logs','Traverse')][string] $Role,
-        [string[]] $WorkerGroups=@(),$Cache=$null,[byte[]] $Descriptor)
+        [string[]] $WorkerGroups=@(),$Cache=$null,[byte[]] $Descriptor,[byte[]] $ParentDescriptor)
     $required,$operation=switch ($Role) {
         Read     { 0x1200a9,'read and execute' }
         ReadFile { 0x120089,'read external application configuration' }
@@ -195,9 +199,9 @@ function Assert-ClcRuntimeAccess {
         Traverse { 0x20,'traverse the application namespace' }
     }
     $access=Get-ClcWorkerAccess $Path $RuntimeSid $WorkerGroups $operation $Descriptor $Cache
-    # NTFS can supply Read Attributes on a file through listing its parent.
-    if ($Role -ceq 'ReadFile' -and ($access -band $required) -eq 0x120009 -and
-        (Test-ClcRuntimeCanListParent $Path $RuntimeSid $WorkerGroups)) { $access=$access -bor 0x80 }
+    # NTFS can supply Read Attributes on a child through listing its parent.
+    if (($required -band (-bnot $access)) -eq 0x80 -and
+        (Test-ClcRuntimeCanListParent $Path $RuntimeSid $WorkerGroups $ParentDescriptor $Cache)) { $access=$access -bor 0x80 }
     Assert-ClcRuntimeMinimum $Path $RuntimeSid $access $required $operation
 }
 
@@ -220,18 +224,19 @@ function Assert-ClcInheritedAccess {
                 Stop-ClcError Clc.InsufficientRuntimeAccess "Could not verify inherited access for IIS worker '$RuntimeSid' on new $Role content under '$Path'. Check inheritance in Windows."
             }
             $minimum,$operation=switch ($Role) {
-                ConfigFile { 0x120009,'read a new configuration file' } # The Config directory was verified listable.
+                # The root and each projected parent have already been checked for listing access.
+                ConfigFile { 0x120009,'read a new configuration file' }
                 Logs {
-                    if ($directory) { 0x1000a7,'list, traverse and create entries in new log directories' }
+                    if ($directory) { 0x100027,'list, traverse and create entries in new log directories' }
                     else {
-                        $rights=0x12019f # Read and write a log file without execute.
+                        $rights=0x12011f # Read and write a log file without execute or file Read Attributes.
                         if (((Get-ClcWorkerAccess $Path $RuntimeSid $WorkerGroups 'maintain logs' $parent $cache) -band 0x40) -eq 0) {
                             $rights=$rights -bor 0x10000 # Delete on the file or Delete Child on the parent supports rotation.
                         }
                         $rights,'read, write and rotate new log files'
                     }
                 }
-                default { 0x1200a9,'read and execute newly deployed application content' }
+                default { 0x120029,'read and execute newly deployed application content' }
             }
             $access=Get-ClcWorkerAccess $Path $RuntimeSid $WorkerGroups $operation $child $cache
             Assert-ClcRuntimeMinimum $Path $RuntimeSid $access $minimum $operation
@@ -251,7 +256,7 @@ function Assert-ClcKeyAccess {
             Directory { 0x100023 } # Synchronize, traverse, list and add file.
             File      { $fileRead }
         }
-        $access=Get-ClcEffectiveAccess $descriptor $RuntimeSid $WorkerGroups $Cache
+        $access=Get-ClcEffectiveAccess $descriptor $RuntimeSid Worker $WorkerGroups $Cache
         if ($Kind -ceq 'Root' -and ($access -band $required) -eq ($required -bxor 0x80) -and
             (Test-ClcRuntimeCanListParent $Path $RuntimeSid $WorkerGroups)) {
             $access=$access -bor 0x80
@@ -260,7 +265,7 @@ function Assert-ClcKeyAccess {
         if ($Kind -ne 'File') {
             # The writer writes through its create handle. Later opens need rename and read access.
             $child=[Clc.Host.Native]::InheritedDescriptor($descriptor,$RuntimeSid,$false)
-            $fileAccess=Get-ClcEffectiveAccess $child $RuntimeSid $WorkerGroups $Cache
+            $fileAccess=Get-ClcEffectiveAccess $child $RuntimeSid Worker $WorkerGroups $Cache
             if (($fileAccess -band $fileRead) -ne $fileRead -or
                 (($fileAccess -band 0x10000) -eq 0 -and ($access -band 0x40) -eq 0)) {
                 Stop-ClcError Clc.RuntimeAccess
@@ -309,7 +314,6 @@ function Assert-ClcSafeDescendants {
 function Assert-ClcHostDirectoryAccess {
     param($Layout,[string] $RuntimeSid,[string[]] $WorkerGroups,[switch] $Scaffold)
     Assert-ClcRuntimeAccess $Layout.application $RuntimeSid Read $WorkerGroups
-    Assert-ClcInheritedAccess $Layout.application $RuntimeSid $WorkerGroups Application
     $configRoot=Join-Path $Layout.root 'Config'
     Assert-ClcRuntimeAccess $configRoot $RuntimeSid Read $WorkerGroups
     if (-not $Scaffold -or (Test-ClcStorageEntry $Layout.config)) {
@@ -317,12 +321,21 @@ function Assert-ClcHostDirectoryAccess {
     }
     if ($Scaffold) {
         Assert-ClcRuntimeAccess $Layout.root $RuntimeSid Traverse $WorkerGroups
+        Assert-ClcInheritedAccess $Layout.application $RuntimeSid $WorkerGroups Application
         Assert-ClcInheritedAccess $configRoot $RuntimeSid $WorkerGroups ConfigFile
     }
     Assert-ClcRuntimeAccess $Layout.logs $RuntimeSid Logs $WorkerGroups
     Assert-ClcInheritedAccess $Layout.logs $RuntimeSid $WorkerGroups Logs
     Assert-ClcSafeDescendants $configRoot
     Assert-ClcSafeDescendants $Layout.keys -KeyRuntimeSid $RuntimeSid -WorkerGroups $WorkerGroups
+}
+
+function Read-ClcConfigurationFile {
+    param($Layout,[Collections.Generic.List[IDisposable]] $Handles)
+    try { return Read-ClcHeldFile $Layout.config $Handles 4194304 -NoCapture }
+    catch [UnauthorizedAccessException] {
+        Stop-ClcError Clc.InsufficientAccess "Grant deployment account '$(Get-ClcCallerSid)' read access to '$($Layout.config)'."
+    }
 }
 
 function Open-ClcHostContext {
@@ -356,9 +369,21 @@ function Open-ClcHostContext {
         if (-not $Recovery) {
             Assert-ClcCallerAccess $layout.deployment 6 'create deployment records and attempt directories'
         }
-        if ($null -eq $HeldLock -and (Test-ClcStorageEntry $layout.lock)) {
-            Assert-ClcStoragePath $layout.lock
-            Assert-ClcCallerAccess $layout.lock 0x12019f 'open the deployment lock for reading and writing' -AllowParentReadAttributes
+        if ($null -eq $HeldLock) {
+            if (Test-ClcStorageEntry $layout.lock) {
+                $lockFacts=Assert-ClcStoragePath $layout.lock -PassThru
+                if ($lockFacts.Attributes -band [IO.FileAttributes]::ReadOnly) {
+                    Stop-ClcError Clc.InsufficientAccess "Clear the Read-only attribute on '$($layout.lock)' so the deployment lock can be opened for writing."
+                }
+                if ([IO.FileInfo]::new($layout.lock).Length -ne 0) {
+                    Stop-ClcError Clc.UnsafePath "The deployment lock '$($layout.lock)' must be empty. Preserve it and check for an unexpected file."
+                }
+                Assert-ClcCallerAccess $layout.lock 0x12019f 'open the deployment lock for reading and writing' -AllowParentReadAttributes
+            } else {
+                $descriptor=[Clc.Host.Native]::InheritedDescriptor((Get-ClcSecurityDescriptor $layout.deployment),$null,$false)
+                Assert-ClcCallerAccess $layout.lock 0x12019f 'reopen a new deployment lock for reading and writing' $descriptor -AllowParentReadAttributes
+            }
+            Assert-ClcRecordPublication $layout.state -Replace -ObserveOnly
         }
         $runtime=Get-ClcHostingRuntime $manager
         $findings=[Collections.Generic.List[object]]::new()
@@ -380,6 +405,10 @@ function Open-ClcHostContext {
             $configurationInfo=[IO.FileInfo]::new($layout.config)
             if ($configurationInfo.Length -le 0 -or $configurationInfo.Length -gt 4194304) {
                 $findings.Add(@{code='Clc.ConfigurationInvalid';message='Provision a nonempty external configuration file of at most 4 MiB.'})
+            } elseif ($null -eq $HeldLock) {
+                $handles=[Collections.Generic.List[IDisposable]]::new()
+                try { $null=Read-ClcConfigurationFile $layout $handles }
+                finally { foreach ($handle in $handles) { $handle.Dispose() } }
             }
             if ($null -ne $sid) {
                 try { Assert-ClcHostDirectoryAccess $layout $sid $workerGroups }

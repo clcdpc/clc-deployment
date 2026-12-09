@@ -180,6 +180,7 @@ function Initialize-ClcDeploymentHost {
             } catch { Stop-ClcError Clc.ConfigurationInvalid 'Could not provision and verify the protected Config\application.json. Check the destination and its inherited permissions.' }
             $result.configurationProvisioned=$true
         }
+        Assert-ClcRecordPublication $layout.state
         try {
             foreach ($binding in $bindings) {
                 Assert-ClcTlsRegistrationAvailable $binding

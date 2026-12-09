@@ -19,6 +19,31 @@ Describe 'Minimum runtime access with Windows Authz and modeled IIS worker group
     }
     AfterEach { Remove-Variable ClcWorkerSecurity -Scope Global -ErrorAction SilentlyContinue }
 
+    It 'keeps the same SID in distinct deployment and worker authorization contexts' {
+        $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $observationGroup=@($identity.Groups.Value | Where-Object {
+                $_ -in @('S-1-2-0','S-1-2-1','S-1-5-2','S-1-5-3','S-1-5-4','S-1-5-6','S-1-5-13','S-1-5-14') -or
+                $_ -like 'S-1-5-64-*' -or $_ -like 'S-1-5-5-*'
+            }) | Select-Object -First 1
+        } finally { $identity.Dispose() }
+        $observationGroup | Should -Not -BeNullOrEmpty
+        $groups=if ($observationGroup -eq 'S-1-5-3') { $service } else { $batch }
+        $descriptor=New-WorkerDescriptor "(A;;FR;;;$observationGroup)(A;;FW;;;$pool)(A;;0x20;;;$($groups[-1]))"
+        $cache=[Collections.Generic.Dictionary[string,long]]::new()
+        $deployment=Invoke-TestPrivate Get-ClcEffectiveAccess @($descriptor,$sid,'Deployment',@(),$cache)
+        $withoutPool=Invoke-TestPrivate Get-ClcEffectiveAccess @($descriptor,$sid,'Worker',@(),$cache)
+        $worker=Invoke-TestPrivate Get-ClcEffectiveAccess @($descriptor,$sid,'Worker',$groups,$cache)
+        ($deployment -band 0x1) | Should -Be 1
+        ($withoutPool -band 0x3) | Should -Be 0
+        ($worker -band 0x23) | Should -Be 0x22
+        $cache.Count | Should -Be 3
+
+        $withDeny=New-WorkerDescriptor "(D;;0x1;;;$pool)(A;;FR;;;$sid)"
+        ((Invoke-TestPrivate Get-ClcEffectiveAccess @($withDeny,$sid,'Worker',$batch,$cache)) -band 1) | Should -Be 0
+        ((Invoke-TestPrivate Get-ClcEffectiveAccess @($withDeny,$sid,'Deployment',@(),$cache)) -band 1) | Should -Be 1
+    }
+
     It 'honors group allows and denies on Config and application.json for each logon policy' {
         $global:ClcWorkerSecurity=New-WorkerDescriptor "(D;;0x1;;;S-1-5-32-568)(A;;0x1200a9;;;$sid)"
         { Invoke-TestPrivate Assert-ClcRuntimeAccess @('Config\application.json',$sid,'ReadFile',$batch) } |

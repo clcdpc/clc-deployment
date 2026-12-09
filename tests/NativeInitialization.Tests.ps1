@@ -274,7 +274,7 @@ namespace Clc.Test {
                     Assert-NativeProbeDirectory $child.FullName $RuntimeSid $grants[$child.Name]
                     foreach ($file in $child.EnumerateFileSystemInfos()) {
                         # The record writer generates this GUID independently of the probe.
-                        if ($child.Name -ceq 'Deployment' -and $file.Name -cmatch '\A\.clc-record-[a-f0-9]{32}\.tmp\z') {
+                        if ($child.Name -ceq 'Deployment' -and $file.Name -cmatch '\A\.clc-(?:record-[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.tmp\z') {
                             Invoke-TestPrivate Stop-ClcError @('Clc.RecordTemporaryPreserved',
                                 'IIS qualification cleanup preserved the scaffold because it could not verify ownership of a record-publication temporary file.')
                         }
@@ -314,7 +314,7 @@ Describe 'Native IIS probe cleanup' {
             hostRecord=(Join-Path $deployment 'host.json');state=(Join-Path $deployment 'state.json')}
         $target=@{ApplicationId="iis-ci-$nonce";TargetId="dev-ci-$nonce";SiteName="site-ci-$nonce";
             ApplicationPoolName="pool-ci-$nonce";applicationRoot=$layout.application}
-        $temporary=Join-Path $deployment ('.clc-record-'+[guid]::NewGuid().ToString('N')+'.tmp')
+        $temporary=Join-Path $deployment ('.clc-'+[guid]::NewGuid().ToString('D')+'.tmp')
         $null=[IO.Directory]::CreateDirectory($deployment)
         [IO.File]::WriteAllText($temporary,'partial record')
         [IO.File]::WriteAllText($layout.state,'state record')
@@ -513,7 +513,14 @@ Describe 'Public native IIS initialization' {
                     Write-Information "Native orphan HTTP.sys $kind registration blocked SNI and non-SNI Preview and non-SNI Initialize before scaffold changes. The owned registration was unchanged and Preview passed after removal." -InformationAction Continue
                 }
             }
-            $initialized=@(Initialize-ClcDeploymentHost -Operation Initialize @inputs @settings)
+            $adminGroup=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+            if ($directCredential) { Add-LocalGroupMember -SID $adminGroup -Member $user -ErrorAction Stop }
+            try {
+                if ($directCredential) { (Get-LocalGroupMember -SID $adminGroup).SID.Value | Should -Contain $runtimeSid }
+                $initialized=@(Initialize-ClcDeploymentHost -Operation Initialize @inputs @settings)
+            } finally {
+                if ($directCredential) { Remove-LocalGroupMember -SID $adminGroup -Member $user -ErrorAction Stop }
+            }
             $initialized.Count | Should -Be 1
             $initialized[0] | Should -BeOfType ([pscustomobject])
             $initialized[0].status | Should -BeExactly 'InitializedNeedsConfiguration'
@@ -695,7 +702,7 @@ Describe 'Public native IIS initialization' {
                 if ($directCredential) {
                     Assert-NativeKeyRootAccess (Join-Path $TestDrive "key-access-$nonce") $user $password
                     Assert-NativeConfigurationAccess (Join-Path $TestDrive "config-access-$nonce") $user $password
-                    Write-Information 'Native direct credential commissioning verified runtime grants, protected IIS credentials and ReadyForFirstDeployment.' -InformationAction Continue
+                    Write-Information 'Native direct credential commissioning accepted a user in Administrators and verified runtime grants, protected IIS credentials and ReadyForFirstDeployment.' -InformationAction Continue
                 }
             }
 
@@ -718,7 +725,6 @@ Describe 'Public native IIS initialization' {
                 (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisHash
             }
             if ($CredentialHandoff) {
-                $adminGroup=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
                 $runner=[Security.Principal.SecurityIdentifier]::new((Invoke-TestPrivate Get-ClcCallerSid))
                 $changed=@($layout.application,(Split-Path -Parent $layout.config),$layout.inbox,$layout.deployment,$layout.hostRecord)
                 $original=@{}

@@ -61,18 +61,29 @@ function Stop-ClcApplication {
     Assert-ClcQuiescent $Context
 }
 
+function Get-ClcUnusedReadinessRecords {
+    param([string] $DiagnosticPrefix)
+    $records=@{startup=$DiagnosticPrefix+'-startup.json';commissioned=$DiagnosticPrefix+'-commissioned.json'}
+    foreach ($path in $records.Values) {
+        if (Test-ClcStorageEntry $path) {
+            Stop-ClcError Clc.ContentDrift "The readiness record '$path' already exists. Preserve it and inspect the attempt."
+        }
+    }
+    return $records
+}
+
 function Start-ClcApplication {
-    param($Context,$Manifest,$Configuration,[string] $DiagnosticPrefix)
+    param($Context,$Manifest,$Configuration,$ReadinessRecords)
     $Context.ignoreLiveWebConfig=$false
     Assert-ClcReplacementSafe $Context
     Invoke-ClcIisChange $Context StartPool
     Invoke-ClcIisChange $Context StartSite
     $null=Wait-ClcIisState $Context Started
-    $null=Wait-ClcApplicationReady $Context $Manifest $Configuration ($DiagnosticPrefix+'-startup.json')
+    $null=Wait-ClcApplicationReady $Context $Manifest $Configuration $ReadinessRecords.startup
     Assert-ClcEffectContext $Context
     $null=Get-ClcTreeInventory $Context.layout.application $Manifest.files -HostContext $Context
     Invoke-ClcIisChange $Context EnableStartup
-    $iis=Wait-ClcApplicationReady $Context $Manifest $Configuration ($DiagnosticPrefix+'-commissioned.json')
+    $iis=Wait-ClcApplicationReady $Context $Manifest $Configuration $ReadinessRecords.commissioned
     if (-not $iis.siteAutoStart -or -not $iis.poolAutoStart -or $iis.siteState -cne 'Started' -or
         $iis.poolState -cne 'Started' -or $iis.workerCount -ne 1) {
         Stop-ClcError Clc.IisStateUnknown 'Could not confirm the commissioned IIS site, pool, worker and automatic-start flags.'

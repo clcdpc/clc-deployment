@@ -54,7 +54,7 @@ function Restore-ClcIisDeployment {
             $iis.workerCount -gt 1 -or ($iis.poolState -ceq 'Stopped' -and $iis.workerCount -ne 0)) {
             Stop-ClcError Clc.IisStateUnknown 'Wait for stable IIS state and reconcile unexpected workers before explicit recovery.'
         }
-        $context.configurationFile=Read-ClcHeldFile $layout.config $handles 4194304 -NoCapture
+        $context.configurationFile=Read-ClcConfigurationFile $layout $handles
         $priorFiles=@(if ($null -ne $context.previous) {$context.previous.files})
         $candidateFiles=@()
         $mayHaveReplaced=$attempt.phase -cin @('Replacing','Checking','Ready')
@@ -63,7 +63,8 @@ function Restore-ClcIisDeployment {
             $candidateFiles=$candidate.files
             Assert-ClcCompatibleLayout $priorFiles $candidateFiles
         }
-        $live=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -HostContext $context
+        $workerContext=if (-not $mayHaveReplaced) { $context }
+        $live=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -HostContext $workerContext
         if ($attempt.backupVerified) {
             $null=Get-ClcTreeInventory $paths.backup $priorFiles
         } elseif ($mayHaveReplaced) {
@@ -85,6 +86,11 @@ function Restore-ClcIisDeployment {
             if ($restoreFiles.Count) { Assert-ClcPublicationTemporary $temporary }
             Assert-ClcApplicationPublication $context $live $restoreFiles -Restoring
         }
+        Assert-ClcRecordPublication $layout.state -Replace
+        Assert-ClcRecordPublication $paths.journal -Replace
+        if ($null -ne $context.previous) {
+            $readinessRecords=Get-ClcUnusedReadinessRecords (Join-Path $paths.root 'recovery-readiness')
+        }
         # Flush the rename metadata before allowing IIS effects. A visible marker still blocks retry.
         Write-ClcLocalRecord $paths.beforeRecovery $attempt
         try { Sync-ClcLocalRecordVolume $paths.beforeRecovery }
@@ -103,7 +109,7 @@ function Restore-ClcIisDeployment {
             Set-ClcApplicationFiles $context $paths.backup $priorFiles $priorFiles $temporary -Candidate $candidateFiles -Partial
         }
         if ($null -ne $context.previous) {
-            $iis=Start-ClcApplication $context $context.previous $configuration (Join-Path $paths.root 'recovery-readiness')
+            $iis=Start-ClcApplication $context $context.previous $configuration $readinessRecords
             $context.state.current=New-ClcCurrent $priorReference $configuration
             $status='RestoredPrevious'
             $releaseId=$context.previous.releaseId

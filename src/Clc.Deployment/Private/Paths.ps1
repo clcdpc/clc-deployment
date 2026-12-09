@@ -75,6 +75,8 @@ namespace Clc.Foundation {
         [DllImport("advapi32.dll", SetLastError=true)]
         private static extern bool GetKernelObjectSecurity(SafeFileHandle handle, uint requested, byte[] descriptor, uint length, out uint needed);
         private static IOException Failure() { return new IOException("Windows path observation failed.", new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error())); }
+        // An owned GUID leaf can extend a separately validated managed parent past MAX_PATH.
+        private static string NativePath(string path) => path.Length > 240 ? @"\\?\" + path : path;
         public static void CreateNewDirectory(string path) {
             if (!CreateDirectoryW(path, IntPtr.Zero)) {
                 throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
@@ -83,7 +85,7 @@ namespace Clc.Foundation {
         public static SafeFileHandle Open(string path) {
             // Metadata observation only. Read sharing with metadata-only access
             // does NOT constitute a byte or directory-rename lease.
-            var handle = CreateFileW(path, 0x20080, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+            var handle = CreateFileW(NativePath(path), 0x20080, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
             if (handle.IsInvalid) { handle.Dispose(); throw Failure(); }
             return handle;
         }
@@ -112,11 +114,19 @@ namespace Clc.Foundation {
             throw new IOException("Windows path observation failed.", new System.ComponentModel.Win32Exception(error));
         }
 
-        public static FileStream OpenDeploymentLock(string path) {
+        public static FileStream OpenDeploymentLock(string path, out bool created) {
             var handle = CreateFileW(path, 0xC0000000, 0, IntPtr.Zero, 4, 0x02200000, IntPtr.Zero);
+            int error = Marshal.GetLastWin32Error();
             if (handle.IsInvalid) { handle.Dispose(); throw Failure(); }
+            created = error != 183; // OPEN_ALWAYS reports ERROR_ALREADY_EXISTS for an existing lock.
             try { return new FileStream(handle, FileAccess.ReadWrite); }
             catch { handle.Dispose(); throw; }
+        }
+        public static SafeFileHandle OpenForDelete(string path) {
+            // Classic replacement also rejects a destination opened with delete sharing.
+            var handle = CreateFileW(path, 0x10000, 0, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+            if (handle.IsInvalid) { handle.Dispose(); throw Failure(); }
+            return handle;
         }
         public static void FlushVolume(string drive) {
             // GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING.
@@ -135,14 +145,16 @@ namespace Clc.Foundation {
             try { return new FileStream(handle, FileAccess.ReadWrite); }
             catch { DeleteOutput(handle); handle.Dispose(); throw; }
         }
-        public static string SecurityHash(SafeFileHandle handle) {
+        public static byte[] SecurityDescriptor(SafeFileHandle handle) {
             uint needed;
             GetKernelObjectSecurity(handle,7,null,0,out needed);
             if (needed==0 || needed>65536) throw Failure();
             var data=new byte[needed];
             if (!GetKernelObjectSecurity(handle,7,data,needed,out needed)) throw Failure();
-            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant();
+            return data;
         }
+        public static string SecurityHash(SafeFileHandle handle) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(SecurityDescriptor(handle))).ToLowerInvariant();
         public static void PublishOutput(SafeFileHandle handle, string destination, bool replace = false) {
             byte[] name = Encoding.Unicode.GetBytes(destination);
             int rootOffset = IntPtr.Size == 8 ? 8 : 4;
@@ -181,9 +193,9 @@ namespace Clc.Foundation {
         }
         public static string LongPath(string path) {
             var value = new StringBuilder(1024);
-            uint size = GetLongPathNameW(path, value, 1024);
+            uint size = GetLongPathNameW(NativePath(path), value, 1024);
             if (size == 0 || size >= 1024) throw Failure();
-            return value.ToString();
+            return path.Length > 240 ? value.ToString(4, (int)size-4) : value.ToString();
         }
         public static uint DirectoryCaseFlags(SafeFileHandle handle) {
             uint flags;
@@ -214,7 +226,7 @@ namespace Clc.Foundation {
         }
         public static bool HasNamedStreams(string path) {
             StreamInfo info;
-            IntPtr handle = FindFirstStreamW(path, 0, out info, 0);
+            IntPtr handle = FindFirstStreamW(NativePath(path), 0, out info, 0);
             if (handle == new IntPtr(-1)) {
                 if (Marshal.GetLastWin32Error() == 38) return false; // empty stream enumeration
                 throw Failure();
@@ -267,14 +279,15 @@ function Test-ClcPathAncestry {
 function Assert-ClcPathSpelling {
     param([string] $Path, [switch] $Temporary)
     if (-not $IsWindows) { Stop-ClcError Clc.UnsafePath 'Use native local Windows NTFS storage.' }
-    if ($Path.Length -gt 240 -or $Path -cnotmatch '^[A-Za-z]:\\' -or $Path.Substring(2).Contains(':')) {
+    $ownedLeaf=$Temporary -and $Path -cmatch '\\\.clc-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.tmp\z'
+    $boundedLength=if ($ownedLeaf) { $Path.LastIndexOf('\') } else { $Path.Length }
+    if ($boundedLength -gt 240 -or $Path -cnotmatch '^[A-Za-z]:\\' -or $Path.Substring(2).Contains(':')) {
         Stop-ClcError Clc.UnsafePath 'Use a full local drive path of at most 240 characters without a stream name.'
     }
     if ($Path.Length -gt 3) {
         $components=$Path.Substring(3).Split('\')
         for ($i=0;$i -lt $components.Count;$i++) {
-            $ownedLeaf=$Temporary -and $i -eq $components.Count-1 -and $components[$i] -cmatch '^\.clc-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.tmp$'
-            Assert-ClcPathComponent $components[$i] -AllowTemporary:$ownedLeaf
+            Assert-ClcPathComponent $components[$i] -AllowTemporary:($ownedLeaf -and $i -eq $components.Count-1)
         }
     }
     $driveTarget = [Clc.Foundation.NativePaths]::DriveTarget($Path.Substring(0,2))
