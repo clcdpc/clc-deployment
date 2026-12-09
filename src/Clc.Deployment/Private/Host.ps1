@@ -387,7 +387,7 @@ function Open-ClcHostContext {
             if (-not $Recovery) {
                 $prospective=Get-ClcAttemptPaths $layout ([guid]::NewGuid().ToString('D'))
                 Assert-ClcDeploymentPaths $layout $prospective @() @()
-                Assert-ClcPublicationTemporary $prospective.work -NewAttempt
+                Assert-ClcPublicationTemporary $prospective.work -Stage $prospective.stage
             }
         }
         $runtime=Get-ClcHostingRuntime $manager

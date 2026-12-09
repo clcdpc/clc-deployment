@@ -164,10 +164,10 @@ function Get-ClcApplicationDirectories {
     return ,$directories
 }
 
-function Assert-ClcApplicationFileWritable {
+function Assert-ClcApplicationEntryWritable {
     param([string] $Path,[uint32] $Attributes)
     if ($Attributes -band [IO.FileAttributes]::ReadOnly) {
-        Stop-ClcError Clc.InsufficientAccess "Clear the Read-only attribute on '$Path' before replacing or removing the file."
+        Stop-ClcError Clc.InsufficientAccess "Clear the Read-only attribute on '$Path' before replacing or removing this entry."
     }
 }
 
@@ -242,7 +242,7 @@ function Assert-ClcApplicationPublication {
             $existing=if ($existingFiles.Remove($file.path)) { Get-ClcSecurityDescriptor $path }
             $parentDescriptor=$directoryDescriptors[$parent][0]
             if ($null -ne $existing -and -not $projectedLive) {
-                Assert-ClcApplicationFileWritable $path ([IO.File]::GetAttributes($path))
+                Assert-ClcApplicationEntryWritable $path ([IO.File]::GetAttributes($path))
                 Assert-ClcCallerCanDelete $path $existing $parentDescriptor $accessCache
                 if ($CheckSharing) { Assert-ClcExistingEntrySharing $path $Live.pathFacts[$file.path] Replace }
             }
@@ -261,7 +261,7 @@ function Assert-ClcApplicationPublication {
             foreach ($relative in @($existingFiles)+$removedDirectories) {
                 Assert-ClcDeadline $clock
                 $path=Get-ClcManagedPath $root $relative
-                if ($existingFiles.Contains($relative)) { Assert-ClcApplicationFileWritable $path ([IO.File]::GetAttributes($path)) }
+                Assert-ClcApplicationEntryWritable $path ([IO.File]::GetAttributes($path))
                 $parentDescriptor=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($path))
                 Assert-ClcCallerCanDelete $path (Get-ClcSecurityDescriptor $path) $parentDescriptor $accessCache
                 if ($CheckSharing) { Assert-ClcExistingEntrySharing $path $Live.pathFacts[$relative] Remove }
@@ -280,17 +280,52 @@ function Assert-ClcApplicationPublication {
     Assert-ClcDeadline $clock
 }
 
+function Assert-ClcStagingAccess {
+    param([string] $Stage,[byte[]] $AttemptDescriptor,[object[]] $Files)
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $accessCache=[Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
+    $directories=[Collections.Generic.Dictionary[string,byte[]]]::new([StringComparer]::Ordinal)
+    $fileParents=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $rootDescriptor=[Clc.Host.Native]::InheritedDescriptor($AttemptDescriptor,$null,$true)
+    $directories.Add($Stage,$rootDescriptor)
+    Assert-ClcCallerAccess $Stage 0x120081 'enumerate and inspect the staging directory' $rootDescriptor $accessCache -AllowParentReadAttributes -ParentDescriptor $AttemptDescriptor
+    foreach ($file in $Files) {
+        Assert-ClcDeadline $clock
+        $parent=$Stage
+        foreach ($prefix in Get-ClcNamePrefixes $file.path) {
+            if ($prefix -ceq 'application') { continue }
+            $directory=Get-ClcManagedPath $Stage $prefix
+            if (-not $directories.ContainsKey($directory)) {
+                $parentDescriptor=$directories[$parent]
+                Assert-ClcCallerAccess $parent 4 "create the staging directory '$directory'" $parentDescriptor $accessCache
+                $child=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$true)
+                Assert-ClcCallerAccess $directory 0x120081 'enumerate and inspect the staging directory' $child $accessCache -AllowParentReadAttributes -ParentDescriptor $parentDescriptor
+                $directories.Add($directory,$child)
+            }
+            $parent=$directory
+        }
+        if ($fileParents.Add($parent)) {
+            $parentDescriptor=$directories[$parent]
+            Assert-ClcCallerAccess $parent 2 'create staged files' $parentDescriptor $accessCache
+            $child=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$false)
+            $path=Get-ClcManagedPath $Stage $file.path
+            Assert-ClcCallerAccess $path 0x120089 'reopen and verify staged files' $child $accessCache -AllowParentReadAttributes -ParentDescriptor $parentDescriptor
+        }
+    }
+}
+
 function Assert-ClcPublicationTemporary {
-    param([string] $Path,[switch] $NewAttempt)
+    # Every admitted archive contains a root web.config. Validate only projects that required layout.
+    param([string] $Path,[string] $Stage,[object[]] $Files=@(@{path='application/web.config'}))
     $parent=[IO.Path]::GetDirectoryName($Path)
-    $existing=if ($NewAttempt) { [IO.Path]::GetDirectoryName($parent) } else { $parent }
+    $existing=if ($Stage) { [IO.Path]::GetDirectoryName($parent) } else { $parent }
     Assert-ClcStoragePath $existing -Directory
-    if (-not $NewAttempt -and (Test-ClcStorageEntry $Path)) {
+    if (-not $Stage -and (Test-ClcStorageEntry $Path)) {
         Stop-ClcError Clc.ContentDrift "The application publication temporary file '$Path' already exists. Preserve it and inspect the attempt."
     }
     try {
         $parentDescriptor=Get-ClcSecurityDescriptor $existing
-        if ($NewAttempt) { $parentDescriptor=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$true) }
+        if ($Stage) { $parentDescriptor=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$true) }
         $descriptor=[Clc.Host.Native]::InheritedDescriptor($parentDescriptor,$null,$false)
     } catch {
         Stop-ClcError Clc.HostPreflightFailed "Could not verify inherited publication access at '$Path'. Check Windows permissions on '$existing'."
@@ -298,10 +333,11 @@ function Assert-ClcPublicationTemporary {
     Assert-ClcCallerAccess $parent 2 "create '$Path'" $parentDescriptor
     Assert-ClcCallerAccess $Path 0x40000 'change permissions for file publication' $descriptor
     Assert-ClcCallerCanDelete $Path $descriptor $parentDescriptor
-    if ($NewAttempt) {
+    if ($Stage) {
         Assert-ClcCallerAccess $parent 0x20084 'inspect the attempt directory and create staging directories' $parentDescriptor -AllowParentReadAttributes
         # The initial journal and retained manifest reopen files with the same inherited descriptor.
         Assert-ClcRecordReadbackAccess (Join-Path $parent 'attempt.json') $descriptor $parentDescriptor
+        Assert-ClcStagingAccess $Stage $parentDescriptor $Files
     }
 }
 
@@ -515,7 +551,8 @@ function Set-ClcApplicationFiles {
         Assert-ClcDeadline $clock
         Assert-ClcQuiescent $Context
         $destination=Get-ClcManagedPath $root $directory
-        Assert-ClcStoragePath $destination -Directory
+        $facts=Assert-ClcStoragePath $destination -Directory -PassThru
+        Assert-ClcApplicationEntryWritable $destination $facts.Attributes
         [IO.Directory]::Delete($destination,$false)
     }
     $null=Get-ClcTreeInventory $root $Selected -DeadlineClock $clock -HostContext $Context
@@ -527,6 +564,6 @@ function Assert-ClcPayloadUnchanged {
     try {
         $observed=Read-ClcHeldFile $Path $handles $File.length -NoCapture -Clock $Clock
         if ($observed.sha256 -cne $File.sha256 -or $observed.stream.Length -ne $File.length) { Stop-ClcError Clc.ContentDrift }
-        Assert-ClcApplicationFileWritable $Path $observed.facts.Attributes
+        Assert-ClcApplicationEntryWritable $Path $observed.facts.Attributes
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
