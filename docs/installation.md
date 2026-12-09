@@ -15,6 +15,8 @@ The extractor verifies the format-4 archive and module inventory and creates a n
 
 Use a fresh PowerShell process when switching pinned toolkit revisions. PowerShell retains loaded native helper types for the lifetime of the process. Legacy toolkits can still operate on their original single-binding schema 1 hosts. See the [local record contracts](contracts.md#local-deployment-records) before selecting an older release.
 
+When qualifying an existing host, Validate checks Logs directory access and permissions inherited by new log files and directories. Existing application logs can have different permissions. Verify access to the files the application reopens, appends to or rotates during application acceptance. [Runtime access policy](contracts.md#runtime-access-policy)
+
 ## Preview an unpublished candidate
 
 On an approved isolated qualification server, open a fresh, elevated x64 PowerShell 7 session with `pwsh.exe -NoLogo -NoProfile`. Paste the script with the full reviewed commit SHA from the pull request. It downloads that revision over HTTPS and uses an unused application ID to exercise native Preview. For a redirected profile, set `$candidateRoot` to a unique path in administrator-controlled scratch storage outside the runner workspace.

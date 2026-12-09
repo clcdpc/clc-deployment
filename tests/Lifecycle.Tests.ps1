@@ -3,8 +3,13 @@ BeforeAll {
     . "$PSScriptRoot/Support.ps1"
     if ($null -eq ('Clc.Test.LifecycleApplications' -as [type])) {
         Add-Type -TypeDefinition @'
+using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 namespace Clc.Test {
     public sealed class LifecycleApplications : List<Hashtable> {
         public Hashtable this[string path] => Find(app => (string)app["Path"] == path);
@@ -17,6 +22,16 @@ namespace Clc.Test {
                 ["EndPoint"]=new System.Net.IPEndPoint(System.Net.IPAddress.Any,int.Parse(parts[1])) };
             base.Add(entry);
             return entry;
+        }
+    }
+    public static class LifecycleDirectory {
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        public static SafeFileHandle OpenForListing(string path, FileShare share) {
+            var handle=CreateFileW(path,1,share,IntPtr.Zero,3,0x02000000,IntPtr.Zero);
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return handle;
         }
     }
 }
@@ -836,7 +851,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
     It 'rejects <Defect> before the recovery marker and retries the same attempt after correction' -Tag ClosureRecords -ForEach @(
         @{Defect='read-only state'},@{Defect='nonreplaceable state'},@{Defect='missing state creation'},
         @{Defect='unreadable new state'},@{Defect='unrenamable new state'},@{Defect='nonreplaceable journal'},
-        @{Defect='blocked readiness record'},@{Defect='occupied restoration temporary'},@{Defect='delete-sharing state reader'}
+        @{Defect='blocked readiness record'},@{Defect='occupied restoration temporary'},@{Defect='delete-sharing state reader'},
+        @{Defect='metadata-only state handle'}
     ) {
         $layout=$fixture.layout
         $sid=Invoke-TestPrivate Get-ClcCallerSid
@@ -874,6 +890,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
                 'blocked readiness record' { $obstruction=Join-Path $attempt.root 'recovery-readiness-commissioned.json' }
                 'occupied restoration temporary' { $obstruction=Join-Path $attempt.root 'restore.tmp' }
                 'delete-sharing state reader' { $reader=[IO.File]::Open($layout.state,'Open','Read','ReadWrite,Delete') }
+                'metadata-only state handle' { $reader=[Clc.Foundation.NativePaths]::Open($layout.state) }
             }
             if ($obstruction) { [IO.File]::WriteAllText($obstruction,'retained evidence') }
             { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'publication-check' } | Should -Throw -ErrorId 'Clc.*'
@@ -895,6 +912,115 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Get-TestTreeHashes $layout.application) | Should -BeExactly $previous
         (Test-ClcDeploymentHost @identity).status | Should -Be 'ReadyForDeployment'
         (Invoke-ClcIisDeployment @deploy).status | Should -Be 'Deployed'
+    }
+
+    It 'honors <Handle> when recovering to <Recovery>' -Tag ApplicationSharing -ForEach @(
+        @{ Handle='a read-sharing file reader'; Entry='static\candidate.bin'; Share='Read'; Recovery='RestoredEmpty'; Blocked=$true },
+        @{ Handle='a delete-sharing file reader'; Entry='static\candidate.bin'; Share='ReadWrite,Delete'; Recovery='RestoredEmpty'; Blocked=$false },
+        @{ Handle='a read-sharing directory handle'; Entry='static'; Share='Read'; Recovery='RestoredEmpty'; Blocked=$true },
+        @{ Handle='a delete-sharing directory handle'; Entry='static'; Share='ReadWrite,Delete'; Recovery='RestoredEmpty'; Blocked=$false },
+        @{ Handle='a delete-sharing file reader'; Entry='Probe.dll'; Share='ReadWrite,Delete'; Recovery='RestoredPrevious'; Blocked=$true },
+        @{ Handle='a metadata-only file handle'; Entry='Probe.dll'; Share=$null; Recovery='RestoredPrevious'; Blocked=$true }
+    ) {
+        $layout=$fixture.layout
+        $restorePrevious=$Recovery -ceq 'RestoredPrevious'
+        if ($restorePrevious) {
+            $prior=New-LifecycleRelease $fixture 1
+            $null=Invoke-ClcIisDeployment @prior
+        }
+        $previousTree=Get-TestTreeHashes $layout.application
+        $release=New-LifecycleRelease $fixture 2 -ExtraPath 'static\candidate.bin'
+        $fixture.health=$false
+        { Invoke-ClcIisDeployment @release } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $fixture.health=$true
+        $fixture.site.State | Should -BeExactly 'Stopped'
+        $fixture.pool.State | Should -BeExactly 'Stopped'
+        $fixture.manager.WorkerProcesses.Count | Should -Be 0
+        $fixture.operations.Clear()
+        $attempt=Get-UnresolvedAttempt $fixture
+        $marker=Join-Path $attempt.root 'before-recovery.json'
+        $journal=Join-Path $attempt.root 'attempt.json'
+        (Invoke-TestPrivate Read-ClcLocalRecord @($journal,'attempt')).backupVerified | Should -BeTrue
+        $manifest=Get-Content -LiteralPath (Join-Path $attempt.root 'manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+        $failedTree=Get-TestTreeHashes $layout.application
+        $stateHash=(Get-FileHash -LiteralPath $layout.state).Hash
+        $path=Join-Path $layout.application $Entry
+        $reader=if (-not $Share) { [Clc.Foundation.NativePaths]::Open($path) }
+            elseif ([IO.Directory]::Exists($path)) { [Clc.Test.LifecycleDirectory]::OpenForListing($path,$Share) }
+            else { [IO.File]::Open($path,'Open','Read',$Share) }
+        try {
+            $inventory=Invoke-TestPrivate Get-ClcTreeInventory @($layout.application,$manifest.files)
+            $inventory.files.Count | Should -Be $manifest.files.Count
+            if ($Blocked) {
+                { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'sharing' } |
+                    Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*'$path'*Close conflicting handles*"
+                [IO.File]::Exists($marker) | Should -BeFalse
+                (Invoke-TestPrivate Read-ClcLocalRecord @($journal,'attempt')).phase | Should -BeExactly 'PreparingRecovery'
+                (Get-FileHash -LiteralPath $layout.state).Hash | Should -BeExactly $stateHash
+                (Get-TestTreeHashes $layout.application) | Should -BeExactly $failedTree
+                $fixture.operations.Count | Should -Be 0
+            } else {
+                $result=Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'sharing'
+                @([IO.Directory]::GetFileSystemEntries($layout.application)).Count | Should -Be 0
+            }
+        } finally { $reader.Dispose() }
+        if ($Blocked) { $result=Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'sharing' }
+        $result.attemptId | Should -BeExactly $attempt.id
+        $result.status | Should -BeExactly $Recovery
+        (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+        (Get-TestTreeHashes $layout.application) | Should -BeExactly $previousTree
+        if ($restorePrevious) {
+            $result.releaseId | Should -BeExactly 'v1-0-0-dev-1'
+            $result.workerCount | Should -Be 1
+            [IO.File]::Exists((Join-Path $attempt.root 'recovery-readiness-commissioned.json')) | Should -BeTrue
+        } else {
+            @([IO.Directory]::GetFileSystemEntries($layout.application)).Count | Should -Be 0
+        }
+    }
+
+    It 'handles a native reader when deploying to a <SiteState> site' -Tag ApplicationSharing -ForEach @(
+        @{SiteState='Started'},@{SiteState='Stopped'}
+    ) {
+        $prior=New-LifecycleRelease $fixture 1
+        $null=Invoke-ClcIisDeployment @prior
+        $next=New-LifecycleRelease $fixture 2
+        $layout=$fixture.layout
+        $path=Join-Path $layout.application 'Probe.dll'
+        $before=Get-TestTreeHashes $layout.application
+        $stateHash=(Get-FileHash -LiteralPath $layout.state).Hash
+        $attempts=@([IO.Directory]::GetDirectories($layout.deployment,'attempt-*'))
+        $fixture.operations.Clear()
+        if ($SiteState -ceq 'Stopped') {
+            $fixture.site.State=$fixture.pool.State='Stopped'
+            $fixture.manager.WorkerProcesses=@()
+        } else {
+            Mock Invoke-ClcIisChange -ModuleName Clc.Deployment -ParameterFilter { $Operation -ceq 'StopPool' } {
+                $f=$global:ClcTestLifecycle
+                $f.operations.Add($Operation)
+                $f.workerReader.Dispose()
+                $f.pool.State='Stopped'
+                $f.manager.WorkerProcesses=@()
+            }
+        }
+        $reader=[IO.File]::Open($path,'Open','Read','Read')
+        $fixture.workerReader=$reader
+        try {
+            if ($SiteState -ceq 'Stopped') {
+                { Invoke-ClcIisDeployment @next } |
+                    Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*'$path'*Close conflicting handles*"
+                (Get-FileHash -LiteralPath $layout.state).Hash | Should -BeExactly $stateHash
+                @([IO.Directory]::GetDirectories($layout.deployment,'attempt-*')) | Should -Be $attempts
+                (Get-TestTreeHashes $layout.application) | Should -BeExactly $before
+                $fixture.operations.Count | Should -Be 0
+            } else {
+                $result=Invoke-ClcIisDeployment @next
+                $reader.CanRead | Should -BeFalse
+            }
+        } finally { $reader.Dispose() }
+        if ($SiteState -ceq 'Stopped') { $result=Invoke-ClcIisDeployment @next }
+        $result.status | Should -BeExactly 'Deployed'
+        $result.workerCount | Should -Be 1
+        [IO.File]::ReadAllText($path) | Should -BeExactly 'synthetic release 2'
     }
 
     It 'removes candidate-only files and directories unreadable to IIS during <Recovery>' -Tag ClosureLifecycle -ForEach @(
@@ -1337,7 +1463,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         } finally { Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)" }
     }
 
-    It 'recovers an intact prior release with read-only content and without Delete access' -Tag PublicationAdmission,ClosurePermissions {
+    It 'recovers an intact prior release with a reader, read-only content and without Delete access' -Tag PublicationAdmission,ClosurePermissions,ApplicationSharing {
         $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/keep.txt'
         (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
         Mock Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -ParameterFilter { $Root -like '*\stage' } {
@@ -1352,14 +1478,19 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $sid=Invoke-TestPrivate Get-ClcCallerSid
         $live=Get-TestTreeHashes $root
         $attributes=[IO.File]::GetAttributes($entry)
+        $fixture.site.State=$fixture.pool.State='Stopped'
+        $fixture.manager.WorkerProcesses=@()
+        $reader=$null
         try {
             Set-LifecycleDacl $parent "(D;;0x40;;;$sid)(A;OICI;FA;;;$sid)"
             Set-LifecycleDacl $entry "(D;;0x10000;;;$sid)(A;;FA;;;$sid)"
             [IO.File]::SetAttributes($entry,$attributes -bor [IO.FileAttributes]::ReadOnly)
+            $reader=[IO.File]::Open($entry,'Open','Read','Read')
             (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
             (Get-TestTreeHashes $root) | Should -BeExactly $live
             ([IO.File]::GetAttributes($entry) -band [IO.FileAttributes]::ReadOnly) | Should -Be ([IO.FileAttributes]::ReadOnly)
         } finally {
+            if ($reader) { $reader.Dispose() }
             [IO.File]::SetAttributes($entry,$attributes)
             Set-LifecycleDacl $entry "(A;;FA;;;$sid)"
             Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)"

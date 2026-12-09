@@ -52,11 +52,12 @@ function Invoke-ClcIisDeployment {
         $paths=Get-ClcAttemptPaths $layout $reference.attemptId
         Assert-ClcDeploymentPaths $layout $paths $previousFiles $manifest.files
         Assert-ClcPublicationTemporary $paths.work -NewAttempt
-        Assert-ClcApplicationPublication $context @{files=$previousFiles;directories=$context.liveDirectories} $manifest.files -CheckRollback
+        $checkSharing=Test-ClcIisStopped (Get-ClcLiveIisState $context)
+        Assert-ClcApplicationPublication $context $context.live $manifest.files -CheckRollback -CheckSharing:$checkSharing
         if ($previousFiles.Count) {
             # Interrupted removal can leave a retiring parent in place with its original ACL.
             $after=@{files=$manifest.files;directories=(Get-ClcApplicationDirectories $manifest.files)}
-            Assert-ClcApplicationPublication $context $after $previousFiles -Restoring -RetiringDirectories $context.liveDirectories
+            Assert-ClcApplicationPublication $context $after $previousFiles -Restoring -RetiringDirectories $context.live.directories
         }
         $stageVolume=Get-ClcVolumeCapacity $layout.deployment
         $candidateSize=Get-ClcPayloadFootprint $manifest.files $stageVolume.allocationUnit

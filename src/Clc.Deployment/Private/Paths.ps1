@@ -45,6 +45,28 @@ namespace Clc.Foundation {
             public long Size;
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 296)] public string Name;
         }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct UnicodeString {
+            public ushort Length, MaximumLength;
+            public IntPtr Buffer;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ObjectAttributes {
+            public int Length;
+            public IntPtr RootDirectory, ObjectName;
+            public uint Attributes;
+            public IntPtr SecurityDescriptor, SecurityQualityOfService;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoStatusBlock {
+            public IntPtr Status;
+            public UIntPtr Information;
+        }
+        [DllImport("ntdll.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int NtOpenFile(out SafeFileHandle handle, uint access, in ObjectAttributes attributes,
+            out IoStatusBlock status, uint share, uint options);
+        [DllImport("ntdll.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern uint RtlNtStatusToDosError(int status);
         [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
         private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
         [DllImport("kernel32.dll", SetLastError=true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -122,11 +144,30 @@ namespace Clc.Foundation {
             try { return new FileStream(handle, FileAccess.ReadWrite); }
             catch { handle.Dispose(); throw; }
         }
-        public static SafeFileHandle OpenForDelete(string path) {
-            // Classic replacement also rejects a destination opened with delete sharing.
-            var handle = CreateFileW(path, 0x10000, 0, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        public static SafeFileHandle OpenForDelete(string path, bool directory, bool replace) {
+            // Removal is compatible with existing readers that share Delete.
+            var handle = CreateFileW(path, 0x10000, replace ? 0u : 7u, IntPtr.Zero, 3,
+                directory ? 0x02200000u : 0x00200000u, IntPtr.Zero);
             if (handle.IsInvalid) { handle.Dispose(); throw Failure(); }
-            return handle;
+            if (!replace) return handle;
+            handle.Dispose();
+            // Classic replacement also conflicts with metadata-only handles, which bypass share checks.
+            // NTFS FILE_RESERVE_OPFILTER rejects existing opens. The caller observes and closes it without requesting an oplock.
+            string nativePath = @"\??\" + path;
+            IntPtr buffer = Marshal.StringToHGlobalUni(nativePath);
+            try {
+                IntPtr name = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());
+                try {
+                    ushort length = checked((ushort)(nativePath.Length * 2));
+                    Marshal.StructureToPtr(new UnicodeString { Length=length, MaximumLength=checked((ushort)(length+2)), Buffer=buffer }, name, false);
+                    var attributes = new ObjectAttributes { Length=Marshal.SizeOf<ObjectAttributes>(), ObjectName=name, Attributes=0x40 };
+                    // FILE_READ_ATTRIBUTES, all shares, FILE_OPEN_REPARSE_POINT | FILE_RESERVE_OPFILTER | FILE_NON_DIRECTORY_FILE.
+                    int status = NtOpenFile(out handle, 0x80, in attributes, out _, 7, 0x00300040);
+                    if (status == 0) return handle;
+                    handle.Dispose();
+                    throw new System.ComponentModel.Win32Exception((int)RtlNtStatusToDosError(status));
+                } finally { Marshal.FreeHGlobal(name); }
+            } finally { Marshal.FreeHGlobal(buffer); }
         }
         public static void FlushVolume(string drive) {
             // GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING.
@@ -352,6 +393,25 @@ function Get-ClcDirectoryCaseFlags {
     param([Microsoft.Win32.SafeHandles.SafeFileHandle] $Handle)
     try { return [Clc.Foundation.NativePaths]::DirectoryCaseFlags($Handle) }
     catch { Stop-ClcError Clc.UnsafePath 'Could not inspect native directory case sensitivity.' }
+}
+
+function Assert-ClcExistingEntrySharing {
+    param([string] $Path,$Facts,[switch] $Replace)
+    $directory=[bool]($Facts.Attributes -band [IO.FileAttributes]::Directory)
+    try {
+        $handle=[Clc.Foundation.NativePaths]::OpenForDelete($Path,$directory,[bool]$Replace)
+        try { $opened=[Clc.Foundation.NativePaths]::Observe($handle) }
+        finally { $handle.Dispose() }
+    } catch {
+        $operation=if ($Replace) { 'replace' } else { 'remove' }
+        Stop-ClcError Clc.InsufficientAccess "Could not verify that deployment account '$(Get-ClcCallerSid)' can $operation '$Path'. Close conflicting handles and check Delete on the entry or Delete Child on its parent."
+    }
+    if ($opened.VolumeId -cne $Facts.VolumeId -or $opened.FileId -cne $Facts.FileId -or
+        $opened.CanonicalPath -ine $Path -or $opened.PhysicalPath -ine $Facts.PhysicalPath -or
+        ($opened.Attributes -band 0x400) -ne 0 -or (($opened.Attributes -band 0x10) -ne 0) -ne $directory -or
+        (-not $directory -and $opened.LinkCount -ne 1)) {
+        Stop-ClcError Clc.UnsafePath "The identity of '$Path' changed during publication preflight."
+    }
 }
 
 function Assert-ClcNoNamedStreams {

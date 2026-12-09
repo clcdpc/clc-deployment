@@ -38,11 +38,14 @@ function Assert-ClcEffectContext {
     $Context.bindings=$bindings
 }
 
+function Test-ClcIisStopped {
+    param($Iis)
+    return $Iis.siteState -ceq 'Stopped' -and $Iis.poolState -ceq 'Stopped' -and $Iis.workerCount -eq 0
+}
 function Assert-ClcQuiescent {
     param($Context)
     $iis=Get-ClcLiveIisState $Context
-    if ($iis.siteState -cne 'Stopped' -or $iis.poolState -cne 'Stopped' -or $iis.workerCount -ne 0 -or
-        $iis.siteAutoStart -or $iis.poolAutoStart) {
+    if (-not (Test-ClcIisStopped $iis) -or $iis.siteAutoStart -or $iis.poolAutoStart) {
         Stop-ClcError Clc.IisStateUnknown 'Replacement requires a stopped site, stopped pool, zero workers and disabled automatic startup.'
     }
 }

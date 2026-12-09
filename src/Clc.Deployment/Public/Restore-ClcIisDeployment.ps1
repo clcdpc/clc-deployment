@@ -84,7 +84,8 @@ function Restore-ClcIisDeployment {
         Assert-ClcEffectContext $context -ProposedApplicationRoot $restoreRoot
         if ($mayHaveReplaced) {
             if ($restoreFiles.Count) { Assert-ClcPublicationTemporary $temporary }
-            Assert-ClcApplicationPublication $context $live $restoreFiles -Restoring
+            $checkSharing=Test-ClcIisStopped (Get-ClcLiveIisState $context)
+            Assert-ClcApplicationPublication $context $live $restoreFiles -Restoring -CheckSharing:$checkSharing
         }
         Assert-ClcRecordPublication $layout.state -Replace
         Assert-ClcRecordPublication $paths.journal -Replace

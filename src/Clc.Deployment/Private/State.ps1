@@ -117,19 +117,7 @@ function Assert-ClcRecordPublication {
         if ($facts.Attributes -band [IO.FileAttributes]::ReadOnly) {
             Stop-ClcError Clc.InsufficientAccess "Clear the Read-only attribute on '$Path' before replacing the deployment record."
         }
-        if (-not $ObserveOnly) {
-            try {
-                $handle=[Clc.Foundation.NativePaths]::OpenForDelete($Path)
-                try { $opened=[Clc.Foundation.NativePaths]::Observe($handle) }
-                finally { $handle.Dispose() }
-            } catch {
-                Stop-ClcError Clc.InsufficientAccess "Verify that deployment account '$(Get-ClcCallerSid)' can replace '$Path'. Check Delete on the record, Delete Child on its parent, and conflicting handles."
-            }
-            if ($opened.VolumeId -cne $facts.VolumeId -or $opened.FileId -cne $facts.FileId -or $opened.LinkCount -ne 1 -or
-                ($opened.Attributes -band 0x410) -ne 0 -or $opened.CanonicalPath -ine $Path) {
-                Stop-ClcError Clc.UnsafePath "Deployment record '$Path' changed identity during replacement preflight."
-            }
-        }
+        if (-not $ObserveOnly) { Assert-ClcExistingEntrySharing $Path $facts -Replace }
     } elseif (Test-ClcStorageEntry $Path) {
         Stop-ClcError Clc.ContentDrift "The deployment record '$Path' already exists. Preserve it and inspect the attempt."
     }
@@ -299,5 +287,5 @@ function Assert-ClcHostState {
         Stop-ClcError Clc.IisSettings 'Verify both automatic-start flags on the commissioned site and pool.'
     }
     $files=@(if ($null -ne $Context.previous) { $Context.previous.files })
-    $Context.liveDirectories=(Get-ClcTreeInventory $Context.layout.application $files -HostContext $Context).directories
+    $Context.live=Get-ClcTreeInventory $Context.layout.application $files -HostContext $Context
 }

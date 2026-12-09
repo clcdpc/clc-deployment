@@ -116,6 +116,7 @@ function Get-ClcTreeInventory {
             }
         }
         $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $pathFacts=[Collections.Generic.Dictionary[string,Clc.Foundation.PathFacts]]::new([StringComparer]::Ordinal)
         $actualDirectories=[Collections.Generic.List[string]]::new()
         $queue=[Collections.Generic.Queue[object]]::new(); $queue.Enqueue(@{path=$Root;facts=$rootFacts})
         $files=[Collections.Generic.List[object]]::new(); $total=0L; $count=0
@@ -129,6 +130,7 @@ function Get-ClcTreeInventory {
                 if (-not $seen.Add($relative)) { Stop-ClcError Clc.ContentDrift }
                 $directory=([IO.File]::GetAttributes($entry) -band [IO.FileAttributes]::Directory) -ne 0
                 $facts=Get-ClcChildPathObservation $entry $parent.facts $handles -Directory:$directory
+                $pathFacts.Add($relative,$facts)
                 if ($checkWorker) {
                     Assert-ClcRuntimeAccess $entry $HostContext.runtimeSid Read $HostContext.workerGroups $aclCache
                 }
@@ -148,7 +150,7 @@ function Get-ClcTreeInventory {
         $digest=Get-ClcInventoryHash $files.ToArray()
         if (-not $Partial -and ($files.Count -ne $ExpectedFiles.Count -or $digest -cne (Get-ClcInventoryHash $ExpectedFiles))) { Stop-ClcError Clc.ContentDrift }
         Assert-ClcDeadline $DeadlineClock $DeadlineSeconds
-        return @{files=$files.ToArray();inventorySha256=$digest;directories=$actualDirectories.ToArray()}
+        return @{files=$files.ToArray();inventorySha256=$digest;directories=$actualDirectories.ToArray();pathFacts=$pathFacts}
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 
@@ -169,7 +171,8 @@ function Assert-ClcApplicationFileWritable {
 }
 
 function Assert-ClcApplicationPublication {
-    param($Context,$Live,[object[]] $Files,[switch] $CheckRollback,[switch] $Restoring,[string[]] $RetiringDirectories=@())
+    param($Context,$Live,[object[]] $Files,[switch] $CheckRollback,[switch] $Restoring,[string[]] $RetiringDirectories=@(),
+        [switch] $CheckSharing)
     # Candidate removals are checked while projecting publication of the candidate.
     $projectedLive=$PSBoundParameters.ContainsKey('RetiringDirectories')
     $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -235,6 +238,7 @@ function Assert-ClcApplicationPublication {
             if ($null -ne $existing -and -not $projectedLive) {
                 Assert-ClcApplicationFileWritable $path ([IO.File]::GetAttributes($path))
                 Assert-ClcCallerCanDelete $path $existing $parentDescriptor $accessCache
+                if ($CheckSharing) { Assert-ClcExistingEntrySharing $path $Live.pathFacts[$file.path] -Replace }
             }
             $creators=$inheritedFiles[$parent]
             for ($i=0;$i -lt $creators.Count;$i++) {
@@ -254,6 +258,7 @@ function Assert-ClcApplicationPublication {
                 if ($existingFiles.Contains($relative)) { Assert-ClcApplicationFileWritable $path ([IO.File]::GetAttributes($path)) }
                 $parentDescriptor=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($path))
                 Assert-ClcCallerCanDelete $path (Get-ClcSecurityDescriptor $path) $parentDescriptor $accessCache
+                if ($CheckSharing) { Assert-ClcExistingEntrySharing $path $Live.pathFacts[$relative] }
             }
         }
     } catch {
@@ -469,7 +474,7 @@ function Set-ClcApplicationFiles {
     $null=Get-ClcTreeInventory $Source $Selected -DeadlineClock $clock
     $workerContext=if (-not $Partial) { $Context }
     $live=Get-ClcTreeInventory $root $Previous -OtherFiles $Candidate -Partial:$Partial -DeadlineClock $clock -HostContext $workerContext
-    Assert-ClcApplicationPublication $Context $live $Selected -Restoring:$Partial
+    Assert-ClcApplicationPublication $Context $live $Selected -Restoring:$Partial -CheckSharing
     $old=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($file in $live.files) { $old.Add($file.path,$file) }
     $needed=Get-ClcApplicationDirectories $Selected

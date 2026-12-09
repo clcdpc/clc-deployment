@@ -114,6 +114,8 @@ Test-ClcDeploymentHost @hostInputs
 
 For GitHub, dispatch **Validate** on protected `master` for the same target. Both entry points are read-only and check the configured pool identity and effective resource access. They use the current deployment token and a separate Windows authorization model for the worker. Once HTTPS and the application settings are configured, resolve the findings until the result is `ReadyForFirstDeployment` with a positively stopped site and pool. The administrator verifies the configured account's logon rights. IIS exercises Windows logon with the configured credentials when the first managed deployment starts the worker.
 
+Validate checks Logs directory access and the inherited permissions for new log files and directories. Check that the worker can reopen, append to or rotate any existing files the application's logging configuration uses. Those files can have explicit permissions that differ from current inheritance. Verify actual logging during application acceptance. [Runtime access policy](contracts.md#runtime-access-policy)
+
 Deployment and recovery require positively verified IIS states at shutdown and readiness. A protected DEV or stable tag pushed by a permitted release actor starts the GitHub workflow, which builds, publishes, verifies and deploys the release unattended. The deployment starts the site and pool for the readiness check and enables automatic startup after readiness succeeds. Subsequent releases use the same workflow.
 
 If a deployment fails, preserve local evidence and follow the [recovery procedure](deployment.md). Use the [IIS verification checklist](iis-verification.md) before operational acceptance.
