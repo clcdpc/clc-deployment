@@ -1534,7 +1534,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'key-compatibility').status | Should -Be 'RestoredPrevious'
     }
 
-    It 'validates and deploys an existing host with broader grants, then recovers a previous release' -Tag PublicationPermissions,ClosurePermissions {
+    It 'validates and deploys an existing host with broader grants, then recovers a previous release' -Tag PublicationPermissions,ClosurePermissions,BackupAdmission {
         $fixture.runtimeSid=Invoke-TestPrivate Get-ClcCallerSid
         $fixture.useRealRuntimeAccess=$true
         $layout=$fixture.layout
@@ -1917,35 +1917,80 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Invoke-ClcIisDeployment @release).status | Should -BeExactly 'Deployed'
     }
 
-    It 'projects staged-file readback and each actual directory generation' -Tag StagingAccess {
+    It 'projects <Kind> file creation and readback through each required directory' -Tag StagingAccess,BackupAdmission -ForEach @(
+        @{Directory='stage';Kind='staged'},@{Directory='backup';Kind='backup'}
+    ) {
         $attempt=Join-Path $fixture.parent 'projection'
-        $stage=Join-Path $attempt 'stage'
+        $root=Join-Path $attempt $Directory
         $null=[IO.Directory]::CreateDirectory($attempt)
         $sid=Invoke-TestPrivate Get-ClcCallerSid
         $files=@(@{path='application/web.config'},@{path='application/nested/file.txt'})
+        $project={
+            $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($attempt)
+            & (Get-Module Clc.Deployment) {
+                param($Path,$Descriptor,$Files,$Backup)
+                Assert-ClcInheritedPayloadAccess $Path $Descriptor $Files -Backup:$Backup
+            } $root $descriptor $files ($Directory -ceq 'backup')
+        }
         try {
             Set-LifecycleDacl $attempt "(A;CI;FA;;;$sid)(A;OIIO;0x1f01fe;;;$sid)"
-            $null=[IO.Directory]::CreateDirectory($stage)
-            $payload=Join-Path $stage 'web.config'
+            $null=[IO.Directory]::CreateDirectory($root)
+            $payload=Join-Path $root 'web.config'
             [IO.File]::WriteAllText($payload,'fixture')
             $denied=try { $null=[IO.File]::ReadAllBytes($payload) } catch { $_.Exception.GetBaseException() }
             $denied | Should -BeOfType ([UnauthorizedAccessException])
-            $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($attempt)
-            { Invoke-TestPrivate Assert-ClcStagingAccess @($stage,$descriptor,$files) } |
-                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*reopen and verify staged files*stage\web.config*'
+            $project | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*reopen and verify $Kind files*$Directory\web.config*"
 
             Set-LifecycleDacl $attempt "(A;;FA;;;$sid)(A;CINPIO;FA;;;$sid)(A;CIIO;0x1f01fd;;;$sid)(A;OIIO;FA;;;$sid)"
-            $nested=Join-Path $stage 'nested'
+            $nested=Join-Path $root 'nested'
             $null=[IO.Directory]::CreateDirectory($nested)
             $denied=try { [IO.File]::WriteAllText((Join-Path $nested 'file.txt'),'fixture') } catch { $_.Exception.GetBaseException() }
             $denied | Should -BeOfType ([UnauthorizedAccessException])
-            $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($attempt)
-            { Invoke-TestPrivate Assert-ClcStagingAccess @($stage,$descriptor,$files) } |
-                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*create staged files*stage\nested*'
+            $project | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*create $Kind files*$Directory\nested*"
         } finally { Set-LifecycleDacl $attempt "(A;OICI;FA;;;$sid)" }
     }
 
-    It 'requires Add Subdirectory only for a candidate with nested staged files' -Tag StagingAccess {
+    It 'projects backup enumeration and only directory access for an empty backup' -Tag BackupAdmission {
+        $attempt=Join-Path $fixture.parent 'projection'
+        $backup=Join-Path $attempt 'backup'
+        $null=[IO.Directory]::CreateDirectory($attempt)
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        $project={
+            param([object[]] $Files)
+            $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($attempt)
+            & (Get-Module Clc.Deployment) {
+                param($Path,$Descriptor,$Files)
+                Assert-ClcInheritedPayloadAccess $Path $Descriptor $Files -Backup
+            } $backup $descriptor $Files
+        }
+        try {
+            Set-LifecycleDacl $attempt "(A;;FA;;;$sid)(A;CIIO;0x1f01f9;;;$sid)"
+            & $project @()
+            [IO.Directory]::Exists($backup) | Should -BeFalse
+            $null=[IO.Directory]::CreateDirectory($backup)
+            [IO.Directory]::GetFileSystemEntries($backup) | Should -BeNullOrEmpty
+            $denied=try { [IO.File]::WriteAllText((Join-Path $backup 'file.txt'),'fixture') } catch { $_.Exception.GetBaseException() }
+            $denied | Should -BeOfType ([UnauthorizedAccessException])
+            $denied=try { $null=[IO.Directory]::CreateDirectory((Join-Path $backup 'nested')) } catch { $_.Exception.GetBaseException() }
+            $denied | Should -BeOfType ([UnauthorizedAccessException])
+
+            Set-LifecycleDacl $attempt "(A;;FA;;;$sid)(A;CIIO;0x1f01fe;;;$sid)"
+            $denied=try { $null=[IO.Directory]::GetFileSystemEntries($backup) } catch { $_.Exception.GetBaseException() }
+            $denied | Should -BeOfType ([UnauthorizedAccessException])
+            { & $project @() } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage "*enumerate and inspect the backup directory*'$backup'*"
+
+            # The immediate child can list its contents. The grant stops before the nested directory.
+            Set-LifecycleDacl $attempt "(A;;FA;;;$sid)(A;CINPIO;0x1;;;$sid)(A;CIIO;0x1f01fe;;;$sid)"
+            $nested=[IO.Directory]::CreateDirectory((Join-Path $backup 'nested')).FullName
+            [IO.Directory]::GetFileSystemEntries($backup) | Should -BeExactly $nested
+            $denied=try { $null=[IO.Directory]::GetFileSystemEntries($nested) } catch { $_.Exception.GetBaseException() }
+            $denied | Should -BeOfType ([UnauthorizedAccessException])
+            { & $project @(@{path='application/nested/file.txt'}) } |
+                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*enumerate and inspect the backup directory*backup\nested*'
+        } finally { Set-LifecycleDacl $attempt "(A;OICI;FA;;;$sid)" }
+    }
+
+    It 'requires Add Subdirectory inside stage and backup only for nested payloads' -Tag StagingAccess,BackupAdmission {
         $deployment=$fixture.layout.deployment
         $sid=Invoke-TestPrivate Get-ClcCallerSid
         try {
@@ -1958,11 +2003,17 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $state
             $fixture.operations.Count | Should -Be 0
             $flat=New-LifecycleRelease $fixture 2
-            (Invoke-ClcIisDeployment @flat).status | Should -BeExactly 'Deployed'
+            $first=Invoke-ClcIisDeployment @flat
+            $first.status | Should -BeExactly 'Deployed'
+            $attempt=Invoke-TestPrivate Get-ClcAttemptPaths @($fixture.layout,$first.attemptId)
+            [IO.Directory]::GetFileSystemEntries($attempt.backup) | Should -BeNullOrEmpty
+            (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForDeployment'
+            $upgrade=New-LifecycleRelease $fixture 3
+            (Invoke-ClcIisDeployment @upgrade).status | Should -BeExactly 'Deployed'
         } finally { Set-LifecycleDacl $deployment "(A;OICI;FA;;;$sid)" }
     }
 
-    It 'accepts parent-provided Read Attributes in the attempt and nested stage' -Tag AttemptAdmission,StagingAccess {
+    It 'accepts parent-provided Read Attributes in the attempt, nested stage and backup' -Tag AttemptAdmission,StagingAccess,BackupAdmission {
         $parent=$fixture.layout.deployment
         $sid=Invoke-TestPrivate Get-ClcCallerSid
         $release=New-LifecycleRelease $fixture 1 -ExtraPath 'static/nested/asset.txt'
@@ -1971,6 +2022,9 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForFirstDeployment'
             [IO.File]::Exists($fixture.layout.lock) | Should -BeFalse
             (Invoke-ClcIisDeployment @release).status | Should -BeExactly 'Deployed'
+            (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForDeployment'
+            $upgrade=New-LifecycleRelease $fixture 2
+            (Invoke-ClcIisDeployment @upgrade).status | Should -BeExactly 'Deployed'
         } finally { Set-LifecycleDacl $parent "(A;OICI;FA;;;$sid)" }
     }
 
@@ -2177,9 +2231,67 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         }
     }
 
-    It 'detects insufficient backup <Access> for a nested prior release before stopping IIS' -Tag ClosurePermissions -ForEach @(
+    It 'blocks missing backup Add Subdirectory before selecting a flat upgrade over a nested release' -Tag BackupAdmission {
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/nested/old.txt'
+        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        $next=New-LifecycleRelease $fixture 2
+        $layout=$fixture.layout
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        $live=Get-TestTreeHashes $layout.application
+        $state=(Get-FileHash -LiteralPath $layout.state).Hash
+        $attempts=[IO.Directory]::GetDirectories($layout.deployment,'attempt-*')
+        $fixture.operations.Clear()
+        try {
+            Set-LifecycleDacl $layout.deployment "(A;CI;0x1f01fb;;;$sid)(A;OIIO;FA;;;$sid)(A;CINP;0x4;;;$sid)"
+            $probe=Join-Path $layout.deployment 'disposable'
+            $backup=Join-Path $probe 'backup'
+            $null=[IO.Directory]::CreateDirectory($backup)
+            $denied=try { $null=[IO.Directory]::CreateDirectory((Join-Path $backup 'static')) } catch { $_.Exception.GetBaseException() }
+            $denied | Should -BeOfType ([UnauthorizedAccessException])
+            [IO.Directory]::Delete($backup)
+            [IO.Directory]::Delete($probe)
+
+            $message='*create the backup directory*backup\static*'
+            $result=Test-LifecycleReadOnlyValidation $fixture
+            $result.ready | Should -BeFalse
+            $result.findings[0].code | Should -BeExactly 'Clc.InsufficientAccess'
+            $result.findings[0].message | Should -BeLike $message
+            { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage $message
+            [IO.Directory]::GetDirectories($layout.deployment,'attempt-*') | Should -Be $attempts
+            (Get-FileHash -LiteralPath $layout.state).Hash | Should -BeExactly $state
+            $observed=Get-LifecycleState $fixture
+            $observed.pending | Should -BeNullOrEmpty
+            $observed.highWater.tag | Should -BeExactly $first.ReleaseTag
+            (Get-TestTreeHashes $layout.application) | Should -BeExactly $live
+            $fixture.operations.Count | Should -Be 0
+            $fixture.site.State | Should -BeExactly 'Started'
+            $fixture.pool.State | Should -BeExactly 'Started'
+        } finally { Set-LifecycleDacl $layout.deployment "(A;OICI;FA;;;$sid)" }
+        (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForDeployment'
+        (Invoke-ClcIisDeployment @next).status | Should -BeExactly 'Deployed'
+    }
+
+    It 'recovers a nested prior release when a new attempt could not create its backup' -Tag BackupAdmission {
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/nested/old.txt'
+        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        $live=Get-TestTreeHashes $fixture.layout.application
+        $next=New-LifecycleRelease $fixture 2
+        $fixture.health=$false
+        { Invoke-ClcIisDeployment @next } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $fixture.health=$true
+        $attempt=Get-UnresolvedAttempt $fixture
+        Protect-LifecycleAcl $attempt.root
+        $deployment=$fixture.layout.deployment
+        $sid=Invoke-TestPrivate Get-ClcCallerSid
+        try {
+            Set-LifecycleDacl $deployment "(A;CI;0x1f01fb;;;$sid)(A;OIIO;FA;;;$sid)(A;CINP;0x4;;;$sid)"
+            (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
+            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+        } finally { Set-LifecycleDacl $deployment "(A;OICI;FA;;;$sid)" }
+    }
+
+    It 'detects insufficient backup <Access> after staging and before stopping IIS' -Tag ClosurePermissions,BackupAdmission -ForEach @(
         @{Access='root creation';Deny='(D;;0x4;;;CALLER)'},
-        @{Access='nested directory creation';Deny=$null},
         @{Access='file creation and writing';Deny='(D;CIIO;0x2;;;CALLER)'},
         @{Access='directory enumeration';Deny='(D;CIIO;0x1;;;CALLER)'},
         @{Access='file readback';Deny='(D;OIIO;0x1;;;CALLER)'}
@@ -2190,16 +2302,11 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $layout=$fixture.layout
         $live=Get-TestTreeHashes $layout.application
         $sid=Invoke-TestPrivate Get-ClcCallerSid
-        if ($Deny) {
-            $fixture.attemptAces=$Deny.Replace('CALLER',$sid)+"(A;OICI;FA;;;$sid)"
-            # The stage already exists when the actual Windows grant changes on the attempt.
-            Mock Assert-ClcReplacementCapacity -ModuleName Clc.Deployment -ParameterFilter { -not $Recovery } {
-                $target=$global:ClcTestLifecycle
-                Set-LifecycleDacl (Get-UnresolvedAttempt $target).root $target.attemptAces
-            }
-        } else {
-            # Deployment and its immediate attempt directories can create directories. The flat stage needs no deeper directories.
-            Set-LifecycleDacl $layout.deployment "(A;CI;0x1f01fb;;;$sid)(A;OIIO;FA;;;$sid)(A;CINP;0x4;;;$sid)"
+        $fixture.attemptAces=$Deny.Replace('CALLER',$sid)+"(A;OICI;FA;;;$sid)"
+        # The stage already exists when the actual Windows grant changes on the attempt.
+        Mock Assert-ClcReplacementCapacity -ModuleName Clc.Deployment -ParameterFilter { -not $Recovery } {
+            $target=$global:ClcTestLifecycle
+            Set-LifecycleDacl (Get-UnresolvedAttempt $target).root $target.attemptAces
         }
         $fixture.operations.Clear()
         try {
@@ -2216,7 +2323,6 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $failure=try {
                 switch ($Access) {
                     'root creation' { $null=[IO.Directory]::CreateDirectory($backup) }
-                    'nested directory creation' { $null=[IO.Directory]::CreateDirectory((Join-Path $backup 'static/nested')) }
                     'file creation and writing' { [IO.File]::WriteAllText($probe,'fixture') }
                     'directory enumeration' { $null=[IO.Directory]::GetFileSystemEntries($backup) }
                     'file readback' {
@@ -2227,8 +2333,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             } catch { $_.Exception.GetBaseException() }
             $failure | Should -BeOfType ([UnauthorizedAccessException])
         } finally {
-            Set-LifecycleDacl $layout.deployment "(A;OICI;FA;;;$sid)"
-            if ($Deny -and (Get-LifecycleState $fixture).pending) {
+            if ((Get-LifecycleState $fixture).pending) {
                 Set-LifecycleDacl (Get-UnresolvedAttempt $fixture).root "(A;OICI;FA;;;$sid)"
             }
         }

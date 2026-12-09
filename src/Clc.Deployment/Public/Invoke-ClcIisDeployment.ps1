@@ -51,7 +51,7 @@ function Invoke-ClcIisDeployment {
         $reference=@{attemptId=[guid]::NewGuid().ToString('D');tag=$tag.tag;archiveSha256=$package.archiveSha256;manifestSha256=$package.manifestSha256}
         $paths=Get-ClcAttemptPaths $layout $reference.attemptId
         Assert-ClcDeploymentPaths $layout $paths $previousFiles $manifest.files
-        Assert-ClcPublicationTemporary $paths.work -Stage $paths.stage -Files $manifest.files
+        Assert-ClcPublicationTemporary $paths.work -ProspectiveAttempt $paths -CandidateFiles $manifest.files -PreviousFiles $previousFiles
         $checkSharing=Test-ClcIisStopped (Get-ClcLiveIisState $context)
         Assert-ClcApplicationPublication $context $context.live $manifest.files -CheckRollback -CheckSharing:$checkSharing
         if ($previousFiles.Count) {

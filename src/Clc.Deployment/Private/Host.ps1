@@ -384,11 +384,6 @@ function Open-ClcHostContext {
                 Assert-ClcCallerAccess $layout.lock 0x12019f 'reopen a new deployment lock for reading and writing' $descriptor -AllowParentReadAttributes
             }
             Assert-ClcRecordPublication $layout.state -Replace -ObserveOnly
-            if (-not $Recovery) {
-                $prospective=Get-ClcAttemptPaths $layout ([guid]::NewGuid().ToString('D'))
-                Assert-ClcDeploymentPaths $layout $prospective @() @()
-                Assert-ClcPublicationTemporary $prospective.work -Stage $prospective.stage
-            }
         }
         $runtime=Get-ClcHostingRuntime $manager
         $findings=[Collections.Generic.List[object]]::new()
@@ -433,6 +428,12 @@ function Open-ClcHostContext {
         $context=@{bindings=$bindings;readiness=$null;target=$target;layout=$layout;siteId=$target.siteId;runtimeSid=$sid;workerGroups=$workerGroups;dotnet=$runtime;environment=$RuntimeEnvironment;
             ignoreLiveWebConfig=[bool]$Recovery;iis=$iis;iisStopSeconds=$stopSeconds;state=$state;findings=$findings.ToArray()}
         Assert-ClcHostState $context -Recovery:$Recovery
+        if ($null -eq $HeldLock -and -not $Recovery) {
+            $previousFiles=@(if ($null -ne $context.previous) { $context.previous.files })
+            $prospective=Get-ClcAttemptPaths $layout ([guid]::NewGuid().ToString('D'))
+            Assert-ClcDeploymentPaths $layout $prospective $previousFiles @()
+            Assert-ClcPublicationTemporary $prospective.work -ProspectiveAttempt $prospective -PreviousFiles $previousFiles
+        }
         return $context
     } finally { $manager.Dispose() }
 }
