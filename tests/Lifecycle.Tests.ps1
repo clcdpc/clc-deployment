@@ -205,12 +205,18 @@ namespace Clc.Test {
             $f=$global:ClcTestLifecycle
             $webConfig=[xml][IO.File]::ReadAllText((Join-Path $f.layout.application 'web.config'))
             $node=$webConfig.SelectSingleNode('/configuration/location/system.webServer/aspNetCore')
-            if ($node.GetAttribute('processPath') -ceq 'unusable') { throw 'IIS cannot load the failed release configuration.' }
-            $model=if ($node.HasAttribute('hostingModel')) { $node.GetAttribute('hostingModel') } else { $f.ancm.hostingModel }
-            $section=@{hostingModel=$model;variables=@(foreach ($entry in $node.SelectNodes('environmentVariables/environmentVariable')) {
-                @{name=$entry.GetAttribute('name');value=$entry.GetAttribute('value')}
-            })}
-            $section | Add-Member ScriptMethod GetCollection { $this.variables }
+            $section=$f.ancm
+            if ($null -ne $node) {
+                if ($node.GetAttribute('processPath') -ceq 'unusable') { throw 'IIS cannot load the failed release configuration.' }
+                $section=$f.ancm.Clone()
+                foreach ($name in 'hostingModel','processPath','arguments') {
+                    if ($node.HasAttribute($name)) { $section[$name]=$node.GetAttribute($name) }
+                }
+                $section.variables=@(foreach ($entry in $node.SelectNodes('environmentVariables/environmentVariable')) {
+                    @{name=$entry.GetAttribute('name');value=$entry.GetAttribute('value')}
+                })
+                $section | Add-Member ScriptMethod GetCollection { $this.variables } -Force
+            }
             [pscustomobject]@{section=$section} | Add-Member ScriptMethod GetSection { $this.section } -PassThru
         }
     }
@@ -218,6 +224,10 @@ namespace Clc.Test {
     function Get-LifecycleStagingWebConfig {
         $selector='<environmentVariables><environmentVariable name="ASPNETCORE_ENVIRONMENT" value="Staging" /></environmentVariables>'
         (Get-TestWebConfig).Replace('hostingModel="inprocess" />',('hostingModel="inprocess">'+$selector+'</aspNetCore>'))
+    }
+
+    function Get-LifecycleStagingArgumentWebConfig {
+        (Get-TestWebConfig).Replace('arguments=".\Probe.dll"','arguments=".\Probe.dll --environment Staging"')
     }
 
     function Initialize-TestTarget {
@@ -1084,6 +1094,25 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForDeployment'
         $upgrade=New-LifecycleRelease $fixture 2 -WebConfig $webConfig
         (Invoke-ClcIisDeployment @upgrade).status | Should -BeExactly 'Deployed'
+    }
+
+    It 'deploys a first Staging release with <ArgumentScope> startup arguments' -Tag EnvironmentTiming -ForEach @(
+        @{ArgumentScope='application'},@{ArgumentScope='inherited site'}
+    ) {
+        Set-LifecycleEnvironmentMocks $fixture
+        $webConfig=Get-LifecycleStagingArgumentWebConfig
+        if ($ArgumentScope -ceq 'inherited site') {
+            $fixture.ancm['arguments']='.\Probe.dll --environment Staging'
+            $fixture.machineEnvironment['ASPNETCORE_ENVIRONMENT']='Production'
+            $webConfig=(Get-TestWebConfig).Replace(' arguments=".\Probe.dll"','')
+        }
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForFirstDeployment'
+        $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
+        $installed=Invoke-ClcIisDeployment @first
+        $installed.status | Should -BeExactly 'Deployed'
+        $installed.readiness.verified | Should -Be 1
+        (Get-LifecycleState $fixture).current.environment | Should -BeExactly 'Staging'
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForDeployment'
     }
 
     It 'keeps other read-only findings and enforces the hosting model before activation' -Tag EnvironmentTiming {
@@ -3051,7 +3080,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             @{Accepted=$false;Status='Timeout'}
             @{Accepted=$true;Status='';Bytes=[Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json))}
         }
-        $deploy=New-LifecycleRelease $fixture 1 -WebConfig (Get-LifecycleStagingWebConfig)
+        $deploy=New-LifecycleRelease $fixture 1 -WebConfig (Get-LifecycleStagingArgumentWebConfig)
         { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
         $failed=Get-UnresolvedAttempt $fixture
         $report=Get-Content (Join-Path $failed.root 'deployment-readiness-startup.json') -Raw | ConvertFrom-Json
@@ -3099,15 +3128,24 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'environment-corrected').status | Should -BeExactly 'RestoredPrevious'
     }
 
-    It 'keeps a file-changing recovery retryable when the verified backup inherits a mismatched selector' -Tag EnvironmentTiming,RecoveryPreflight {
+    It 'keeps file-changing recovery retryable with a mismatch and <Configuration>' -Tag EnvironmentTiming,RecoveryPreflight -ForEach @(
+        @{Configuration='an inline ANCM section';Locked=$false},@{Configuration='an inherited locked ANCM section';Locked=$true}
+    ) {
         Set-LifecycleEnvironmentMocks $fixture
         $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
-        $first=New-LifecycleRelease $fixture 1
+        $webConfig=Get-TestWebConfig
+        if ($Locked) {
+            $fixture.ancm.OverrideModeEffective='Deny'
+            $fixture.ancm['processPath']='dotnet'
+            $fixture.ancm['arguments']='.\Probe.dll'
+            $webConfig=$webConfig -creplace '<aspNetCore [^>]+ />',''
+        }
+        $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
         $installed=Invoke-ClcIisDeployment @first
         $installed.status | Should -BeExactly 'Deployed'
         $prior=Get-TestTreeHashes $fixture.layout.application
 
-        $upgrade=New-LifecycleRelease $fixture 2
+        $upgrade=New-LifecycleRelease $fixture 2 -WebConfig $webConfig
         $fixture.health=$false
         { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
         $failed=Get-UnresolvedAttempt $fixture
@@ -3136,6 +3174,31 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
 
         $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
         $restored=Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'environment-corrected'
+        $restored.status | Should -BeExactly 'RestoredPrevious'
+        $restored.attemptId | Should -BeExactly $failed.id
+        $restored.releaseId | Should -BeExactly $installed.releaseId
+        $restored.readiness.verified | Should -Be 1
+        $state=Get-LifecycleState $fixture
+        $state.current.environment | Should -BeExactly 'Staging'
+        $state.pending | Should -BeNullOrEmpty
+        (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $prior
+    }
+
+    It 'uses exact readiness when the verified backup has startup arguments' -Tag EnvironmentTiming,RecoveryPreflight {
+        Set-LifecycleEnvironmentMocks $fixture
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
+        $first=New-LifecycleRelease $fixture 1 -WebConfig (Get-LifecycleStagingArgumentWebConfig)
+        $installed=Invoke-ClcIisDeployment @first
+        $prior=Get-TestTreeHashes $fixture.layout.application
+
+        $upgrade=New-LifecycleRelease $fixture 2
+        $fixture.health=$false
+        { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $failed=Get-UnresolvedAttempt $fixture
+        $fixture.health=$true
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Production'
+
+        $restored=Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'restore-application-arguments'
         $restored.status | Should -BeExactly 'RestoredPrevious'
         $restored.releaseId | Should -BeExactly $installed.releaseId
         $restored.readiness.verified | Should -Be 1

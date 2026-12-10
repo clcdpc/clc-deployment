@@ -198,14 +198,10 @@ function Set-ClcIisCommissioning {
     if ($Plan.runtimeEnvironment) {
         try {
             $variables=$pool.GetCollection('environmentVariables')
-            foreach ($name in @('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')) {
-                $existing=@($variables | Where-Object { [string]::Equals($_['name'],$name,[StringComparison]::OrdinalIgnoreCase) })
-                foreach ($entry in $existing) { $null=$variables.Remove($entry) }
-                $element=$variables.CreateElement('add')
-                $element['name']=$name
-                $element['value']=$Plan.runtimeEnvironment
-                $null=$variables.Add($element)
-            }
+            $element=$variables.CreateElement('add')
+            $element['name']='ASPNETCORE_ENVIRONMENT'
+            $element['value']=$Plan.runtimeEnvironment
+            $null=$variables.Add($element)
         } catch { Stop-ClcError Clc.IisEnvironment "Could not set ASP.NET Core environment '$($Plan.runtimeEnvironment)' on the new IIS application pool '$($pool.Name)'. Check the pool environment settings in IIS Manager." }
     }
 }
@@ -236,11 +232,10 @@ function Assert-ClcIisCommissioning {
     }
     if ($Plan.runtimeEnvironment) {
         $variables=$pool.GetCollection('environmentVariables')
-        foreach ($name in @('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')) {
-            if (@($variables | Where-Object { $_.IsLocallyStored -and [string]::Equals($_['name'],$name,[StringComparison]::OrdinalIgnoreCase) -and
-                [string]::Equals($_['value'],$Plan.runtimeEnvironment,[StringComparison]::Ordinal) }).Count -ne 1) {
-                Stop-ClcError Clc.IisEnvironment 'Could not verify the dedicated pool runtime environment variables.'
-            }
+        if (@($variables | Where-Object { $_.IsLocallyStored -and
+            [string]::Equals($_['name'],'ASPNETCORE_ENVIRONMENT',[StringComparison]::OrdinalIgnoreCase) -and
+            [string]::Equals($_['value'],$Plan.runtimeEnvironment,[StringComparison]::Ordinal) }).Count -ne 1) {
+            Stop-ClcError Clc.IisEnvironment 'Could not verify ASPNETCORE_ENVIRONMENT on the new IIS application pool.'
         }
     }
 }

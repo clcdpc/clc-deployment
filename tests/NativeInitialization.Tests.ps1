@@ -587,9 +587,9 @@ Describe 'Public native IIS initialization' {
                     } finally { $copyManager.Dispose() }
                     (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $boundHash
                     Write-Information 'Native ANCM preflight checked whole-section locks, named attributes, exception lists, inheritance and configSource rejection.' -InformationAction Continue
-                    $environment=@($resources.pool.GetCollection('environmentVariables') | Where-Object { $_['value'] -ceq $settings.RuntimeEnvironment } | ForEach-Object { $_['name'] })
-                    $environment | Should -Contain 'ASPNETCORE_ENVIRONMENT'
-                    $environment | Should -Contain 'DOTNET_ENVIRONMENT'
+                    $environment=@($resources.pool.GetCollection('environmentVariables') | Where-Object { $_.IsLocallyStored })
+                    @($environment | ForEach-Object { $_['name'] }) | Should -Be @('ASPNETCORE_ENVIRONMENT')
+                    $environment[0]['value'] | Should -BeExactly $settings.RuntimeEnvironment
                 }
                 Write-Information "Native Initialize. Site ID $siteId, site getter $siteState (reported $expectedSiteState), pool getter $poolState, $($resources.site.Bindings.Count) bindings, both startup flags disabled and zero dedicated workers." -InformationAction Continue
             } finally { $manager.Dispose() }
@@ -646,10 +646,12 @@ Describe 'Public native IIS initialization' {
                     $resources.pool.ProcessModel.Attributes['password'].IsProtected | Should -BeTrue
                     Assert-NativeProbeBindings $resources.site.Bindings $expectedBindings
                     if ($directCredential) {
-                        # Exercise an already commissioned Staging host with one selector and operator-selected defaults.
+                        # Exercise an existing Staging host with legacy dual selectors and administrator tuning.
                         $variables=$resources.pool.GetCollection('environmentVariables')
-                        $dotnetSelector=$variables | Where-Object { $_['name'] -ieq 'DOTNET_ENVIRONMENT' }
-                        $null=$variables.Remove($dotnetSelector)
+                        $dotnetSelector=$variables.CreateElement('add')
+                        $dotnetSelector['name']='DOTNET_ENVIRONMENT'
+                        $dotnetSelector['value']=$settings.RuntimeEnvironment
+                        $null=$variables.Add($dotnetSelector)
                         $tuning=$variables.CreateElement('add')
                         $tuning['name']='ASPNETCORE_DETAILEDERRORS'
                         $tuning['value']='false'
@@ -791,7 +793,7 @@ Describe 'Public native IIS initialization' {
         $manager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
         try {
             $defaults=$manager.ApplicationPoolDefaults.GetCollection('environmentVariables')
-            foreach ($item in @{ASPNETCORE_ENVIRONMENT='Production';DOTNET_gcServer='1'}.GetEnumerator()) {
+            foreach ($item in @{ASPNETCORE_ENVIRONMENT='Production';DOTNET_ENVIRONMENT='Production';DOTNET_gcServer='1'}.GetEnumerator()) {
                 $entry=$defaults.CreateElement('add')
                 $entry['name']=$item.Key
                 $entry['value']=$item.Value
@@ -801,7 +803,7 @@ Describe 'Public native IIS initialization' {
         } finally { $manager.Dispose() }
 
         Mock Open-ClcIis -ModuleName Clc.Deployment { [Microsoft.Web.Administration.ServerManager]::new($copyPath) }
-        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { if ($Name -eq 'DOTNET_ENVIRONMENT') { 'Production' } }
+        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment {}
         $copyHash=(Get-FileHash -LiteralPath $copyPath).Hash
         $preview=Initialize-ClcDeploymentHost -Operation Preview -ApplicationId $id -TargetId $id -RuntimeEnvironment Staging -AncmShutdownSeconds 60
         $preview.status | Should -BeExactly 'Preview' -Because (($preview.findings | ForEach-Object { $_.message }) -join ' ')
@@ -834,8 +836,11 @@ Describe 'Public native IIS initialization' {
         try {
             $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$target)
             Invoke-TestPrivate Assert-ClcIisCommissioning @($manager,$resources,$preview.iis)
+            $variables=$resources.pool.GetCollection('environmentVariables')
+            @($variables | Where-Object { $_.IsLocallyStored } | ForEach-Object { $_['name'] }) | Should -Be @('ASPNETCORE_ENVIRONMENT')
             $defaults=$manager.ApplicationPoolDefaults.GetCollection('environmentVariables')
             ($defaults | Where-Object { $_['name'] -eq 'ASPNETCORE_ENVIRONMENT' })['value'] | Should -BeExactly 'Production'
+            ($defaults | Where-Object { $_['name'] -eq 'DOTNET_ENVIRONMENT' })['value'] | Should -BeExactly 'Production'
             ($defaults | Where-Object { $_['name'] -eq 'DOTNET_gcServer' })['value'] | Should -BeExactly '1'
             $ancm=Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$resources.site)
             ($ancm.GetCollection('environmentVariables') | Where-Object { $_['name'] -eq 'ASPNETCORE_ENVIRONMENT' })['value'] | Should -BeExactly 'Production'
@@ -849,8 +854,7 @@ Describe 'Public native IIS initialization' {
             $ancm=Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$resources.site)
             ($ancm.GetCollection('environmentVariables') | Where-Object { $_['name'] -eq 'ASPNETCORE_ENVIRONMENT' })['value'] | Should -BeExactly 'Staging'
             (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Staging')) | Should -BeNullOrEmpty
-            (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Production')) |
-                Should -BeLike "*IIS application pool '$id'*specifies 'Staging'*"
+            (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Production')) | Should -BeNullOrEmpty
         } finally { $manager.Dispose() }
         (Get-FileHash -LiteralPath $nativePath).Hash | Should -BeExactly $nativeHash
         Write-Information 'Native IIS exposed inherited pool and ANCM selectors, local pool overrides, and an application ANCM collection override without writes to the host configuration.' -InformationAction Continue

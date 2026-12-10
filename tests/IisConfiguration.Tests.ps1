@@ -160,6 +160,8 @@ Describe 'Site-specific commissioning policy' {
         $null=$modules.Add($module)
         $variables=$pool.GetCollection('environmentVariables')
         Add-TestIisEnvironment $variables @{DOTNET_gcServer='1'}
+        $defaults=$manager.ApplicationPoolDefaults.GetCollection('environmentVariables')
+        Add-TestIisEnvironment $defaults @{ASPNETCORE_ENVIRONMENT='Development';DOTNET_ENVIRONMENT='Development'}
         Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { 'Development' }
         Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan)
         Invoke-TestPrivate Assert-ClcIisCommissioning @($manager,$resources,$plan)
@@ -169,8 +171,11 @@ Describe 'Site-specific commissioning policy' {
         ([string]$ancm.GetMetadata('lockAttributes')).Split(',') | Should -Be @('stdoutLogEnabled','shutdownTimeLimit')
         $unrelated['shutdownTimeLimit'] | Should -Be 15
         $otherPool.GetCollection('environmentVariables').Count | Should -Be 0
-        $variables.Count | Should -Be 3
+        $variables.Count | Should -Be 2
+        ($variables | Where-Object { $_['name'] -eq 'ASPNETCORE_ENVIRONMENT' })['value'] | Should -BeExactly $Environment
         ($variables | Where-Object { $_['name'] -eq 'DOTNET_gcServer' })['value'] | Should -BeExactly '1'
+        ($defaults | Where-Object { $_['name'] -eq 'ASPNETCORE_ENVIRONMENT' })['value'] | Should -BeExactly 'Development'
+        ($defaults | Where-Object { $_['name'] -eq 'DOTNET_ENVIRONMENT' })['value'] | Should -BeExactly 'Development'
         $app['preloadEnabled'] | Should -BeTrue
         $app['serviceAutoStartEnabled'] | Should -BeFalse
     }
@@ -223,16 +228,20 @@ Describe 'Site-specific commissioning policy' {
         @{Case='DOTNET_ENVIRONMENT alone';Expected='Staging';PoolEntries=@{DOTNET_ENVIRONMENT='Staging'}},
         @{Case='consistent selectors';Expected='Staging';PoolEntries=@{ASPNETCORE_ENVIRONMENT='Staging';DOTNET_ENVIRONMENT='Staging'}},
         @{Case='Production default';Expected='Production'},
-        @{Case='absent Staging selectors';Expected='Staging';Message="*defaults to 'Production'*Configure a selector for 'Staging'*"},
+        @{Case='absent Staging selectors with a plain DLL operand';Expected='Staging';Arguments='.\Probe.dll';
+            Message="*defaults to 'Production'*Configure a selector for 'Staging'*"},
         @{Case='clear pool mismatch';Expected='Staging';PoolEntries=@{ASPNETCORE_ENVIRONMENT='Production'};
             Message="*Expected ASP.NET Core environment 'Staging'*ASPNETCORE_ENVIRONMENT*application pool 'Dedicated.Pool'*specifies 'Production'*"},
         @{Case='clear ANCM mismatch';Expected='Production';AncmEntries=@{DOTNET_ENVIRONMENT='Staging'};Message="*DOTNET_ENVIRONMENT*effective ANCM configuration*specifies 'Staging'*"},
-        @{Case='machine selector';Expected='Staging';Machine=@{DOTNET_ENVIRONMENT='Staging'}},
+        @{Case='preferred machine selector';Expected='Staging';Machine=@{ASPNETCORE_ENVIRONMENT='Staging'}},
+        @{Case='legacy machine selector';Expected='Staging';Machine=@{DOTNET_ENVIRONMENT='Staging'}},
         @{Case='dedicated pool override of the machine';Expected='Production';Machine=@{ASPNETCORE_ENVIRONMENT='Staging'};PoolEntries=@{ASPNETCORE_ENVIRONMENT='Production'}},
         @{Case='local collection with uncertain inheritance';Expected='Staging';DefaultEntries=@{DOTNET_ENVIRONMENT='Production'};PoolEntries=@{DOTNET_gcServer='1'}},
         @{Case='ANCM selector';Expected='Staging';AncmEntries=@{ASPNETCORE_ENVIRONMENT='Staging'}},
         @{Case='conflicting ANCM and worker values';Expected='Staging';AncmEntries=@{ASPNETCORE_ENVIRONMENT='Staging'};PoolEntries=@{ASPNETCORE_ENVIRONMENT='Production'}},
         @{Case='conflicting selector names';Expected='Staging';PoolEntries=@{ASPNETCORE_ENVIRONMENT='Staging';DOTNET_ENVIRONMENT='Production'}},
+        @{Case='startup arguments with a conflicting pool selector';Expected='Staging';PoolEntries=@{ASPNETCORE_ENVIRONMENT='Production'};
+            Arguments='.\Probe.dll --environment Staging'},
         @{Case='environment reference expanded at startup';Expected='Staging';AncmEntries=@{ASPNETCORE_ENVIRONMENT='%CLC_RUNTIME%'}},
         @{Case='unrelated framework options';Expected='Production';Machine=@{DOTNET_ROOT='C:\dotnet';ASPNETCORE_DETAILEDERRORS='false'};
             PoolEntries=@{COMPlus_gcServer='1';DOTNET_EnableDiagnostics='0'};AncmEntries=@{CORECLR_ENABLE_PROFILING='0';DOTNET_SYSTEM_GLOBALIZATION_INVARIANT='1'}},
@@ -247,6 +256,10 @@ Describe 'Site-specific commissioning policy' {
         if ($caseData['PoolEntries']) { Add-TestIisEnvironment ($pool.GetCollection('environmentVariables')) $caseData['PoolEntries'] }
         if ($caseData['DefaultEntries']) { Add-TestIisEnvironment ($manager.ApplicationPoolDefaults.GetCollection('environmentVariables')) $caseData['DefaultEntries'] }
         if ($caseData['AncmEntries']) { Add-TestIisEnvironment ($ancm.GetCollection('environmentVariables')) $caseData['AncmEntries'] }
+        if ($caseData['Arguments']) {
+            $ancm['processPath']='dotnet'
+            $ancm['arguments']=$caseData['Arguments']
+        }
         $mismatch=Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,$Expected)
         if ($caseData['Message']) { $mismatch | Should -BeLike $caseData['Message'] }
         else { $mismatch | Should -BeNullOrEmpty }

@@ -4,7 +4,7 @@ The repository uses one version for the PowerShell toolkit and `Clc.Deployment.A
 
 ## Planned v0.1.0-beta.18
 
-Limits IIS environment preflight to clear mismatches in ASP.NET Core environment selection. Accepts single selectors, inherited settings and pool overrides, and uses exact readiness to verify the running environment. Fresh commissioning still supplies both selectors when requested. Existing pools retain their CLR and profile choices and the dedicated, one-worker in-process hosting contract. An existing beta.17 host can use read-only Validate with the reviewed pin after publication. The consumer and toolkit interfaces and record formats are compatible. [IIS hosting checks](contracts.md#iis-hosting-checks)
+Limits IIS environment preflight to clear mismatches in ASP.NET Core environment selection. Accepts single selectors, inherited settings and pool overrides, and uses exact readiness to verify the running environment. Fresh commissioning supplies the preferred `ASPNETCORE_ENVIRONMENT` when requested. Existing pools retain their selectors, CLR and profile choices and the dedicated, one-worker in-process hosting contract. An existing beta.17 host can use read-only Validate with the reviewed pin after publication. The consumer and toolkit interfaces and record formats are compatible. [IIS hosting checks](contracts.md#iis-hosting-checks)
 
 ## v0.1.0-beta.17
 

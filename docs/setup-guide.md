@@ -29,7 +29,7 @@ Use `-SiteName` or `-ApplicationPoolName` independently for a new installation t
 
 Review Preview's planned resources, account and grants, site policy, binding and certificate choices, and remaining actions. The workflow summary shows each binding's address, port, SNI setting, certificate store and thumbprint. Preview verifies prerequisites without committing changes. A successful Initialize returns `InitializedNeedsConfiguration` after verifying the scaffold and publishing both records. The summary then reports the observed commissioning results and the remaining administrator actions. A matching repeat returns `AlreadyInitialized` and preserves existing operational configuration.
 
-Initialize provisions the grants for a supplied account, writes both selectors for the requested environment on the new pool, enables site-level Anonymous Authentication using the pool identity, and applies the requested ANCM policy. Preview can stage the new pool settings over inherited defaults. Initialize sets in-process hosting, Integrated pipeline, No Managed Code, x64, one worker, Load User Profile, profile environment, and disabled overlapping recycling. Both automatic-start flags stay disabled even with AlwaysRunning and preload requested. The pool must report `Stopped` with zero workers. A bound site must report `Stopped`. The narrowly scoped exception for an unbound site's `Unknown` or `Unavailable` state still applies. [IIS hosting checks](contracts.md#iis-hosting-checks)
+Initialize provisions the grants for a supplied account, writes `ASPNETCORE_ENVIRONMENT` for the requested environment on the new pool, enables site-level Anonymous Authentication using the pool identity, and applies the requested ANCM policy. Preview can stage the new pool settings over inherited defaults. Initialize sets in-process hosting, Integrated pipeline, No Managed Code, x64, one worker, Load User Profile, profile environment, and disabled overlapping recycling. Both automatic-start flags stay disabled even with AlwaysRunning and preload requested. The pool must report `Stopped` with zero workers. A bound site must report `Stopped`. The narrowly scoped exception for an unbound site's `Unknown` or `Unavailable` state still applies. [IIS hosting checks](contracts.md#iis-hosting-checks)
 
 ### Provision optional inputs in advance
 
@@ -90,7 +90,7 @@ GitHub initialization leaves a new pool on `ApplicationPoolIdentity` while grant
 | If this input was omitted | Manual alternative |
 | --- | --- |
 | `ExpectedRuntimeAccount` in direct PowerShell | Use the [recommended grants](contracts.md#runtime-access-policy) for the expected worker or verify that an equivalent configuration supplies the required effective access and inheritance. |
-| `RuntimeEnvironment` in direct PowerShell | Use either ASP.NET Core environment selector or both with the same value. A matching inherited or application-specific setting can supply the value. Omit both selectors to use the normal `Production` default. |
+| `RuntimeEnvironment` in direct PowerShell | Prefer `ASPNETCORE_ENVIRONMENT` at machine scope for a server-wide default or on the dedicated pool for an application-specific value. Existing `DOTNET_ENVIRONMENT`, consistent dual selectors, and application settings can also select the environment. Ordinary applications default to `Production` with both selectors unset. |
 | `HttpsBindings` | Assign existing trusted LocalMachine certificates to explicit HTTPS hostnames on the stopped site. Enable SNI for names sharing a listener. Use a local address or wildcard. |
 | `ApplicationConfigurationPath` | Provision `Config\application.json` locally after verifying its inherited ACL. Supply the consumer's configuration and secrets without putting them in the release or managed Application tree. |
 | Optional pool and ANCM settings | Review app-owned hosting and shutdown requirements. Follow the site's effective ANCM policy for [section and attribute locks](deployment.md#routine-deployment). |
@@ -99,7 +99,7 @@ The infrastructure administrator maintains the worker's ACLs, inheritance and lo
 
 ### Existing managed hosts
 
-For a supported initialized host, including one commissioned with beta.17, select the reviewed beta.18 pin after publication and run read-only **Validate** directly with the existing target, expected account and environment. Keep the existing namespace, IIS resources, ACLs, ownership, records, configuration, keys and logs in place. Matching Initialize reports `AlreadyInitialized` and preserves the host. [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
+For a supported initialized host, including one commissioned with beta.17, select the reviewed beta.18 pin after publication and run read-only **Validate** directly with the existing target, expected account and environment. Keep the existing namespace, IIS resources, ACLs, ownership, records, configuration, keys and logs in place. Matching Initialize reports `AlreadyInitialized` and preserves the host, including existing single or dual selectors. Reconcile unnecessary conflicting selectors during normal maintenance when appropriate. [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
 
 ## 4. Validate and deploy
 

@@ -476,6 +476,13 @@ function Get-ClcMachineEnvironment {
     } finally { $key.Dispose() }
 }
 
+function Test-ClcAncmApplicationArguments {
+    param([string] $ProcessPath,[string] $Arguments)
+    if ([string]::IsNullOrWhiteSpace($Arguments)) { return $false }
+    # shortcut: recognize the usual dotnet DLL operand, defer other launch forms to startup.
+    return $ProcessPath -ine 'dotnet' -or $Arguments.Trim() -notmatch '\A\.[\\/][^\s%"'']+\.dll\z'
+}
+
 function Assert-ClcAncmAttributeLocks {
     param($Manager,$Site,[string] $ApplicationRoot,[switch] $ObserveInheritedEnvironment)
     $path=Join-Path $ApplicationRoot 'web.config'
@@ -507,7 +514,7 @@ function Assert-ClcAncmAttributeLocks {
         $settings.MaxCharactersInDocument=$script:ClcLimits.File
         $reader=[Xml.XmlReader]::Create($stream,$settings)
         try {
-            # shortcut: observe inheritance only for a single ordinary inline ANCM section, defer other shapes to startup.
+            # shortcut: observe inheritance for ordinary inline ANCM or an omitted locked section, defer other shapes to startup.
             $inheritsEnvironment=[bool]$ObserveInheritedEnvironment
             $inlineSections=0
             # IIS reads the section directly under configuration or inside a location.
@@ -537,10 +544,15 @@ function Assert-ClcAncmAttributeLocks {
                             Stop-ClcError Clc.IisSettings "The release web.config sets the site-locked ANCM attribute '$name'. Remove the attribute to inherit the IIS setting."
                         }
                     }
+                    if ($inheritsEnvironment) {
+                        $processPath=$reader.GetAttribute('processPath') ?? $ancm['processPath']
+                        $arguments=$reader.GetAttribute('arguments') ?? $ancm['arguments']
+                        if (Test-ClcAncmApplicationArguments $processPath $arguments) { $inheritsEnvironment=$false }
+                    }
                 }
             }
             Assert-ClcDeadline $clock 30
-            if ($inheritsEnvironment -and $inlineSections -eq 1) { return $ancm }
+            if ($inheritsEnvironment -and ($inlineSections -eq 1 -or ($sectionLocked -and $inlineSections -eq 0))) { return $ancm }
         } finally { $reader.Dispose() }
     } catch {
         if (-not $verifyLocks) { return }
@@ -564,8 +576,8 @@ function Get-ClcIisAncmConfiguration {
 
 function Get-ClcIisEnvironmentMismatch {
     param($Manager,$Resources,$Ancm,[string] $Environment)
-    # The application can supply or override a selector once its configuration is available.
-    if ($null -eq $Ancm) { return }
+    # Startup arguments can select the environment independently of the worker variables.
+    if ($null -eq $Ancm -or (Test-ClcAncmApplicationArguments $Ancm['processPath'] $Ancm['arguments'])) { return }
     $poolVariables=$Resources.pool.GetCollection('environmentVariables')
     $defaults=$Manager.ApplicationPoolDefaults.GetCollection('environmentVariables')
     $ancmVariables=$Ancm.GetCollection('environmentVariables')
@@ -593,7 +605,7 @@ function Get-ClcIisEnvironmentMismatch {
     })
     if (-not $selectors.Count) {
         if ($Environment -cne 'Production') {
-            return "Expected ASP.NET Core environment '$Environment'. Without ASPNETCORE_ENVIRONMENT or DOTNET_ENVIRONMENT, ASP.NET Core defaults to 'Production'. Configure a selector for '$Environment'."
+            return "Expected ASP.NET Core environment '$Environment'. Without ASPNETCORE_ENVIRONMENT or DOTNET_ENVIRONMENT, ASP.NET Core normally defaults to 'Production'. Configure a selector for '$Environment'."
         }
         return
     }
