@@ -1117,16 +1117,30 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForDeployment'
     }
 
-    It 'keeps the running release for a clear staged environment mismatch after <ArgumentScope> startup arguments' -Tag EnvironmentTiming -ForEach @(
-        @{ArgumentScope='application'},@{ArgumentScope='inherited site'}
+    It 'keeps the running release for a clear staged environment mismatch with <Configuration>' -Tag EnvironmentTiming -ForEach @(
+        @{Configuration='installed application startup arguments'},
+        @{Configuration='installed site startup arguments'},
+        @{Configuration='an omitted unlocked ANCM section'},
+        @{Configuration='a location without a path'}
     ) {
         Set-LifecycleEnvironmentMocks $fixture
         $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Production'
         $webConfig=Get-LifecycleStagingArgumentWebConfig
-        if ($ArgumentScope -ceq 'inherited site') {
-            $fixture.ancm['processPath']='dotnet'
-            $fixture.ancm['arguments']='.\Probe.dll --environment Staging'
-            $webConfig=(Get-TestWebConfig).Replace(' arguments=".\Probe.dll"','')
+        $candidateWebConfig=Get-TestWebConfig
+        switch ($Configuration) {
+            'installed site startup arguments' {
+                $fixture.ancm['processPath']='dotnet'
+                $fixture.ancm['arguments']='.\Probe.dll --environment Staging'
+                $webConfig=$candidateWebConfig.Replace(' arguments=".\Probe.dll"','')
+            }
+            'an omitted unlocked ANCM section' {
+                $fixture.ancm['processPath']='dotnet'
+                $fixture.ancm['arguments']='.\Probe.dll'
+                $candidateWebConfig=$candidateWebConfig -creplace '<aspNetCore [^>]+ />',''
+            }
+            'a location without a path' {
+                $candidateWebConfig=$candidateWebConfig.Replace(' path="."','')
+            }
         }
         $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
         $installed=Invoke-ClcIisDeployment @first
@@ -1135,7 +1149,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $prior=Get-TestTreeHashes $fixture.layout.application
         $fixture.operations.Clear()
 
-        $upgrade=New-LifecycleRelease $fixture 2
+        $upgrade=New-LifecycleRelease $fixture 2 -WebConfig $candidateWebConfig
         { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*DOTNET_ENVIRONMENT*machine environment*specifies 'Production'*"
 
         $fixture.operations | Should -BeNullOrEmpty
@@ -3170,13 +3184,15 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         @{Configuration='an inline ANCM section';Locked=$false;AddUnrelatedVariable=$false},
         @{Configuration='an inherited locked ANCM section';Locked=$true;AddUnrelatedVariable=$false},
         @{Configuration='an unrelated inline variable';Locked=$false;AddUnrelatedVariable=$true},
-        @{Configuration='a backup that overrides site startup arguments';Locked=$false;AddUnrelatedVariable=$false}
+        @{Configuration='a backup that overrides site startup arguments';Locked=$false;AddUnrelatedVariable=$false},
+        @{Configuration='an omitted unlocked ANCM section';Locked=$false;AddUnrelatedVariable=$false},
+        @{Configuration='a location without a path';Locked=$false;AddUnrelatedVariable=$false}
     ) {
         Set-LifecycleEnvironmentMocks $fixture
         $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
         $webConfig=Get-TestWebConfig
-        if ($Locked) {
-            $fixture.ancm.OverrideModeEffective='Deny'
+        if ($Locked -or $Configuration -ceq 'an omitted unlocked ANCM section') {
+            if ($Locked) { $fixture.ancm.OverrideModeEffective='Deny' }
             $fixture.ancm['processPath']='dotnet'
             $fixture.ancm['arguments']='.\Probe.dll'
             $webConfig=$webConfig -creplace '<aspNetCore [^>]+ />',''
@@ -3186,6 +3202,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         } elseif ($Configuration -ceq 'a backup that overrides site startup arguments') {
             $fixture.ancm['processPath']='dotnet'
             $fixture.ancm['arguments']='.\Probe.dll --environment Staging'
+        } elseif ($Configuration -ceq 'a location without a path') {
+            $webConfig=$webConfig.Replace(' path="."','')
         }
         $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
         $installed=Invoke-ClcIisDeployment @first

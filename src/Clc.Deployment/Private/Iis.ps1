@@ -514,7 +514,7 @@ function Assert-ClcAncmAttributeLocks {
         $settings.MaxCharactersInDocument=$script:ClcLimits.File
         $reader=[Xml.XmlReader]::Create($stream,$settings)
         try {
-            # shortcut: observe inheritance for ordinary inline ANCM or an omitted locked section, defer other shapes to startup.
+            # shortcut: observe inheritance for ordinary inline ANCM or an omitted section, defer other shapes to startup.
             $inheritsEnvironment=[bool]$ObserveInheritedEnvironment
             $environmentCollectionDepth=-1
             $inlineSections=0
@@ -530,7 +530,7 @@ function Assert-ClcAncmAttributeLocks {
                     if ($depth -le $environmentCollectionDepth) { $environmentCollectionDepth=-1 }
                     if ($reader.NamespaceURI -or $null -ne $reader.GetAttribute('configSource') -or
                         $null -ne $reader.GetAttribute('configProtectionProvider') -or
-                        ($reader.LocalName -ieq 'location' -and $reader.GetAttribute('path') -cne '.')) {
+                        ($reader.LocalName -ieq 'location' -and ($reader.GetAttribute('path') ?? '.') -cne '.')) {
                         $inheritsEnvironment=$false
                     } elseif ($environmentCollectionDepth -ge 0) {
                         $variableName=$reader.GetAttribute('name')
@@ -565,7 +565,7 @@ function Assert-ClcAncmAttributeLocks {
                 }
             }
             Assert-ClcDeadline $clock 30
-            if ($inheritsEnvironment -and ($inlineSections -eq 1 -or ($sectionLocked -and $inlineSections -eq 0))) {
+            if ($inheritsEnvironment -and $inlineSections -le 1) {
                 $processPath=$processPath ?? $ancm['processPath']
                 $arguments=$arguments ?? $ancm['arguments']
                 if (-not (Test-ClcAncmApplicationArguments $processPath $arguments)) { return $ancm }
