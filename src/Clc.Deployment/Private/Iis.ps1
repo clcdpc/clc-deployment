@@ -516,18 +516,30 @@ function Assert-ClcAncmAttributeLocks {
         try {
             # shortcut: observe inheritance for ordinary inline ANCM or an omitted locked section, defer other shapes to startup.
             $inheritsEnvironment=[bool]$ObserveInheritedEnvironment
+            $environmentCollectionDepth=-1
             $inlineSections=0
             # IIS reads the section directly under configuration or inside a location.
             $elements=[string[]]::new(4)
             while ($reader.Read()) {
                 Assert-ClcDeadline $clock 30
                 if ($reader.NodeType -ne 'Element') { continue }
-                if ($inheritsEnvironment -and ($reader.NamespaceURI -or $reader.LocalName -ieq 'environmentVariables' -or
-                    $null -ne $reader.GetAttribute('configSource') -or $null -ne $reader.GetAttribute('configProtectionProvider') -or
-                    ($reader.LocalName -ieq 'location' -and $reader.GetAttribute('path') -cne '.'))) {
-                    $inheritsEnvironment=$false
-                }
                 $depth=$reader.Depth
+                if ($inheritsEnvironment) {
+                    if ($depth -le $environmentCollectionDepth) { $environmentCollectionDepth=-1 }
+                    if ($reader.NamespaceURI -or $null -ne $reader.GetAttribute('configSource') -or
+                        $null -ne $reader.GetAttribute('configProtectionProvider') -or
+                        ($reader.LocalName -ieq 'location' -and $reader.GetAttribute('path') -cne '.')) {
+                        $inheritsEnvironment=$false
+                    } elseif ($environmentCollectionDepth -ge 0) {
+                        $variableName=$reader.GetAttribute('name')
+                        $inheritsEnvironment=$depth -eq ($environmentCollectionDepth+1) -and $reader.LocalName -ceq 'environmentVariable' -and
+                            -not [string]::IsNullOrWhiteSpace($variableName) -and
+                            -not [string]::Equals($variableName,'ASPNETCORE_ENVIRONMENT',[StringComparison]::OrdinalIgnoreCase) -and
+                            -not [string]::Equals($variableName,'DOTNET_ENVIRONMENT',[StringComparison]::OrdinalIgnoreCase)
+                    } elseif ($reader.LocalName -ieq 'environmentVariables') {
+                        $environmentCollectionDepth=$depth
+                    }
+                }
                 if ($depth -gt 3) { continue }
                 $elements[$depth]=$reader.Name
                 if ($reader.Name -ceq 'aspNetCore' -and $depth -ge 2 -and $elements[0] -ceq 'configuration' -and

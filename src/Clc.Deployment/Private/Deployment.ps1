@@ -23,10 +23,10 @@ function Assert-ClcEffectContext {
             $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature) {
             Stop-ClcError Clc.IisSettings 'The site, pool identity or logon settings, or HTTPS bindings changed during deployment or recovery.'
         }
+        # Check live hosting even when the environment observation uses the proposed release.
         $ancm=Get-ClcIisAncmConfiguration $manager $resources.site -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig
         if ($ProposedApplicationRoot) {
-            $inheritedAncm=Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot -ObserveInheritedEnvironment:$Context.ignoreLiveWebConfig
-            if ($Context.ignoreLiveWebConfig) { $ancm=$inheritedAncm }
+            $ancm=Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot -ObserveInheritedEnvironment
         }
         $mismatch=Get-ClcIisEnvironmentMismatch $manager $resources $ancm $Context.environment
         if ($mismatch) { Stop-ClcError Clc.IisSettings $mismatch }

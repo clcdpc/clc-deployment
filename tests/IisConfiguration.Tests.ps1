@@ -198,6 +198,7 @@ Describe 'Site-specific commissioning policy' {
     It 'observes inherited ANCM selectors for <Case> without relying on locks' -ForEach @(
         @{Case='ordinary inline configuration';Section='<aspNetCore processPath="dotnet"></aspNetCore>';Inherits=$true},
         @{Case='an external include';Section='<aspNetCore configSource="external.config" />';Inherits=$false},
+        @{Case='an application selector';Section='<aspNetCore processPath="dotnet"><environmentVariables><environmentVariable name="dotnet_environment" value="Staging" /></environmentVariables></aspNetCore>';Inherits=$false},
         @{Case='an application collection change';Section='<aspNetCore processPath="dotnet"><environmentVariables><clear /></environmentVariables></aspNetCore>';Inherits=$false}
     ) {
         $ancm.SetMetadata('lockAttributes','')
