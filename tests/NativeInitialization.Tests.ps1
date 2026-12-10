@@ -815,27 +815,21 @@ Describe 'Public native IIS initialization' {
             $ancm=Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$resources.site)
             $ancm | Should -BeNullOrEmpty
             (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Staging')) | Should -BeNullOrEmpty
-            $manager.CommitChanges()
-        } finally { $manager.Dispose() }
-
-        $webConfig=Join-Path $application 'web.config'
-        [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore processPath="dotnet" hostingModel="inprocess" /></system.webServer></configuration>')
-        $manager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
-        try {
-            $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$target)
-            $ancm=Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$resources.site)
+            # Use the empty fixture ANCM collection to exercise pool defaults before commissioning.
+            $ancm=$manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$id)
             (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Production')) | Should -BeNullOrEmpty
             (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Staging')) |
                 Should -BeLike '*IIS application pool defaults*specifies ''Production''*'
             Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$preview.iis)
-            $variables=$manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$id).GetCollection('environmentVariables')
-            $entry=$variables.CreateElement('environmentVariable')
+            $entry=$ancm.GetCollection('environmentVariables').CreateElement('environmentVariable')
             $entry['name']='ASPNETCORE_ENVIRONMENT'
             $entry['value']='Production'
-            $null=$variables.Add($entry)
+            $null=$ancm.GetCollection('environmentVariables').Add($entry)
             $manager.CommitChanges()
         } finally { $manager.Dispose() }
 
+        $webConfig=Join-Path $application 'web.config'
+        [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore processPath="dotnet" /></system.webServer></configuration>')
         $manager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
         try {
             $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$target)
@@ -855,6 +849,8 @@ Describe 'Public native IIS initialization' {
             $ancm=Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$resources.site)
             ($ancm.GetCollection('environmentVariables') | Where-Object { $_['name'] -eq 'ASPNETCORE_ENVIRONMENT' })['value'] | Should -BeExactly 'Staging'
             (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Staging')) | Should -BeNullOrEmpty
+            (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Production')) |
+                Should -BeLike "*IIS application pool '$id'*specifies 'Staging'*"
         } finally { $manager.Dispose() }
         (Get-FileHash -LiteralPath $nativePath).Hash | Should -BeExactly $nativeHash
         Write-Information 'Native IIS exposed inherited pool and ANCM selectors, local pool overrides, and an application ANCM collection override without writes to the host configuration.' -InformationAction Continue
