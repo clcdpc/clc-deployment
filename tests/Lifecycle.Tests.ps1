@@ -88,7 +88,8 @@ namespace Clc.Test {
         $manager | Add-Member ScriptMethod GetSection { $global:ClcTestLifecycle.ancm }
         $manager | Add-Member ScriptMethod Dispose { $global:ClcTestLifecycle.staged=$false }
         $global:ClcTestLifecycle=@{parent=$parent;layout=$layout;init=$init;identity=$identity;manager=$manager;site=$site;pool=$pool;ancm=$ancm;
-            responses=@{};aliasHealthy=$false;staged=$false;created=$false;conflict=$false;stoppedScaffold=$true;environment=$false;unusableWebConfig=$false;acl=$true;health=$true;operations=[Collections.Generic.List[string]]::new()}
+            runtimeSid='S-1-5-21-1-2-3-42';callerSid=(Invoke-TestPrivate Get-ClcCallerSid);
+            responses=@{};aliasHealthy=$false;staged=$false;created=$false;conflict=$false;stoppedScaffold=$true;environment=$false;unusableWebConfig=$false;health=$true;operations=[Collections.Generic.List[string]]::new()}
         $manager | Add-Member ScriptMethod CommitChanges { $global:ClcTestLifecycle.created=$true }
         return $global:ClcTestLifecycle
     }
@@ -129,11 +130,8 @@ namespace Clc.Test {
         Mock Assert-ClcIisStorage -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['iisConfigDirectory'] } {}
         Mock Assert-ClcIisPhysicalIsolation -ModuleName Clc.Deployment {}
         Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment {
-            if ($Account -ieq 'example\probe-service') {
-                if ($global:ClcTestLifecycle['useRealRuntimeAccess']) { return $global:ClcTestLifecycle.runtimeSid }
-                return 'S-1-5-21-1-2-3-42'
-            }
-            if ($Account -ieq 'IIS APPPOOL\Probe.Dev') { return 'S-1-5-82-1-2-3-4-5' }
+            if ($Account -ieq 'example\probe-service') { return $global:ClcTestLifecycle.runtimeSid }
+            if ($Account -ilike 'IIS APPPOOL\*') { throw 'Unexpected virtual pool SID lookup.' }
             return 'S-1-5-21-1-2-3-43'
         }
         Mock Test-ClcBindingCertificate -ModuleName Clc.Deployment { $true }
@@ -144,11 +142,8 @@ namespace Clc.Test {
             if ($fixture.unusableWebConfig -and -not $SkipApplicationConfiguration -and [IO.File]::Exists($webConfig)) { return $false }
             return $fixture.environment
         }
-        Mock Get-ClcEffectiveAccess -ModuleName Clc.Deployment -ParameterFilter { $Sid -ceq 'S-1-5-21-1-2-3-42' } { 0x1f01ff }
-        Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['useRealRuntimeAccess'] } {}
-        Mock Assert-ClcInheritedAccess -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['useRealRuntimeAccess'] } {}
-        Mock Assert-ClcRuntimeAccess -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['useRealRuntimeAccess'] } {
-            if ($Role -ceq 'ReadFile' -and -not $global:ClcTestLifecycle.acl) { throw 'private fixture sentinel' }
+        Mock Get-ClcEffectiveAccess -ModuleName Clc.Deployment -ParameterFilter { $Sid -cne $global:ClcTestLifecycle.callerSid } {
+            throw 'The synthetic runtime SID cannot initialize an authorization context.'
         }
         Mock New-ClcHostDirectory -ModuleName Clc.Deployment {
             if ([IO.Directory]::Exists($Path)) { throw 'Fixture already exists' }
@@ -260,15 +255,6 @@ namespace Clc.Test {
         }
     }
 
-    function Add-LifecycleWorkerDeny([string] $Path,[string] $Inheritance) {
-        $pool=[Security.Principal.SecurityIdentifier]::new('S-1-5-82-1-2-3-4-5')
-        $rule=[Security.AccessControl.FileSystemAccessRule]::new($pool,'ExecuteFile',$Inheritance,'InheritOnly','Deny')
-        $acl=Get-Acl -LiteralPath $Path
-        $acl.AddAccessRule($rule)
-        Set-Acl -LiteralPath $Path -AclObject $acl
-        return $rule
-    }
-
     function Test-LifecycleReadOnlyValidation($Fixture) {
         $layout=$Fixture.layout
         $snapshot={
@@ -276,7 +262,7 @@ namespace Clc.Test {
                 $hash=if (-not $item.PSIsContainer) { (Get-FileHash -LiteralPath $item.FullName).Hash }
                 "$($item.FullName)|$($item.Attributes)|$((Get-Acl -LiteralPath $item.FullName).Sddl)|$hash"
             }
-            $Fixture.site.State; $Fixture.pool.State; $Fixture.site.ServerAutoStart; $Fixture.pool.AutoStart
+            ConvertTo-Json -InputObject @($Fixture.site,$Fixture.pool) -Depth 10 -Compress
             $Fixture.manager.WorkerProcesses.Count; $Fixture.operations.Count
         }
         $lockReader=if ([IO.File]::Exists($layout.lock)) { [IO.File]::Open($layout.lock,'Open','Read','Read') }
@@ -557,7 +543,6 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
     It 'preserves the exact external configuration bytes with UTF-8 BOM set to <Bom>' -ForEach @(
         @{Bom=$false},@{Bom=$true}
     ) {
-        Mock Get-ClcIisWorkerGroups -ModuleName Clc.Deployment { 'S-1-5-82-1-2-3-4-5'; 'S-1-5-3' }
         $source=Join-Path $fixture.parent 'prepared.json'
         $json='/* reviewed */ {"credential":"private-configuration-sentinel", "label":"caf'+[char]0xE9+'",}'
         [IO.File]::WriteAllText($source,$json,[Text.UTF8Encoding]::new($Bom))
@@ -582,8 +567,22 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         $result[0].administratorActions -join ' ' | Should -Not -Match 'Grant|runtime environment|application.json'
         (Get-FileHash -LiteralPath $fixture.layout.config).Hash | Should -BeExactly (Get-FileHash -LiteralPath $source).Hash
         if ((ConvertTo-Json -InputObject @($preview,$result[0]) -Depth 8).Contains('private-configuration-sentinel')) { throw 'Configuration contents leaked.' }
-        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 2 -Exactly -ParameterFilter { $RuntimeRights -eq 'Modify' -and $InheritRuntimeRights }
-        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 2 -Exactly -ParameterFilter { $RuntimeRights -eq 'ReadAndExecute' -and $InheritRuntimeRights }
+        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
+            $Path -ceq $global:ClcTestLifecycle.layout.root -and $RuntimeSid -ceq $global:ClcTestLifecycle.runtimeSid -and
+                $RuntimeRights -eq 'Traverse' -and -not $InheritRuntimeRights
+        }
+        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 2 -Exactly -ParameterFilter {
+            $RuntimeRights -eq 'Modify' -and $InheritRuntimeRights -and $RuntimeSid -ceq $global:ClcTestLifecycle.runtimeSid
+        }
+        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 2 -Exactly -ParameterFilter {
+            $RuntimeRights -eq 'ReadAndExecute' -and $InheritRuntimeRights -and $RuntimeSid -ceq $global:ClcTestLifecycle.runtimeSid
+        }
+        Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 2 -Exactly -ParameterFilter {
+            $Path -cin @($global:ClcTestLifecycle.layout.inbox,$global:ClcTestLifecycle.layout.deployment) -and $RuntimeRights -eq 0
+        }
+        Should -Invoke Get-ClcEffectiveAccess -ModuleName Clc.Deployment -Times 0 -Exactly -ParameterFilter {
+            $Sid -cne $global:ClcTestLifecycle.callerSid
+        }
         [IO.File]::WriteAllText($source,'{"changed":true}')
         $before=Get-TestTreeHashes $fixture.layout.root
         (Initialize-ClcDeploymentHost -Operation Initialize @initialize @options).status | Should -BeExactly 'AlreadyInitialized'
@@ -771,6 +770,22 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         (Initialize-ClcDeploymentHost -Operation Preview @initialize).findings.code | Should -BeExactly 'Clc.ExistingResources'
     }
 
+    It 'reports a failed <Operation> while creating the scaffold' -ForEach @(
+        @{Operation='directory creation';Failure=[IO.IOException]::new('fixture storage failure')},
+        @{Operation='ACL assignment';Failure=[UnauthorizedAccessException]::new('fixture ACL failure')}
+    ) {
+        $fixture.scaffoldError=$Failure
+        Mock New-ClcHostDirectory -ModuleName Clc.Deployment -ParameterFilter {
+            $Path -ceq $global:ClcTestLifecycle.layout.application
+        } { throw $global:ClcTestLifecycle.scaffoldError }
+        { Initialize-ClcDeploymentHost -Operation Initialize @initialize -ExpectedRuntimeAccount $identity.ExpectedRuntimeAccount } |
+            Should -Throw -ErrorId 'Clc.IisInitializationFailed*' -ExpectedMessage '*protected host directories*Preserve and inspect the partial scaffold*'
+        $fixture.created | Should -BeFalse
+        [IO.Directory]::Exists($fixture.layout.root) | Should -BeTrue
+        [IO.File]::Exists($fixture.layout.state) | Should -BeFalse
+        [IO.File]::Exists($fixture.layout.hostRecord) | Should -BeFalse
+    }
+
     It 'refuses a partial scaffold or a competing IIS name' -ForEach @(@{Case='Directory'},@{Case='IIS'}) {
         if ($Case -ceq 'Directory') { $null=[IO.Directory]::CreateDirectory($fixture.layout.root) }
         else { $fixture.conflict=$true }
@@ -877,16 +892,16 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         Should -Invoke Invoke-ClcReadinessRequests -ModuleName Clc.Deployment -Times 2 -Exactly
     }
 
-    It 'rejects mismatched identity, TLS, runtime access, environment, or application path' -ForEach @(
-        @{Case='Account';Code='Clc.RuntimeIdentity'},@{Case='PoolGroups';Code='Clc.RuntimeIdentity'},@{Case='TLS';Code='Clc.HttpsBinding'},
-        @{Case='ACL';Code='Clc.RuntimeAccess'},@{Case='Environment';Code='Clc.IisEnvironment'},@{Case='Path';Code='Clc.TargetMismatch'}
+    It 'rejects invalid host settings for <Case>' -ForEach @(
+        @{Case='Account';Code='Clc.RuntimeIdentity'},@{Case='ManualGroupMembership';Code='Clc.RuntimeIdentity'},@{Case='LogonType';Code='Clc.RuntimeIdentity'},
+        @{Case='TLS';Code='Clc.HttpsBinding'},@{Case='Environment';Code='Clc.IisEnvironment'},@{Case='Path';Code='Clc.TargetMismatch'}
     ) {
         Initialize-TestTarget $fixture
         switch ($Case) {
             Account { $fixture.pool.ProcessModel.UserName='wrong\synthetic-account' }
-            PoolGroups { $fixture.pool.ProcessModel.manualGroupMembership=$null }
+            ManualGroupMembership { $fixture.pool.ProcessModel.manualGroupMembership=$null }
+            LogonType { $fixture.pool.ProcessModel.LogonType='Interactive' }
             TLS { $fixture.site.Bindings[1].SslFlags=2 }
-            ACL { $fixture.acl=$false }
             Environment { $fixture.environment=$false }
             Path { $fixture.layout.application=Join-Path $fixture.layout.root 'WrongApplication' }
         }
@@ -903,7 +918,7 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         Should -Invoke New-ClcHostDirectory -ModuleName Clc.Deployment -Times 0 -Exactly
     }
 
-    It 'checks Config descendants without projecting new Application content during Validate' {
+    It 'checks Config descendants during Validate' {
         Initialize-TestTarget $fixture
         $extra=Join-Path (Split-Path -Parent $fixture.layout.config) 'extra.json'
         $other=Join-Path $fixture.parent 'other.json'
@@ -914,25 +929,18 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         [IO.File]::WriteAllText($extra,'{}')
         [IO.File]::WriteAllText(($extra+':foreign'),'fixture')
         (Test-ClcDeploymentHost @identity).findings.code | Should -Contain 'Clc.UnsafePath'
-        Should -Invoke Assert-ClcInheritedAccess -ModuleName Clc.Deployment -Times 0 -Exactly -ParameterFilter {
-            $Role -ceq 'Application' -and $Path -eq $global:ClcTestLifecycle.layout.application -and $WorkerGroups -contains 'S-1-5-32-568'
-        }
     }
 
-    It 'checks key ACLs with the pool SID and the configured IIS_IUSRS membership' {
+    It 'accepts Batch and Service logon settings and detects pool setting drift' {
         Initialize-TestTarget $fixture
         (Test-ClcDeploymentHost @identity).ready | Should -BeTrue
-        Should -Invoke Assert-ClcKeyAccess -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
-            $Kind -eq 'File' -and ($WorkerGroups -join ',') -eq 'S-1-5-82-1-2-3-4-5,S-1-5-32-568,S-1-5-3'
-        }
         $context=& (Get-Module Clc.Deployment) { param($inputs) Open-ClcHostContext @inputs } $identity
         $fixture.pool.ProcessModel.manualGroupMembership=$true
         { Invoke-TestPrivate Assert-ClcEffectContext @($context) } | Should -Throw -ErrorId 'Clc.IisSettings*'
+        $fixture.pool.ProcessModel.manualGroupMembership=$false
         $fixture.pool.ProcessModel.LogonType=1 # IIS schema value for LogonService
+        { Invoke-TestPrivate Assert-ClcEffectContext @($context) } | Should -Throw -ErrorId 'Clc.IisSettings*'
         (Test-ClcDeploymentHost @identity).ready | Should -BeTrue
-        Should -Invoke Assert-ClcKeyAccess -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter {
-            $Kind -eq 'File' -and ($WorkerGroups -join ',') -eq 'S-1-5-82-1-2-3-4-5,S-1-5-6'
-        }
     }
     It 'keeps built-in pool identities out of deployment admission' {
         Initialize-TestTarget $fixture
@@ -940,7 +948,32 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
             $fixture.pool.ProcessModel.IdentityType=$type
             (Test-ClcDeploymentHost @identity).findings.code | Should -Contain 'Clc.RuntimeIdentity'
         }
-        Should -Invoke Assert-ClcInheritedAccess -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
+
+    It 'preserves administrator-managed runtime ACLs during read-only Validate and matching Initialize' {
+        Initialize-TestTarget $fixture
+        $layout=$fixture.layout
+        $caller=$fixture.callerSid
+        $runtime=$fixture.runtimeSid
+        Set-LifecycleDacl $layout.root "(A;OICI;FA;;;$caller)"
+        Set-LifecycleDacl $layout.application "(A;;0x1200a9;;;$runtime)(A;OICI;FA;;;$caller)"
+        Set-LifecycleDacl $layout.config "(D;;0x1;;;$runtime)(A;;FA;;;$caller)"
+        Set-LifecycleDacl (Join-Path $layout.keys 'key.xml') "(D;;0x1;;;$runtime)(A;;FA;;;$caller)"
+        Set-LifecycleDacl $layout.logs "(A;;0x1301bf;;;$runtime)(A;OICI;FA;;;$caller)"
+
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForFirstDeployment'
+        $paths=@($layout.root)+@([IO.Directory]::GetFileSystemEntries($layout.root,'*','AllDirectories'))
+        $acls=(Get-Acl -LiteralPath $paths).Sddl
+        $files=Get-TestTreeHashes $layout.root
+        $iis=ConvertTo-Json -InputObject @($fixture.site,$fixture.pool) -Depth 10 -Compress
+        (Initialize-ClcDeploymentHost -Operation Initialize @initialize -ExpectedRuntimeAccount $identity.ExpectedRuntimeAccount).status |
+            Should -BeExactly 'AlreadyInitialized'
+        (Get-Acl -LiteralPath $paths).Sddl | Should -Be $acls
+        (Get-TestTreeHashes $layout.root) | Should -BeExactly $files
+        (ConvertTo-Json -InputObject @($fixture.site,$fixture.pool) -Depth 10 -Compress) | Should -BeExactly $iis
+        Should -Invoke Get-ClcEffectiveAccess -ModuleName Clc.Deployment -Times 0 -Exactly -ParameterFilter {
+            $Sid -cne $global:ClcTestLifecycle.callerSid
+        }
     }
 }
 
@@ -1383,8 +1416,7 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         @{Recovery='RestoredEmpty'},@{Recovery='RestoredPrevious'}
     ) {
         $sid=Invoke-TestPrivate Get-ClcCallerSid
-        $fixture.runtimeSid=$sid
-        $fixture.useRealRuntimeAccess=$true
+        $runtime=$fixture.runtimeSid
         $root=$fixture.layout.application
         $candidatePaths=@('discard\candidate.bin')
         if ($Recovery -eq 'RestoredPrevious') {
@@ -1398,62 +1430,48 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
         $attempt=Get-UnresolvedAttempt $fixture
         $folder=Join-Path $root 'discard'
-        $pool='S-1-5-82-1-2-3-4-5'
-        Set-LifecycleDacl $folder "(D;OICI;0x1;;;$pool)(A;OICI;FA;;;$sid)"
+        Set-LifecycleDacl $folder "(D;OICI;0x1;;;$runtime)(A;OICI;FA;;;$sid)"
         [IO.File]::ReadAllBytes((Join-Path $folder 'candidate.bin')).Length | Should -Be 4096
         $fixture.health=$true
         if ($Recovery -eq 'RestoredPrevious') {
             $kept=Join-Path $root 'keep'
-            Set-LifecycleDacl $kept "(D;;0x1;;;$pool)(A;OICI;FA;;;$sid)"
-            $fixture.operations.Clear()
-            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'keep-access' } |
-                Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*' -ExpectedMessage "*'$kept'*"
-            [IO.File]::Exists((Join-Path $attempt.root 'before-recovery.json')) | Should -BeFalse
-            $fixture.operations.Count | Should -Be 0
-            Set-LifecycleDacl $kept "(A;OICI;FA;;;$sid)"
+            Set-LifecycleDacl $kept "(D;;0x1;;;$runtime)(A;OICI;FA;;;$sid)"
+            $keptAcl=(Get-Acl -LiteralPath $kept).Sddl
         }
         (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'discard-candidate').status | Should -Be $Recovery
         [IO.Directory]::Exists($folder) | Should -BeFalse
         (Get-TestTreeHashes $root) | Should -BeExactly $before
+        if ($Recovery -eq 'RestoredPrevious') { (Get-Acl -LiteralPath $kept).Sddl | Should -BeExactly $keptAcl }
     }
 
-    It 'requires inheritance for planned new content while accepting explicitly granted installed content' -Tag ClosureLifecycle {
-        $sid=Invoke-TestPrivate Get-ClcCallerSid
-        $fixture.runtimeSid=$sid
-        $fixture.useRealRuntimeAccess=$true
+    It 'inherits runtime-only ACLs on new files and directories while preserving existing file grants' -Tag PublicationPermissions,ClosureLifecycle {
         $root=$fixture.layout.application
-        $first=New-LifecycleRelease $fixture 1
-        $null=Invoke-ClcIisDeployment @first
-        Protect-LifecycleAcl @([IO.Directory]::EnumerateFiles($root))
-        $pool='S-1-5-82-1-2-3-4-5'
-        Set-LifecycleDacl $root "(D;OICIIO;0x20;;;$pool)(A;OICI;FA;;;$sid)"
-        (Test-ClcDeploymentHost @identity).status | Should -Be 'ReadyForDeployment'
-        $fixture.operations.Clear()
-        foreach ($relative in @('new.txt','new\file.txt')) {
-            $newContent=New-LifecycleRelease $fixture 2 -ExtraPath $relative
-            { Invoke-ClcIisDeployment @newContent } | Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*' -ExpectedMessage '*new*'
-            (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
-            $fixture.operations.Count | Should -Be 0
+        $caller=$fixture.callerSid
+        $runtime=$fixture.runtimeSid
+        $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/keep.txt'
+        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        $config=Join-Path $root 'web.config'
+        Protect-LifecycleAcl $config
+        $before=@(Get-LifecycleFileRules $config | Sort-Object)
+        # The deployment account can verify and remove every entry. The runtime-only deny inherits.
+        Set-LifecycleDacl $root "(D;OICIIO;0x20;;;$runtime)(A;OICI;0x120089;;;$runtime)(A;OICI;FA;;;$caller)"
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForDeployment'
+        $upgrade=New-LifecycleRelease $fixture 2 -ExtraPath @('static/keep.txt','new.txt','new/file.txt')
+        (Invoke-ClcIisDeployment @upgrade).status | Should -BeExactly 'Deployed'
+        foreach ($relative in @('new.txt','new','new/file.txt')) {
+            $path=Join-Path $root $relative
+            $inherited=(Get-Acl -LiteralPath $path).GetAccessRules($false,$true,[Security.Principal.SecurityIdentifier])
+            $inherited | Where-Object { $_.IdentityReference.Value -ceq $runtime -and $_.AccessControlType -eq 'Deny' -and
+                ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ExecuteFile) } | Should -Not -BeNullOrEmpty
+            $inherited | Where-Object { $_.IdentityReference.Value -ceq $runtime -and $_.AccessControlType -eq 'Allow' -and
+                ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadData) } | Should -Not -BeNullOrEmpty
         }
-        $upgrade=New-LifecycleRelease $fixture 2
-        (Invoke-ClcIisDeployment @upgrade).status | Should -Be 'Deployed'
-        $current=Get-TestTreeHashes $root
-        $candidate=New-LifecycleRelease $fixture 3
-        Mock Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -ParameterFilter { $Root -like '*\stage' -and $global:ClcTestLifecycle['failValidation'] } {
-            throw 'Synthetic preparation failure'
+        (Get-Acl -LiteralPath $config).AreAccessRulesProtected | Should -BeTrue
+        @(Get-LifecycleFileRules $config | Sort-Object) | Should -Be $before
+        (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+        Should -Invoke Get-ClcEffectiveAccess -ModuleName Clc.Deployment -Times 0 -Exactly -ParameterFilter {
+            $Sid -cne $global:ClcTestLifecycle.callerSid
         }
-        $fixture.failValidation=$true
-        { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.OperationFailed*'
-        $attempt=Get-UnresolvedAttempt $fixture
-        (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'retain-explicit').status | Should -Be 'RestoredPrevious'
-        (Get-TestTreeHashes $root) | Should -BeExactly $current
-        $fixture.failValidation=$false
-        $fixture.health=$false
-        { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
-        $attempt=Get-UnresolvedAttempt $fixture
-        $fixture.health=$true
-        (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'restore-explicit').status | Should -Be 'RestoredPrevious'
-        (Get-TestTreeHashes $root) | Should -BeExactly $current
     }
 
     It 'reports a read-only lock without changing it and admits deployment and recovery after correction' -Tag ClosureLifecycle {
@@ -1536,7 +1554,6 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
 
     It 'validates and deploys an existing host with broader grants, then recovers a previous release' -Tag PublicationPermissions,ClosurePermissions,BackupAdmission {
         $fixture.runtimeSid=Invoke-TestPrivate Get-ClcCallerSid
-        $fixture.useRealRuntimeAccess=$true
         $layout=$fixture.layout
         $directoryGrant=[Security.AccessControl.FileSystemAccessRule]::new(
             [Security.Principal.SecurityIdentifier]::new('S-1-5-11'),'FullControl','ContainerInherit, ObjectInherit','None','Allow')
@@ -1587,9 +1604,14 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $journal=Invoke-TestPrivate Read-ClcLocalRecord @($journalPath,'attempt')
         $journal.backupVerified | Should -BeTrue
         (Get-TestTreeHashes (Join-Path $attempt.root 'backup')) | Should -BeExactly $firstTree
-        $journal.errorCode='Clc.DeploymentTrustBoundary' # A recorded beta.15 finding must still round-trip.
-        & (Get-Module Clc.Deployment) { param($path,$record) Write-ClcLocalRecord $path $record -Replace } $journalPath $journal
+        foreach ($code in 'Clc.DeploymentTrustBoundary','Clc.InsufficientRuntimeAccess','Clc.RuntimeAccess','Clc.KeyStoreAccess') {
+            $journal.errorCode=$code
+            & (Get-Module Clc.Deployment) { param($path,$record) Write-ClcLocalRecord $path $record -Replace } $journalPath $journal
+            (Invoke-TestPrivate Read-ClcLocalRecord @($journalPath,'attempt')).errorCode | Should -BeExactly $code
+        }
         (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
+        (Invoke-TestPrivate Read-ClcLocalRecord @((Join-Path $attempt.root 'before-recovery.json'),'attempt')).errorCode |
+            Should -BeExactly 'Clc.KeyStoreAccess'
         (Get-TestTreeHashes $layout.application) | Should -BeExactly $firstTree
         (Get-Acl -LiteralPath $static).Sddl | Should -BeExactly $staticAcl
         (Get-Acl -LiteralPath $retired).AreAccessRulesProtected | Should -BeFalse
@@ -1601,75 +1623,47 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Test-ClcDeploymentHost @identity).status | Should -BeExactly 'ReadyForDeployment'
     }
 
-    It 'preserves explicit grants and blocks publishing or restoring an inaccessible sibling before stopping IIS' -Tag PublicationPermissions {
-        $fixture.runtimeSid=Invoke-TestPrivate Get-ClcCallerSid
-        $fixture.useRealRuntimeAccess=$true
-        $installed=@('static/keep.txt','static/retired.txt')
-        $first=New-LifecycleRelease $fixture 1 -ExtraPath $installed
-        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
-        $root=$fixture.layout.application
-        $files=@($installed | ForEach-Object { Join-Path $root $_ })
-        Protect-LifecycleAcl $files
-        $static=Join-Path $root 'static'
-        $null=Add-LifecycleWorkerDeny $static ObjectInherit
-        $staticAcl=(Get-Acl -LiteralPath $static).Sddl
-        $before=@(Get-LifecycleFileRules $files | Sort-Object)
-        $previous=Get-TestTreeHashes $root
-        $fixture.operations.Clear()
-
-        $added=New-LifecycleRelease $fixture 2 -ExtraPath ($installed+@('static/new.txt'))
-        { Invoke-ClcIisDeployment @added } |
-            Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*' -ExpectedMessage '*static\new.txt*'
-        $removed=New-LifecycleRelease $fixture 2 -ExtraPath 'static/keep.txt'
-        { Invoke-ClcIisDeployment @removed } |
-            Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*' -ExpectedMessage '*previous release*static\retired.txt*'
-        (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
-        $fixture.site.State | Should -BeExactly 'Started'
-        $fixture.operations.Count | Should -Be 0
-        (Get-TestTreeHashes $root) | Should -BeExactly $previous
-
-        $replacement=New-LifecycleRelease $fixture 2 -ExtraPath $installed
-        (Invoke-ClcIisDeployment @replacement).status | Should -BeExactly 'Deployed'
-        (Get-Acl -LiteralPath $static).Sddl | Should -BeExactly $staticAcl
-        (Get-Acl -LiteralPath $files).AreAccessRulesProtected | Should -Be @($true,$true)
-        @(Get-LifecycleFileRules $files | Sort-Object) | Should -Be $before
-    }
-
-    It 'lets recovery retry after correcting inheritance for a removed file' -Tag PublicationPermissions {
-        $fixture.runtimeSid=Invoke-TestPrivate Get-ClcCallerSid
-        $fixture.useRealRuntimeAccess=$true
+    It 'requires prior-release readiness after restoring a file with a runtime-only inherited deny (<Ready>)' -Tag PublicationPermissions -ForEach @(
+        @{Ready=$true},@{Ready=$false}
+    ) {
         $first=New-LifecycleRelease $fixture 1 -ExtraPath @('static/keep.txt','static/retired.txt')
         (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
         $root=$fixture.layout.application
-        $static=Join-Path $root 'static'
-        $previous=Get-TestTreeHashes $root
+        $prior=Get-TestTreeHashes $root
+        $recordedRelease=(Get-LifecycleState $fixture).current.release.attemptId
         $upgrade=New-LifecycleRelease $fixture 2 -ExtraPath 'static/keep.txt'
         $fixture.health=$false
         { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
-        $fixture.health=$true
-        [IO.File]::Exists((Join-Path $static 'retired.txt')) | Should -BeFalse
+        $static=Join-Path $root 'static'
+        $retired=Join-Path $static 'retired.txt'
+        [IO.File]::Exists($retired) | Should -BeFalse
         Protect-LifecycleAcl (Join-Path $static 'keep.txt')
-        $deny=Add-LifecycleWorkerDeny $static ObjectInherit
+        $runtime=$fixture.runtimeSid
+        Set-LifecycleDacl $static "(D;OIIO;0x20;;;$runtime)(A;OICI;FA;;;$($fixture.callerSid))"
         $attempt=Get-UnresolvedAttempt $fixture
         $marker=Join-Path $attempt.root 'before-recovery.json'
-        $live=Get-TestTreeHashes $root
-        $fixture.operations.Clear()
-
-        { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture' } |
-            Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*' -ExpectedMessage '*static\retired.txt*'
-        [IO.File]::Exists($marker) | Should -BeFalse
-        $fixture.operations.Count | Should -Be 0
-        (Get-TestTreeHashes $root) | Should -BeExactly $live
-        $journal=Invoke-TestPrivate Read-ClcLocalRecord @((Join-Path $attempt.root 'attempt.json'),'attempt')
-        $journal.phase | Should -BeExactly 'PreparingRecovery'
-        $journal.errorCode | Should -BeExactly 'Clc.InsufficientRuntimeAccess'
-
-        $acl=Get-Acl -LiteralPath $static
-        $acl.RemoveAccessRuleSpecific($deny)
-        Set-Acl -LiteralPath $static -AclObject $acl
-        (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
+        $fixture.health=$Ready
+        if ($Ready) {
+            (Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture').status | Should -BeExactly 'RestoredPrevious'
+            [IO.File]::Exists((Join-Path $attempt.root 'recovery-readiness-commissioned.json')) | Should -BeTrue
+            (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+        } else {
+            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture' } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+            (Get-LifecycleState $fixture).pending.attemptId | Should -BeExactly $attempt.id
+            (Invoke-TestPrivate Read-ClcLocalRecord @((Join-Path $attempt.root 'attempt.json'),'attempt')).phase | Should -BeExactly 'Recovering'
+            $fixture.site.State | Should -BeExactly 'Stopped'
+            $fixture.pool.AutoStart | Should -BeFalse
+            { Restore-ClcIisDeployment @identity -AttemptId $attempt.id -Reason 'fixture' } | Should -Throw -ErrorId 'Clc.RecoveryUnavailable*'
+        }
         [IO.File]::Exists($marker) | Should -BeTrue
-        (Get-TestTreeHashes $root) | Should -BeExactly $previous
+        (Get-TestTreeHashes $root) | Should -BeExactly $prior
+        (Get-LifecycleState $fixture).current.release.attemptId | Should -BeExactly $recordedRelease
+        (Get-Acl -LiteralPath $retired).GetAccessRules($false,$true,[Security.Principal.SecurityIdentifier]) |
+            Where-Object { $_.IdentityReference.Value -ceq $runtime -and $_.AccessControlType -eq 'Deny' } |
+            Should -Not -BeNullOrEmpty
+        Should -Invoke Get-ClcEffectiveAccess -ModuleName Clc.Deployment -Times 0 -Exactly -ParameterFilter {
+            $Sid -cne $global:ClcTestLifecycle.callerSid
+        }
     }
 
     It 'checks an installed nested file before <State> deployment and accepts <Correction>' -Tag MandatoryPublication -ForEach @(
@@ -1777,7 +1771,6 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $root=$layout.application
         $sid=Invoke-TestPrivate Get-ClcCallerSid
         $fixture.runtimeSid=$sid
-        $fixture.useRealRuntimeAccess=$true
         if ($Installed) {
             $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/keep.txt'
             (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
@@ -1799,7 +1792,6 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         }
         try {
             Set-LifecycleDacl $root "(D;;0x2;;;$sid)(A;OICI;FA;;;$sid)"
-            Invoke-TestPrivate Assert-ClcRuntimeAccess @($root,$sid,'Read')
             $descriptor=Invoke-TestPrivate Get-ClcSecurityDescriptor @($source)
             $denial=try { [Clc.Foundation.NativePaths]::PublishFile($source,$config,$descriptor,$Installed) }
                 catch { $_.Exception.GetBaseException() }
@@ -1827,21 +1819,22 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         } finally { Set-LifecycleDacl $root "(A;OICI;FA;;;$sid)" }
     }
 
-    It 'checks the new web.config grant on first publication and the installed attribute on replacement' -Tag RootPublication {
-        $fixture.runtimeSid=Invoke-TestPrivate Get-ClcCallerSid
-        $fixture.useRealRuntimeAccess=$true
+    It 'checks deployment read access on new web.config and the installed attribute on replacement' -Tag RootPublication {
+        $sid=$fixture.callerSid
         $root=$fixture.layout.application
-        $rule=Add-LifecycleWorkerDeny $root ObjectInherit
+        $release=New-LifecycleRelease $fixture 1
+        Set-LifecycleDacl $root "(D;OIIO;0x1;;;$sid)(A;OICI;FA;;;$sid)"
         try {
             $check=Test-ClcDeploymentHost @identity
-            $check.findings[0].code | Should -BeExactly 'Clc.InsufficientRuntimeAccess'
-            $check.findings[0].message | Should -BeLike '*web.config*'
+            $check.findings[0].code | Should -BeExactly 'Clc.InsufficientAccess'
+            $check.findings[0].message | Should -BeLike '*read and hash*web.config*'
+            { Invoke-ClcIisDeployment @release } |
+                Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*read and hash the application file*'
+            (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+            $fixture.operations.Count | Should -Be 0
         } finally {
-            $acl=Get-Acl -LiteralPath $root
-            $acl.RemoveAccessRuleSpecific($rule)
-            Set-Acl -LiteralPath $root -AclObject $acl
+            Set-LifecycleDacl $root "(A;OICI;FA;;;$sid)"
         }
-        $release=New-LifecycleRelease $fixture 1
         (Invoke-ClcIisDeployment @release).status | Should -BeExactly 'Deployed'
         $config=Join-Path $root 'web.config'
         $attributes=[IO.File]::GetAttributes($config)
@@ -2159,20 +2152,18 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
     }
 
-    It 'rejects a projected <Kind> with worker access and insufficient runner inventory access' -Tag PublicationAdmission -ForEach @(
+    It 'rejects a projected <Kind> with insufficient deployment inventory access' -Tag PublicationAdmission -ForEach @(
         @{Kind='file';Flags='OIIO';Extra='static/new.txt';NewName='new.txt'},
         @{Kind='directory';Flags='CIIO';Extra='static/new/leaf.txt';NewName='new'}
     ) {
         $sid=Invoke-TestPrivate Get-ClcCallerSid
-        $fixture.runtimeSid=$sid
-        $fixture.useRealRuntimeAccess=$true
         $first=New-LifecycleRelease $fixture 1 -ExtraPath 'static/keep.txt'
         (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
         $root=$fixture.layout.application
         $parent=Join-Path $root 'static'
         $probe=Join-Path $parent $NewName
         Protect-LifecycleAcl (Join-Path $parent 'keep.txt')
-        Set-LifecycleDacl $parent "(A;;FA;;;$sid)(A;$Flags;0x1f01fe;;;$sid)(A;OICI;0x1200a9;;;S-1-5-82-1-2-3-4-5)"
+        Set-LifecycleDacl $parent "(A;;FA;;;$sid)(A;$Flags;0x1f01fe;;;$sid)"
         try {
             $ioFailure=if ($Kind -ceq 'file') {
                 [IO.File]::WriteAllText($probe,'disposable file')
@@ -2439,13 +2430,11 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
     }
 
-    It 'publishes and verifies content with parent-provided Read Attributes for both identities' -Tag PublicationAdmission,ClosureLifecycle {
+    It 'publishes and verifies content with parent-provided Read Attributes for the deployment account' -Tag PublicationAdmission,ClosureLifecycle {
         $root=$fixture.layout.application
         $sid=Invoke-TestPrivate Get-ClcCallerSid
-        $fixture.runtimeSid=$sid
-        $fixture.useRealRuntimeAccess=$true
         # The runner can list and create entries in directories, read files, and delete both.
-        Set-LifecycleDacl $root "(A;;FA;;;$sid)(A;CIIO;0x130007;;;$sid)(A;OIIO;0x130009;;;$sid)(A;OICI;0x120029;;;S-1-5-82-1-2-3-4-5)"
+        Set-LifecycleDacl $root "(A;;FA;;;$sid)(A;CIIO;0x130007;;;$sid)(A;OIIO;0x130009;;;$sid)"
         try {
             $deploy=New-LifecycleRelease $fixture 1 -ExtraPath 'static/nested/asset.txt'
             (Invoke-ClcIisDeployment @deploy).status | Should -BeExactly 'Deployed'
@@ -2613,13 +2602,11 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $journal.errorCode | Should -BeExactly 'Clc.IisSettings'
     }
 
-    It 'reports the affected key and blocks deployment before the validator or IIS runs' {
-        Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment -ParameterFilter { $Kind -eq 'File' } {
-            throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new("Verify runtime read at '$Path'."),'Clc.KeyStoreAccess','InvalidData',$null)
-        }
+    It 'blocks an unsafe key file before the validator or IIS runs' {
+        [IO.File]::WriteAllText((Join-Path $fixture.layout.keys 'key.xml:extra'),'fixture')
         $finding=(Test-ClcDeploymentHost @identity).findings
-        $finding.code | Should -Contain 'Clc.KeyStoreAccess'
-        $finding.message | Should -BeLike '*key.xml*'
+        $finding.code | Should -Contain 'Clc.UnsafePath'
+        $finding.message | Should -BeLike '*alternate data streams*'
         $deploy=New-LifecycleRelease $fixture 1
         { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.HostNotReady*'
         Should -Invoke Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -Times 0 -Exactly
@@ -2981,39 +2968,18 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
         $fixture.operations.Count | Should -Be 0
     }
-    It 'rejects a directory that cannot be created or restored with effective worker access' -Tag PublicationPermissions {
-        $fixture.runtimeSid=Invoke-TestPrivate Get-ClcCallerSid
-        $fixture.useRealRuntimeAccess=$true
-        $installed=@('static/one.txt','static/archive/old.txt')
-        $first=New-LifecycleRelease $fixture 1 -ExtraPath $installed
-        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
-        $static=Join-Path $fixture.layout.application 'static'
-        Protect-LifecycleAcl (Join-Path $static 'archive')
-        $null=Add-LifecycleWorkerDeny $static ContainerInherit
-        $fixture.operations.Clear()
-        $next=New-LifecycleRelease $fixture 2 -ExtraPath ($installed+@('static/new/two.txt'))
-        { Invoke-ClcIisDeployment @next } |
-            Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*' -ExpectedMessage '*static\new*'
-        $removed=New-LifecycleRelease $fixture 2 -ExtraPath 'static/one.txt'
-        { Invoke-ClcIisDeployment @removed } |
-            Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*' -ExpectedMessage '*previous release*static\archive*'
-        (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
-        $fixture.operations.Count | Should -Be 0
-    }
-
-    It 'checks recovery when only the deepest retiring directory has been removed' -Tag PublicationPermissions {
-        $fixture.runtimeSid=Invoke-TestPrivate Get-ClcCallerSid
-        $fixture.useRealRuntimeAccess=$true
+    It 'checks deployment access when recovery might recreate the deepest retiring directory' -Tag PublicationPermissions {
+        $sid=$fixture.callerSid
         $first=New-LifecycleRelease $fixture 1 -ExtraPath 'retiring/nested/old.txt'
         (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
         $parent=Join-Path $fixture.layout.application 'retiring'
         Protect-LifecycleAcl (Join-Path $parent 'nested')
-        $null=Add-LifecycleWorkerDeny $parent ObjectInherit
+        Set-LifecycleDacl $parent "(D;OIIO;0x1;;;$sid)(A;OICI;FA;;;$sid)"
         $fixture.operations.Clear()
 
         $next=New-LifecycleRelease $fixture 2
         { Invoke-ClcIisDeployment @next } |
-            Should -Throw -ErrorId 'Clc.InsufficientRuntimeAccess*' -ExpectedMessage '*previous release*retiring\nested\old.txt*'
+            Should -Throw -ErrorId 'Clc.InsufficientAccess*' -ExpectedMessage '*previous release*retiring\nested\old.txt*'
         (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
         $fixture.operations.Count | Should -Be 0
         [IO.File]::Exists((Join-Path $parent 'nested/old.txt')) | Should -BeTrue
@@ -3115,11 +3081,19 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $fixture.operations.Count | Should -Be 0
     }
 
-    It 'preserves a failed first install, blocks retries and explicitly restores an empty stopped site' {
+    It 'preserves a failed first install after <Failure> and explicitly restores an empty stopped site' -ForEach @(
+        @{Failure='IIS start';Code='Clc.OperationFailed'},@{Failure='readiness';Code='Clc.ReadinessFailed'}
+    ) {
         $deploy=New-LifecycleRelease $fixture 1
         $fixture.health=$false
-        { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        if ($Failure -eq 'IIS start') {
+            Mock Invoke-ClcIisChange -ModuleName Clc.Deployment -ParameterFilter { $Operation -ceq 'StartPool' } { throw 'Fixture pool start failed.' }
+        }
+        { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId "$Code*"
+        if ($Failure -eq 'IIS start') { Should -Invoke Invoke-ClcReadinessRequests -ModuleName Clc.Deployment -Times 0 -Exactly }
         $failed=Get-UnresolvedAttempt $fixture
+        $journal=Join-Path $failed.root 'attempt.json'
+        (Invoke-TestPrivate Read-ClcLocalRecord @($journal,'attempt')).errorCode | Should -BeExactly $Code
         (Get-LifecycleState $fixture).current | Should -BeNullOrEmpty
         (Test-ClcDeploymentHost @identity).status | Should -Be 'RecoveryRequired'
         { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.RecoveryRequired*'
@@ -3127,15 +3101,14 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $fixture.unusableWebConfig=$true
         $fixture.site.State | Should -Be 'Stopped'
         $fixture.pool.State | Should -Be 'Stopped'
-        Mock Assert-ClcKeyAccess -ModuleName Clc.Deployment -ParameterFilter { $Kind -eq 'File' -and -not $global:ClcTestLifecycle.health } {
-            throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new("Verify runtime read at '$Path'."),'Clc.KeyStoreAccess','InvalidData',$null)
-        }
+        $key=Join-Path $fixture.layout.keys 'key.xml'
+        [IO.File]::WriteAllText(($key+':extra'),'fixture')
         $fixture.operations.Clear()
         { Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'incident-123' } | Should -Throw -ErrorId 'Clc.HostNotReady*'
         $fixture.operations.Count | Should -Be 0
         Test-Path -LiteralPath (Join-Path $failed.root 'before-recovery.json') | Should -BeFalse
+        Remove-Item -LiteralPath $key -Stream 'extra'
         $fixture.health=$true
-        $journal=Join-Path $failed.root 'attempt.json'
         $original=(Get-FileHash $journal).Hash
         $fixture.free=0L
         Mock Get-ClcVolumeCapacity -ModuleName Clc.Deployment {

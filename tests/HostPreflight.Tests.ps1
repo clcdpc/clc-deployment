@@ -174,3 +174,30 @@ Describe 'Read-only native IIS preflight' {
         }
     }
 }
+
+Describe 'Deployment token ACL inheritance' {
+    It 'uses the deployment token owner and primary group for new directories' {
+        $parent=[Security.AccessControl.RawSecurityDescriptor]::new('O:SYG:SYD:P(D;CIIO;0x20;;;CG)(A;OICI;0x1200a9;;;WD)')
+        $bytes=[byte[]]::new($parent.BinaryLength)
+        $parent.GetBinaryForm($bytes,0)
+        $projected=[Security.AccessControl.RawSecurityDescriptor]::new([Clc.Host.Native]::InheritedDescriptor($bytes,$true),0)
+        $actual=Get-Acl -LiteralPath ([IO.Directory]::CreateDirectory((Join-Path $TestDrive 'creator-group')).FullName)
+        $primaryGroup=$actual.GetGroup([Security.Principal.SecurityIdentifier])
+        $projected.Group | Should -Be $primaryGroup
+        $projected.Owner | Should -Be $actual.GetOwner([Security.Principal.SecurityIdentifier])
+        @($projected.DiscretionaryAcl | Where-Object AceQualifier -EQ AccessDenied).SecurityIdentifier | Should -Contain $primaryGroup
+    }
+}
+
+Describe 'Native account type admission' {
+    It 'rejects <Kind> when resolving an IIS SpecificUser' -ForEach @(
+        @{Kind='the Administrators alias';Sid='S-1-5-32-544'},
+        @{Kind='Authenticated Users';Sid='S-1-5-11'},
+        @{Kind='an unknown account';Sid=$null}
+    ) {
+        $account=if ($Sid) { [Security.Principal.SecurityIdentifier]::new($Sid).Translate([Security.Principal.NTAccount]).Value }
+            else { "$env:COMPUTERNAME\clc-absent-$([guid]::NewGuid().ToString('N'))" }
+        { Invoke-TestPrivate Resolve-ClcRuntimeSid @($account) } |
+            Should -Throw -ErrorId 'Clc.RuntimeIdentity*' -ExpectedMessage '*local or domain Windows user account*'
+    }
+}

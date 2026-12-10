@@ -2,9 +2,13 @@
 
 The repository uses one version for the PowerShell toolkit and `Clc.Deployment.AspNetCore`. See [Releases](https://github.com/clcdpc/clc-deployment/releases) for versions actually published from this clean-history repository. The release tag is authoritative: for example, `v0.1.0-beta.3` builds both artifacts as `0.1.0-beta.3`, and `v0.1.0` builds both as `0.1.0`. Do not edit `VERSION` or the source module manifest to release; they retain the untagged development fallback.
 
-## Planned v0.1.0-beta.16
+## Planned v0.1.0-beta.17
 
-Fresh initialization provisions the recommended default ACLs. Existing hosts use the administrator's Windows permissions and ownership when the deployment account and configured IIS worker have the effective access required for their operations. Beta.15 initialized hosts, the six public commands, local record schemas, package contract 3 and the companion validator and readiness contract 1 remain compatible. Release requires successful hosted qualification and separate authorization for merge and publication. [Runtime access contract](contracts.md#runtime-access-policy) · [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
+Removes proactive IIS runtime effective-access checks and the modeled authorization context, including its Kerberos S4U requirement. Fresh initialization retains the recommended default ACLs. Preflight checks the deployment token and the configured pool identity. Startup and exact readiness exercise the actual worker. Existing supported initialized hosts can proceed directly to read-only Validate with their existing ACLs and records. Public commands, workflow inputs, distribution format 4, package contract 3 and companion validator and readiness contract 1 retain their existing interfaces. Release requires successful hosted qualification and separate authorization for merge and publication. [Runtime access contract](contracts.md#runtime-access-policy) · [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
+
+## v0.1.0-beta.16
+
+Accepted administrator-managed ACLs and ownership based on minimum effective access checks for deployment and IIS, and expanded deployment publication and backup checks.
 
 ## v0.1.0-beta.15
 

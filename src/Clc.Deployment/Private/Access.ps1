@@ -17,14 +17,12 @@ function Get-ClcSecurityDescriptor {
 }
 
 function Get-ClcEffectiveAccess {
-    param([byte[]] $Descriptor,[string] $Sid,
-        [Parameter(Mandatory)][ValidateSet('Deployment','Worker')][string] $AuthorizationContext,
-        [string[]] $WorkerGroups=@(),$Cache=$null)
+    param([byte[]] $Descriptor,[string] $Sid,$Cache=$null)
     if ($null -ne $Cache) {
-        $key="$AuthorizationContext/$Sid/$($WorkerGroups -join ',')/$(Get-ClcBytesHash $Descriptor)"
+        $key="$Sid/$(Get-ClcBytesHash $Descriptor)"
         if ($Cache.ContainsKey($key)) { return $Cache[$key] }
     }
-    $access=[long][Clc.Host.Native]::AccessBounded($Descriptor,$Sid,($AuthorizationContext -eq 'Deployment'),$WorkerGroups)
+    $access=[long][Clc.Host.Native]::AccessBounded($Descriptor,$Sid)
     if ($null -ne $Cache) { $Cache[$key]=$access }
     return $access
 }
@@ -34,10 +32,10 @@ function Assert-ClcCallerAccess {
     $sid=Get-ClcCallerSid
     try {
         if ($null -eq $Descriptor) { $Descriptor=Get-ClcSecurityDescriptor $Path }
-        $access=Get-ClcEffectiveAccess $Descriptor $sid Deployment -Cache $Cache
+        $access=Get-ClcEffectiveAccess $Descriptor $sid -Cache $Cache
         if ($AllowParentReadAttributes -and ($Required -band (-bnot $access)) -eq 0x80) {
             if ($null -eq $ParentDescriptor) { $ParentDescriptor=Get-ClcSecurityDescriptor ([IO.Path]::GetDirectoryName($Path)) }
-            if (((Get-ClcEffectiveAccess $ParentDescriptor $sid Deployment -Cache $Cache) -band 1) -ne 0) { $access=$access -bor 0x80 }
+            if (((Get-ClcEffectiveAccess $ParentDescriptor $sid -Cache $Cache) -band 1) -ne 0) { $access=$access -bor 0x80 }
         }
     }
     catch {
@@ -51,7 +49,7 @@ function Assert-ClcCallerAccess {
 function Assert-ClcCallerCanDelete {
     param([string] $Path,[byte[]] $Descriptor,[byte[]] $ParentDescriptor,$Cache,
         [string] $Operation='remove or replace the entry (Delete on the entry or Delete Child on its parent)')
-    if (((Get-ClcEffectiveAccess $ParentDescriptor (Get-ClcCallerSid) Deployment -Cache $Cache) -band 0x40) -eq 0) {
+    if (((Get-ClcEffectiveAccess $ParentDescriptor (Get-ClcCallerSid) -Cache $Cache) -band 0x40) -eq 0) {
         Assert-ClcCallerAccess $Path 0x10000 $Operation $Descriptor $Cache
     }
 }

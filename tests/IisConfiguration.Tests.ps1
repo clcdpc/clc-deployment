@@ -176,15 +176,14 @@ Describe 'Site-specific commissioning policy' {
             Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*well-formed XML without a document type*'
     }
 
-    It 'observes the configured logon groups before the pool SID becomes available' {
-        $pool.ProcessModel['manualGroupMembership']=$false
-        $pool.ProcessModel['logonType']='LogonService'
-        Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment { 'S-1-5-82-1-2-3-4-5' }
-        $planned=& (Get-Module Clc.Deployment) { param($Pool) Get-ClcIisWorkerGroups $Pool -Prospective } $pool
-        $planned | Should -Be @('S-1-5-32-568','S-1-5-6')
-        Should -Invoke Resolve-ClcRuntimeSid -ModuleName Clc.Deployment -Times 0 -Exactly
-        $committed=@(Invoke-TestPrivate Get-ClcIisWorkerGroups @($pool))
-        $committed | Should -Be @('S-1-5-82-1-2-3-4-5','S-1-5-32-568','S-1-5-6')
+    It 'reads the configured <Setting> logon for the Windows credential check' -ForEach @(
+        @{Setting='LogonBatch';Logon=4},@{Setting='LogonService';Logon=5},@{Setting=0;Logon=4},@{Setting=1;Logon=5}
+    ) {
+        $pool.ProcessModel['manualGroupMembership']=$true
+        $pool.ProcessModel['logonType']=$Setting
+        $settings=Invoke-TestPrivate Get-ClcIisLogonSettings @($pool)
+        $settings.logonType | Should -Be $Logon
+        $settings.manualGroupMembership | Should -BeTrue
     }
 
     It 'rejects machine overrides that can select another runtime' -ForEach @(

@@ -61,8 +61,7 @@ function Restore-ClcIisDeployment {
             $candidateFiles=$candidate.files
             Assert-ClcCompatibleLayout $priorFiles $candidateFiles
         }
-        $workerContext=if (-not $mayHaveReplaced) { $context }
-        $live=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced -HostContext $workerContext
+        $live=Get-ClcTreeInventory $layout.application $priorFiles -OtherFiles $candidateFiles -Partial:$mayHaveReplaced
         if ($attempt.backupVerified) {
             $null=Get-ClcTreeInventory $paths.backup $priorFiles
         } elseif ($mayHaveReplaced) {
@@ -143,7 +142,7 @@ function Restore-ClcIisDeployment {
             $releaseId=$context.previous.releaseId
         } else {
             Assert-ClcQuiescent $context
-            $null=Get-ClcTreeInventory $layout.application @() -HostContext $context
+            $null=Get-ClcTreeInventory $layout.application @()
             $iis=Get-ClcLiveIisState $context
             $status='RestoredEmpty'
             $releaseId=$null
