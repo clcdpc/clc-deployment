@@ -20,10 +20,12 @@ function Assert-ClcEffectContext {
             (Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne $Context.runtimeSid -or
             $logonSettings.logonType -ne $Context.logonSettings.logonType -or
             $logonSettings.manualGroupMembership -ne $Context.logonSettings.manualGroupMembership -or
-            $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature -or
-            -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig -InspectSiteConfiguration)) {
-            Stop-ClcError Clc.IisSettings 'The site, pool identity or logon settings, HTTPS bindings, or runtime environment changed during deployment or recovery.'
+            $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature) {
+            Stop-ClcError Clc.IisSettings 'The site, pool identity or logon settings, or HTTPS bindings changed during deployment or recovery.'
         }
+        $ancm=Get-ClcIisAncmConfiguration $manager $resources.site -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig
+        $mismatch=Get-ClcIisEnvironmentMismatch $resources $ancm $Context.environment
+        if ($mismatch) { Stop-ClcError Clc.IisSettings $mismatch }
         if ($ProposedApplicationRoot) { Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot }
     } finally { $manager.Dispose() }
     foreach ($name in $script:ClcHostDirectories) {

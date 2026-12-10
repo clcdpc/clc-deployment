@@ -13,6 +13,8 @@ namespace Clc.Test {
         private readonly Dictionary<string,Element> locations = new();
         public Element ApplicationPoolDefaults {get;} = new("applicationPoolDefaults");
         public IisConfiguration GetApplicationHostConfiguration() => this;
+        public IisConfiguration GetWebConfiguration(string site) => this;
+        public Element GetSection(string name) => GetSection(name,"Effective web.config");
         public string[] GetLocationPaths() => Array.Empty<string>();
         public Element GetSection(string name,string site) {
             var key = site + "/" + name;
@@ -108,6 +110,15 @@ namespace Clc.Test {
 }
 '@
     }
+
+    function Add-TestIisEnvironment($Collection,[hashtable] $Settings) {
+        foreach ($setting in $Settings.GetEnumerator()) {
+            $entry=$Collection.CreateElement('add')
+            $entry['name']=$setting.Key
+            $entry['value']=$setting.Value
+            $null=$Collection.Add($entry)
+        }
+    }
 }
 
 Describe 'Site-specific commissioning policy' {
@@ -136,9 +147,6 @@ Describe 'Site-specific commissioning policy' {
         $ancm.SetMetadata('lockAttributes','stdoutLogEnabled')
         $otherPool=$manager.ApplicationPools.Add('Unrelated.Pool')
         Mock Test-ClcStorageEntry -ModuleName Clc.Deployment { $false }
-        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment {
-            @{DOTNET_NOLOGO='1'; DOTNET_MULTILEVEL_LOOKUP='0'; DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1'}
-        }
     }
 
     It 'configures and verifies <Environment> without replacing unrelated site policy or pool values' -ForEach @(
@@ -149,14 +157,19 @@ Describe 'Site-specific commissioning policy' {
         $module=$modules.CreateElement('add')
         $module['name']='ApplicationInitializationModule'
         $null=$modules.Add($module)
+        $variables=$pool.GetCollection('environmentVariables')
+        Add-TestIisEnvironment $variables @{DOTNET_gcServer='1'}
+        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { 'Development' }
         Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan)
         Invoke-TestPrivate Assert-ClcIisCommissioning @($manager,$resources,$plan)
+        Should -Invoke Get-ClcMachineEnvironment -ModuleName Clc.Deployment -Times 0 -Exactly
         $ancm['shutdownTimeLimit'] | Should -Be 60
         $ancm['stdoutLogEnabled'] | Should -BeFalse
         ([string]$ancm.GetMetadata('lockAttributes')).Split(',') | Should -Be @('stdoutLogEnabled','shutdownTimeLimit')
         $unrelated['shutdownTimeLimit'] | Should -Be 15
         $otherPool.GetCollection('environmentVariables').Count | Should -Be 0
-        $pool.GetCollection('environmentVariables').Count | Should -Be 2
+        $variables.Count | Should -Be 3
+        ($variables | Where-Object { $_['name'] -eq 'DOTNET_gcServer' })['value'] | Should -BeExactly '1'
         $app['preloadEnabled'] | Should -BeTrue
         $app['serviceAutoStartEnabled'] | Should -BeFalse
     }
@@ -186,46 +199,45 @@ Describe 'Site-specific commissioning policy' {
         $settings.manualGroupMembership | Should -BeTrue
     }
 
-    It 'rejects machine overrides that can select another runtime' -ForEach @(
-        @{Machine=@{ASPNETCORE_ENVIRONMENT='Development'}}, @{Machine=@{DOTNET_ROOT='C:\unapproved-runtime'}}
+    It 'checks <Case>' -ForEach @(
+        @{Case='ASPNETCORE_ENVIRONMENT alone';Expected='Staging';PoolEntries=@{ASPNETCORE_ENVIRONMENT='Staging'}},
+        @{Case='DOTNET_ENVIRONMENT alone';Expected='Staging';PoolEntries=@{DOTNET_ENVIRONMENT='Staging'}},
+        @{Case='consistent selectors';Expected='Staging';PoolEntries=@{ASPNETCORE_ENVIRONMENT='Staging';DOTNET_ENVIRONMENT='Staging'}},
+        @{Case='Production default';Expected='Production'},
+        @{Case='absent Staging selectors';Expected='Staging';Message="*defaults to 'Production'*Configure a selector for 'Staging'*"},
+        @{Case='clear pool mismatch';Expected='Staging';PoolEntries=@{ASPNETCORE_ENVIRONMENT='Production'};
+            Message="*Expected ASP.NET Core environment 'Staging'*ASPNETCORE_ENVIRONMENT*application pool 'Dedicated.Pool'*specifies 'Production'*"},
+        @{Case='clear ANCM mismatch';Expected='Production';AncmEntries=@{DOTNET_ENVIRONMENT='Staging'};Message="*DOTNET_ENVIRONMENT*effective ANCM configuration*specifies 'Staging'*"},
+        @{Case='machine selector';Expected='Staging';Machine=@{DOTNET_ENVIRONMENT='Staging'}},
+        @{Case='dedicated pool override of the machine';Expected='Production';Machine=@{ASPNETCORE_ENVIRONMENT='Staging'};PoolEntries=@{ASPNETCORE_ENVIRONMENT='Production'}},
+        @{Case='ANCM selector';Expected='Staging';AncmEntries=@{ASPNETCORE_ENVIRONMENT='Staging'}},
+        @{Case='conflicting ANCM and worker values';Expected='Staging';AncmEntries=@{ASPNETCORE_ENVIRONMENT='Staging'};PoolEntries=@{ASPNETCORE_ENVIRONMENT='Production'}},
+        @{Case='conflicting selector names';Expected='Staging';PoolEntries=@{ASPNETCORE_ENVIRONMENT='Staging';DOTNET_ENVIRONMENT='Production'}},
+        @{Case='environment reference expanded at startup';Expected='Staging';AncmEntries=@{ASPNETCORE_ENVIRONMENT='%CLC_RUNTIME%'}},
+        @{Case='unrelated framework options';Expected='Production';Machine=@{DOTNET_ROOT='C:\dotnet';ASPNETCORE_DETAILEDERRORS='false'};
+            PoolEntries=@{COMPlus_gcServer='1';DOTNET_EnableDiagnostics='0'};AncmEntries=@{CORECLR_ENABLE_PROFILING='0';DOTNET_SYSTEM_GLOBALIZATION_INVARIANT='1'}},
+        @{Case='unexpected value is redacted';Expected='Staging';PoolEntries=@{DOTNET_ENVIRONMENT="unsafe`nprivate-fixture"};Message='*specifies an unexpected value*'}
     ) {
-        $plan.preloadEnabled=$false
-        $plan.applicationInitializationEnabled=$null
-        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { $Machine }
-        { Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan) } | Should -Throw -ErrorId 'Clc.IisEnvironment*'
-        $pool.GetCollection('environmentVariables').Count | Should -Be 0
+        $caseData=$_
+        $machineEntries=if ($caseData['Machine']) { $caseData['Machine'] } else { @{} }
+        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { $machineEntries[$Name] }
+        if ($caseData['PoolEntries']) { Add-TestIisEnvironment ($pool.GetCollection('environmentVariables')) $caseData['PoolEntries'] }
+        if ($caseData['AncmEntries']) { Add-TestIisEnvironment ($ancm.GetCollection('environmentVariables')) $caseData['AncmEntries'] }
+        $mismatch=Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($resources,$ancm,$Expected)
+        if ($caseData['Message']) { $mismatch | Should -BeLike $caseData['Message'] }
+        else { $mismatch | Should -BeNullOrEmpty }
+        $mismatch | Should -Not -Match 'private-fixture'
     }
 
-    It 'rejects a conflicting runtime selector in <Source>' -ForEach @(@{Source='pool defaults'},@{Source='site ANCM'}) {
-        $plan.preloadEnabled=$false
-        $plan.applicationInitializationEnabled=$null
-        $collection=if ($Source -ceq 'pool defaults') { $manager.ApplicationPoolDefaults } else { $ancm }
-        $variables=$collection.GetCollection('environmentVariables')
-        $variable=$variables.CreateElement('add')
-        $variable['name']='DOTNET_ENVIRONMENT'
-        $variable['value']='Development'
-        $null=$variables.Add($variable)
-        { Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$plan) } | Should -Throw -ErrorId 'Clc.IisEnvironment*'
-        $variable['value'] | Should -BeExactly 'Development'
-        $pool.GetCollection('environmentVariables').Count | Should -Be 0
-    }
-
-    It 'checks site-level selectors during <Mode>' -ForEach @(
-        @{Mode='ordinary validation';Skip=$false},@{Mode='recovery';Skip=$true}
-    ) {
-        $variables=$ancm.GetCollection('environmentVariables')
-        $variable=$variables.CreateElement('add')
-        $variable['name']='ASPNETCORE_ENVIRONMENT'
-        $variable['value']='Development'
-        $null=$variables.Add($variable)
-        $inspect={
-            param($Manager,$Resources,$Skip)
-            Test-ClcIisEnvironment $Manager $Resources Staging -InspectSiteConfiguration -SkipApplicationConfiguration:$Skip
-        }
-        (& (Get-Module Clc.Deployment) $inspect $manager $resources $Skip) | Should -BeFalse
-        $variable['value']='Staging'
-        (& (Get-Module Clc.Deployment) $inspect $manager $resources $Skip) | Should -BeTrue
-        if ($Skip) { Should -Invoke Test-ClcStorageEntry -ModuleName Clc.Deployment -Times 0 -Exactly }
+    It 'reports effective out-of-process hosting as an IIS settings issue and bypasses live web.config in recovery' {
+        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment { $true }
+        Mock Assert-ClcStoragePath -ModuleName Clc.Deployment {}
+        $manager.GetSection('system.webServer/aspNetCore')['hostingModel']='outofprocess'
+        { Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$site) } |
+            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*in-process ASP.NET Core Module hosting*'
+        $recoveryAncm=& (Get-Module Clc.Deployment) { param($Manager,$Site) Get-ClcIisAncmConfiguration $Manager $Site -SkipApplicationConfiguration } $manager $site
+        [object]::ReferenceEquals($recoveryAncm,$ancm) | Should -BeTrue
+        Should -Invoke Test-ClcStorageEntry -ModuleName Clc.Deployment -Times 1 -Exactly
     }
 }
 

@@ -197,9 +197,6 @@ function Set-ClcIisCommissioning {
     }
     if ($Plan.runtimeEnvironment) {
         try {
-            if (-not (Test-ClcIisEnvironment $Manager $Resources $Plan.runtimeEnvironment -InspectSiteConfiguration -AllowUnset)) {
-                throw 'Conflicting selectors.'
-            }
             $variables=$pool.GetCollection('environmentVariables')
             foreach ($name in @('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')) {
                 $existing=@($variables | Where-Object { $_['name'] -ieq $name })
@@ -209,7 +206,7 @@ function Set-ClcIisCommissioning {
                 $element['value']=$Plan.runtimeEnvironment
                 $null=$variables.Add($element)
             }
-        } catch { Stop-ClcError Clc.IisEnvironment 'Check machine, IIS pool defaults and site ANCM settings for conflicting runtime variables. Set the requested environment on this pool only.' }
+        } catch { Stop-ClcError Clc.IisEnvironment "Could not set ASP.NET Core environment '$($Plan.runtimeEnvironment)' on the new IIS application pool '$($pool.Name)'. Check the pool environment settings in IIS Manager." }
     }
 }
 
@@ -221,7 +218,8 @@ function Assert-ClcIisCommissioning {
     $config=$Manager.GetApplicationHostConfiguration()
     $anonymous=$config.GetSection('system.webServer/security/authentication/anonymousAuthentication',$site.Name)
     $ancm=$config.GetSection('system.webServer/aspNetCore',$site.Name)
-    if (-not (Test-ClcIisPoolSettings $pool) -or $pool.ProcessModel['setProfileEnvironment'] -ne $true -or
+    if (-not (Test-ClcIisPoolSettings $pool) -or $pool.ManagedRuntimeVersion -cne '' -or
+        -not $pool.ProcessModel.LoadUserProfile -or $pool.ProcessModel['setProfileEnvironment'] -ne $true -or
         [string]$pool.StartMode -cne $Plan.poolStartMode -or $app['preloadEnabled'] -ne $Plan.preloadEnabled -or
         $app['serviceAutoStartEnabled'] -ne $false -or [string]$pool.ProcessModel.IdentityType -cne $Plan.initialIdentity -or
         $anonymous['enabled'] -ne $Plan.anonymousAuthentication -or ($Plan.anonymousAuthentication -and $anonymous['userName']) -or
@@ -242,9 +240,6 @@ function Assert-ClcIisCommissioning {
             if (@($variables | Where-Object { $_.IsLocallyStored -and $_['name'] -ieq $name -and $_['value'] -ceq $Plan.runtimeEnvironment }).Count -ne 1) {
                 Stop-ClcError Clc.IisEnvironment 'Could not verify the dedicated pool runtime environment variables.'
             }
-        }
-        if (-not (Test-ClcIisEnvironment $Manager $Resources $Plan.runtimeEnvironment -InspectSiteConfiguration)) {
-            Stop-ClcError Clc.IisEnvironment 'Could not verify the effective runtime environment.'
         }
     }
 }

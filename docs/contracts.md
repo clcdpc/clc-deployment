@@ -37,6 +37,16 @@ The pool must report `Stopped`, with zero workers and both automatic-start flags
 
 Initialization verifies HTTPS using the same checks as deployment. It also checks for conflicting HTTP.sys hostname, IP and Centralized Certificate Store registrations and requires explicit certificate selection. It scopes IIS writes to the new site and pool. Matching repeats preserve the completed host, its credentials, bindings, configuration, persistent data and records. The toolkit uses verified local IIS configuration. [IIS binding APIs](https://learn.microsoft.com/en-us/dotnet/api/microsoft.web.administration.bindingcollection.add?view=iis-dotnet) · [ANCM timeout reference](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/iis/web-config)
 
+### IIS hosting checks
+
+Use a dedicated IIS site and pool with one x64 Integrated worker, overlapping recycling disabled, and in-process ASP.NET Core Module (ANCM) hosting. The toolkit controls the site and pool automatic-start flags at deployment and recovery boundaries. No Managed Code, Load User Profile and the profile environment are fresh commissioning defaults. Existing pools may use their administrator-selected CLR and profile settings. Idle timeouts, recycle schedules, authentication, preload and other tuning are application and administrator choices within the supported hosting model. Readiness must remain anonymously reachable.
+
+For `Production` or `Staging`, either `ASPNETCORE_ENVIRONMENT` or `DOTNET_ENVIRONMENT` can select the expected environment. Both may specify the same value. With neither selector configured, ASP.NET Core defaults to `Production`. The check uses the effective IIS pool collection, including inherited defaults and local overrides, and observes the machine selector where the pool provides none for that name. It also reads the effective ANCM collection, including applicable `web.config` settings. Other runtime variables are administrator-managed.
+
+`Clc.IisEnvironment` reports a clear mismatch or an unset environment when `Staging` is expected. Conflicting selectors, differing worker and ANCM selectors, and values depending on runtime expansion can proceed to application validation and startup. Exact readiness must report the requested runtime environment before deployment or prior-release recovery succeeds. An unsupported effective ANCM hosting model is an IIS settings finding (`Clc.IisSettings`).
+
+Fresh Preview stages the requested selectors on the new pool in memory. Initialize writes and verifies those pool settings. Validate and matching Initialize preserve the existing selectors and their configuration scopes.
+
 ### Runtime access policy
 
 Clc.Deployment assumes a trusted, administrator-managed Windows host. Separate administrative deployment and least-privilege IIS accounts are recommended. The administrator maintains runtime permissions and controls account and group membership, Windows ownership, ACLs and inheritance. Matching Initialize and Validate preserve existing ACLs and ownership.
@@ -101,7 +111,7 @@ When recovery will change application files, the engine can flush the preparatio
 
 New initializations write host schema 2 with the site name, pool name, assigned numeric site ID and canonical root. Initial state uses schema 1 with `current`, `highWater` and `pending` set to `null`. A matching repeat returns `AlreadyInitialized` and preserves both records. Host schema 1 still requires its original valid readiness URI. Both host formats use current IIS bindings at runtime. Reading or deploying preserves the original host record bytes. Older toolkit pins require schema 1 and its single matching binding. Existing immutable tags keep their original toolkit pin. Use a release admitted with the new toolkit for host schema 2 or multiple bindings.
 
-Existing supported initialized hosts, including hosts set up with beta.16 or earlier supported releases, can adopt beta.17 by changing the immutable pin and running read-only Validate with their existing records and ACLs. Historical attempt codes such as `Clc.InsufficientRuntimeAccess`, `Clc.RuntimeAccess` and `Clc.KeyStoreAccess` remain readable.
+Existing supported initialized hosts, including beta.17 installations, can adopt beta.18 after publication by changing the immutable pin and running read-only Validate with their existing IIS configuration, records and ACLs. Historical attempt codes such as `Clc.InsufficientRuntimeAccess`, `Clc.RuntimeAccess` and `Clc.KeyStoreAccess` remain readable.
 
 Validate observes deployment lock access without creating or opening a lock exclusively. An existing lock must be empty and writable. Listing the Deployment directory can supply Read Attributes on the lock file. Deployment and recovery use the verified exclusive handle. If they create the lock, they check that its actual inherited permissions also allow subsequent opens.
 

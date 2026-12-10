@@ -157,9 +157,9 @@ function Assert-ClcIisOwnership {
 function Test-ClcIisPoolSettings {
     param($Pool)
     $enable32Bit=$Pool.Enable32BitAppOnWin64
-    return $Pool.ManagedRuntimeVersion -ceq '' -and $Pool.ManagedPipelineMode.ToString() -ceq 'Integrated' -and
+    return $Pool.ManagedPipelineMode.ToString() -ceq 'Integrated' -and
         $enable32Bit -is [bool] -and -not $enable32Bit -and $Pool.ProcessModel.MaxProcesses -eq 1 -and
-        $Pool.ProcessModel.LoadUserProfile -and $Pool.Recycling.DisallowOverlappingRotation
+        $Pool.Recycling.DisallowOverlappingRotation
 }
 
 function Get-ClcIisLogonSettings {
@@ -458,7 +458,8 @@ function Wait-ClcIisState {
 }
 
 function Get-ClcMachineEnvironment {
-    return [Environment]::GetEnvironmentVariables('Machine')
+    param([string] $Name)
+    return [Environment]::GetEnvironmentVariable($Name,'Machine')
 }
 
 function Assert-ClcAncmAttributeLocks {
@@ -520,46 +521,52 @@ function Assert-ClcAncmAttributeLocks {
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 
-function Test-ClcIisEnvironment {
-    param($Manager,$Resources,[string] $Environment,[switch] $SkipApplicationConfiguration,[switch] $AllowUnset,
-        [switch] $InspectSiteConfiguration)
-    $seen=0
-    $values=[Collections.Generic.List[object]]::new()
-    $machine=Get-ClcMachineEnvironment
-    foreach ($key in $machine.Keys) {
-        if ($key -imatch '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)') { $values.Add(@{name=$key;value=$machine[$key]}) }
-    }
-    $pools=@($Resources.pool)
-    if ($Manager.PSObject.Properties['ApplicationPoolDefaults']) { $pools+=@($Manager.ApplicationPoolDefaults) }
-    foreach ($pool in $pools) {
-        foreach ($element in $pool.GetCollection('environmentVariables')) {
-            $values.Add(@{name=$element['name'];value=$element['value']})
+function Get-ClcIisAncmConfiguration {
+    param($Manager,$Site,[switch] $SkipApplicationConfiguration)
+    if (-not $SkipApplicationConfiguration) {
+        $webConfig=Join-Path $Site.Applications['/'].VirtualDirectories['/'].PhysicalPath 'web.config'
+        if (Test-ClcStorageEntry $webConfig) {
+            Assert-ClcStoragePath $webConfig
+            $ancm=$Manager.GetWebConfiguration($Site.Name).GetSection('system.webServer/aspNetCore')
+            if ([string]$ancm['hostingModel'] -ine 'inprocess') {
+                Stop-ClcError Clc.IisSettings "Configure in-process ASP.NET Core Module hosting for IIS site '$($Site.Name)'. Check the effective hostingModel in IIS and web.config."
+            }
+            return $ancm
         }
     }
-    # Observe effective application-level selectors only once a web.config exists.
-    $root=$Resources.site.Applications['/'].VirtualDirectories['/'].PhysicalPath
-    $webConfig=Join-Path $root 'web.config'
-    $ancm=$null
-    if (-not $SkipApplicationConfiguration -and (Test-ClcStorageEntry $webConfig)) {
-        Assert-ClcStoragePath $webConfig
-        $ancm=$Manager.GetWebConfiguration($Resources.site.Name).GetSection('system.webServer/aspNetCore')
-        if ($ancm['hostingModel'].ToString() -ine 'inprocess') { return $false }
-    } elseif ($InspectSiteConfiguration) {
-        # Recovery can skip the failed application's web.config while still checking trusted site policy.
-        $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Resources.site.Name)
-    }
-    if ($null -ne $ancm) {
-        foreach ($element in $ancm.GetCollection('environmentVariables')) {
-            $values.Add(@{name=$element['name'];value=$element['value']})
+    # Site policy is available before publication and during recovery of an unusable web.config.
+    return $Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Site.Name)
+}
+
+function Get-ClcIisEnvironmentMismatch {
+    param($Resources,$Ancm,[string] $Environment)
+    $poolVariables=$Resources.pool.GetCollection('environmentVariables')
+    $ancmVariables=$Ancm.GetCollection('environmentVariables')
+    $selectors=@(foreach ($name in 'ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT') {
+        # Let IIS resolve the pool defaults and any local overrides for this selector.
+        $entry=$poolVariables | Where-Object { $_['name'] -ieq $name } | Select-Object -First 1
+        if ($null -ne $entry) {
+            @{name=$name;value=[string]$entry['value'];scope="the effective settings for IIS application pool '$($Resources.pool.Name)'"}
+        } else {
+            $value=Get-ClcMachineEnvironment $name
+            if ($null -ne $value) { @{name=$name;value=$value;scope='the machine environment'} }
         }
+        foreach ($entry in $ancmVariables) {
+            if ($entry['name'] -ieq $name) {
+                @{name=$name;value=[string]$entry['value'];scope="the effective ANCM configuration for IIS site '$($Resources.site.Name)'"}
+            }
+        }
+    })
+    if (-not $selectors.Count) {
+        if ($Environment -cne 'Production') {
+            return "Expected ASP.NET Core environment '$Environment'. Without ASPNETCORE_ENVIRONMENT or DOTNET_ENVIRONMENT, ASP.NET Core defaults to 'Production'. Configure a selector for '$Environment'."
+        }
+        return
     }
-    foreach ($entry in $values) {
-        # CLI-only settings and the legacy multilevel lookup switch do not select the .NET 10 IIS runtime.
-        if ($entry.name -iin @('DOTNET_NOLOGO','DOTNET_SKIP_FIRST_TIME_EXPERIENCE','DOTNET_MULTILEVEL_LOOKUP')) { continue }
-        if ($entry.name -iin @('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')) {
-            $seen++
-            if ($entry.value -cne $Environment) { return $false }
-        } elseif ($entry.name -imatch '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)') { return $false }
-    }
-    return $seen -gt 0 -or $AllowUnset -or $Environment -ceq 'Production'
+    # Hosting APIs can prioritize the two selectors differently, and ANCM can prefer existing worker values.
+    $observed=$selectors[0]
+    if ($observed.value -ceq $Environment -or -not $observed.value -or $observed.value -match '%[^%]+%' -or
+        @($selectors | Where-Object { $_.value -cne $observed.value }).Count) { return }
+    $value=if ($observed.value -iin @('Production','Staging','Development')) { "'$($observed.value)'" } else { 'an unexpected value' }
+    return "Expected ASP.NET Core environment '$Environment'. $($observed.name) in $($observed.scope) specifies $value. Configure the selector for '$Environment'."
 }

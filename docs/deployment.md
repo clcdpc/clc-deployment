@@ -8,6 +8,8 @@ GitHub-hosted jobs build, test and publish the application. The dedicated Window
 
 The deployment process and application validator run with the deployment account's elevated privileges. On the trusted host, the administrator protects the toolkit, application binaries, IIS configuration, staging, backups and deployment records from untrusted modification. Preflight checks effective access for the deployment token. The administrator maintains the IIS account's permissions. [Runtime access contract](contracts.md#runtime-access-policy)
 
+IIS preflight blocks clear environment selector mismatches. Application validation and exact readiness establish application configuration and the actual runtime environment when the available IIS settings leave selector precedence uncertain. [IIS hosting checks](contracts.md#iis-hosting-checks)
+
 ```powershell
 Invoke-ClcIisDeployment @hostInputs -ArchivePath $verifiedArchive -ExpectedSha256 $trustedSha256 `
     -ReleaseTag $trustedTag -ExpectedSourceCommit $trustedCommit -ExpectedRepository $trustedRepository

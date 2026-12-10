@@ -8,7 +8,7 @@ Live target commissioning and SSRS Web integration and acceptance remain **NOT R
 | Initialize | One dedicated site with the requested bindings and `Stopped`, or an unbound site with the documented state allowance. The pool reports `Stopped`, zero workers and disabled automatic startup on both resources. Both deployment records exist. |
 | Commissioned settings | Verify the recommended fresh ACLs, the configured pool identity, required deployment access, HTTPS registrations and certificates, pool environment, site authentication, ANCM and lifecycle policy. Verify that Validate and matching Initialize preserve administrator-managed ACLs and ownership. |
 | Remaining provisioning | The administrator completes any deferred identity, bindings or configuration and configures external dependencies. |
-| Read-only validation | ReadyForFirstDeployment with the configured site and pool still stopped. Runtime logon and access are exercised during startup and acceptance. |
+| Read-only validation | ReadyForFirstDeployment with the configured site and pool still stopped. Resolve clear environment findings at the scope they identify. Confirm the actual runtime environment, logon and access during startup and acceptance. |
 | First tagged release | Correct source/target, readiness matching release and configuration, Started site and pool, one worker, both auto-start flags enabled |
 | Routine upgrade | Verified prior inventory in the retained backup and intact external configuration, keys and logs |
 | Failed deployment | Test release passes validation and fails readiness. Check for an unresolved attempt, the previous release or an empty first-install state in the current release record, and the observed IIS state in the cleanup result |

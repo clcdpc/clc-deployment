@@ -386,10 +386,6 @@ Describe 'Public native IIS initialization' {
             $preview.Count | Should -Be 1
             $preview[0] | Should -BeOfType ([pscustomobject])
             $findings=($preview[0].findings | ForEach-Object { "$($_.code) $($_.message)" }) -join ', '
-            if ($Configured -and 'Clc.IisEnvironment' -in @($preview[0].findings | ForEach-Object { $_.code })) {
-                $namesOnImage=@([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -match '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)' })
-                Write-Information "Native fixture machine .NET variable names $($namesOnImage -join ', ')." -InformationAction Continue
-            }
             $preview[0].status | Should -BeExactly 'Preview' -Because "the unused probe should pass Preview. Findings $findings"
             $preview[0].findings | Should -BeNullOrEmpty
             $preview[0].created | Should -BeNullOrEmpty
@@ -649,6 +645,19 @@ Describe 'Public native IIS initialization' {
                     (Invoke-TestPrivate Resolve-ClcRuntimeSid @($resources.pool.ProcessModel.UserName)) | Should -BeExactly $runtimeSid
                     $resources.pool.ProcessModel.Attributes['password'].IsProtected | Should -BeTrue
                     Assert-NativeProbeBindings $resources.site.Bindings $expectedBindings
+                    if ($directCredential) {
+                        # Exercise an already commissioned Staging host with one selector and operator-selected defaults.
+                        $variables=$resources.pool.GetCollection('environmentVariables')
+                        $dotnetSelector=$variables | Where-Object { $_['name'] -ieq 'DOTNET_ENVIRONMENT' }
+                        $null=$variables.Remove($dotnetSelector)
+                        $tuning=$variables.CreateElement('add')
+                        $tuning['name']='ASPNETCORE_DETAILEDERRORS'
+                        $tuning['value']='false'
+                        $null=$variables.Add($tuning)
+                        $resources.pool.ManagedRuntimeVersion='v4.0'
+                        $resources.pool.ProcessModel.LoadUserProfile=$false
+                        $manager.CommitChanges()
+                    }
                 } finally { $manager.Dispose() }
                 (Get-FileHash -LiteralPath $layout.config).Hash | Should -BeExactly $configurationHash
                 $runtimeRule=(Get-Acl -LiteralPath $layout.config).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
@@ -763,6 +772,84 @@ Describe 'Public native IIS initialization' {
         if ($CredentialHandoff) {
             Write-Information 'Native manual credential handoff verified HTTPS initialization with ApplicationPoolIdentity and runtime grants, locally configured protected SpecificUser credentials, ReadyForFirstDeployment, unchanged repeats, and scoped cleanup.' -InformationAction Continue
         }
+    }
+
+    It 'observes inherited selectors and provisions dedicated overrides with native IIS configuration' {
+        if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'Native IIS configuration qualification requires the designated disposable GitHub-hosted runner.'
+        }
+        Invoke-TestPrivate Assert-ClcPlatform
+        $native=Invoke-TestPrivate Open-ClcIis
+        $native.Dispose()
+        $nonce=[guid]::NewGuid().ToString('N')
+        $id="env-ci-$nonce"
+        $work=[IO.Directory]::CreateDirectory((Join-Path $TestDrive $id)).FullName
+        $nativePath=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
+        $nativeHash=(Get-FileHash -LiteralPath $nativePath).Hash
+        $copyPath=Join-Path $work 'applicationHost.config'
+        [IO.File]::Copy($nativePath,$copyPath)
+        $manager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
+        try {
+            $defaults=$manager.ApplicationPoolDefaults.GetCollection('environmentVariables')
+            foreach ($item in @{ASPNETCORE_ENVIRONMENT='Production';DOTNET_gcServer='1'}.GetEnumerator()) {
+                $entry=$defaults.CreateElement('add')
+                $entry['name']=$item.Key
+                $entry['value']=$item.Value
+                $null=$defaults.Add($entry)
+            }
+            $manager.CommitChanges()
+        } finally { $manager.Dispose() }
+
+        Mock Open-ClcIis -ModuleName Clc.Deployment { [Microsoft.Web.Administration.ServerManager]::new($copyPath) }
+        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { if ($Name -eq 'ASPNETCORE_ENVIRONMENT') { 'Production' } }
+        $copyHash=(Get-FileHash -LiteralPath $copyPath).Hash
+        $preview=Initialize-ClcDeploymentHost -Operation Preview -ApplicationId $id -TargetId $id -RuntimeEnvironment Staging -AncmShutdownSeconds 60
+        $preview.status | Should -BeExactly 'Preview' -Because (($preview.findings | ForEach-Object { $_.message }) -join ' ')
+        (Get-FileHash -LiteralPath $copyPath).Hash | Should -BeExactly $copyHash
+
+        $application=[IO.Directory]::CreateDirectory((Join-Path $work 'Application')).FullName
+        $target=@{siteName=$id;applicationPoolName=$id;applicationRoot=$application}
+        $manager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
+        try {
+            $resources=Invoke-TestPrivate Add-ClcIisResources @($manager,$target)
+            $variables=$resources.pool.GetCollection('environmentVariables')
+            ($variables | Where-Object { $_['name'] -eq 'ASPNETCORE_ENVIRONMENT' })['value'] | Should -BeExactly 'Production'
+            $ancm=Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$resources.site)
+            (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($resources,$ancm,'Staging')) |
+                Should -BeLike '*application pool*specifies ''Production''*'
+            Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$preview.iis)
+            $entry=$ancm.GetCollection('environmentVariables').CreateElement('environmentVariable')
+            $entry['name']='ASPNETCORE_ENVIRONMENT'
+            $entry['value']='Production'
+            $null=$ancm.GetCollection('environmentVariables').Add($entry)
+            $manager.CommitChanges()
+        } finally { $manager.Dispose() }
+
+        $webConfig=Join-Path $application 'web.config'
+        [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore processPath="dotnet" /></system.webServer></configuration>')
+        $manager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
+        try {
+            $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$target)
+            Invoke-TestPrivate Assert-ClcIisCommissioning @($manager,$resources,$preview.iis)
+            $variables=$resources.pool.GetCollection('environmentVariables')
+            ($variables | Where-Object { $_['name'] -eq 'DOTNET_gcServer' })['value'] | Should -BeExactly '1'
+            $defaults=$manager.ApplicationPoolDefaults.GetCollection('environmentVariables')
+            ($defaults | Where-Object { $_['name'] -eq 'ASPNETCORE_ENVIRONMENT' })['value'] | Should -BeExactly 'Production'
+            $ancm=Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$resources.site)
+            ($ancm.GetCollection('environmentVariables') | Where-Object { $_['name'] -eq 'ASPNETCORE_ENVIRONMENT' })['value'] | Should -BeExactly 'Production'
+            (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($resources,$ancm,'Staging')) | Should -BeNullOrEmpty
+        } finally { $manager.Dispose() }
+
+        [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore processPath="dotnet"><environmentVariables><clear /><environmentVariable name="ASPNETCORE_ENVIRONMENT" value="Staging" /></environmentVariables></aspNetCore></system.webServer></configuration>')
+        $manager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
+        try {
+            $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$target)
+            $ancm=Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$resources.site)
+            ($ancm.GetCollection('environmentVariables') | Where-Object { $_['name'] -eq 'ASPNETCORE_ENVIRONMENT' })['value'] | Should -BeExactly 'Staging'
+            (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($resources,$ancm,'Staging')) | Should -BeNullOrEmpty
+        } finally { $manager.Dispose() }
+        (Get-FileHash -LiteralPath $nativePath).Hash | Should -BeExactly $nativeHash
+        Write-Information 'Native IIS exposed inherited pool and ANCM selectors, local pool overrides, and an application ANCM collection override without writes to the host configuration.' -InformationAction Continue
     }
 
     It 'blocks an orphan location observed by the native IIS API in an isolated configuration copy' {

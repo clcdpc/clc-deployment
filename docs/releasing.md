@@ -2,7 +2,11 @@
 
 The repository uses one version for the PowerShell toolkit and `Clc.Deployment.AspNetCore`. See [Releases](https://github.com/clcdpc/clc-deployment/releases) for versions actually published from this clean-history repository. The release tag is authoritative: for example, `v0.1.0-beta.3` builds both artifacts as `0.1.0-beta.3`, and `v0.1.0` builds both as `0.1.0`. Do not edit `VERSION` or the source module manifest to release; they retain the untagged development fallback.
 
-## Planned v0.1.0-beta.17
+## Planned v0.1.0-beta.18
+
+Limits IIS environment preflight to clear mismatches in ASP.NET Core environment selection. Accepts single selectors, inherited settings and pool overrides, and uses exact readiness to verify the running environment. Fresh commissioning still supplies both selectors when requested. Existing pools retain their CLR and profile choices and the dedicated, one-worker in-process hosting contract. An existing beta.17 host can use read-only Validate with the reviewed pin after publication. The consumer and toolkit interfaces and record formats are compatible. [IIS hosting checks](contracts.md#iis-hosting-checks)
+
+## v0.1.0-beta.17
 
 Removes proactive IIS runtime effective-access checks and the modeled authorization context, including its Kerberos S4U requirement. Fresh initialization retains the recommended default ACLs. Preflight checks the deployment token and the configured pool identity. Startup and exact readiness exercise the actual worker. Existing supported initialized hosts can proceed directly to read-only Validate with their existing ACLs and records. Public commands, workflow inputs, distribution format 4, package contract 3 and companion validator and readiness contract 1 retain their existing interfaces. Release requires successful hosted qualification and separate authorization for merge and publication. [Runtime access contract](contracts.md#runtime-access-policy) · [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
 

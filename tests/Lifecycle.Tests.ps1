@@ -136,11 +136,14 @@ namespace Clc.Test {
         }
         Mock Test-ClcBindingCertificate -ModuleName Clc.Deployment { $true }
         Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment { [ipaddress]::Loopback }
-        Mock Test-ClcIisEnvironment -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['inspectIisEnvironment'] } {
+        Mock Get-ClcIisAncmConfiguration -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['inspectIisEnvironment'] } {
             $fixture=$global:ClcTestLifecycle
             $webConfig=Join-Path $fixture.layout.application 'web.config'
-            if ($fixture.unusableWebConfig -and -not $SkipApplicationConfiguration -and [IO.File]::Exists($webConfig)) { return $false }
-            return $fixture.environment
+            if ($fixture.unusableWebConfig -and -not $SkipApplicationConfiguration -and [IO.File]::Exists($webConfig)) { Stop-ClcError Clc.IisSettings }
+            return $fixture.ancm
+        }
+        Mock Get-ClcIisEnvironmentMismatch -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['inspectIisEnvironment'] } {
+            if (-not $global:ClcTestLifecycle.environment) { 'Synthetic IIS environment mismatch.' }
         }
         Mock Get-ClcEffectiveAccess -ModuleName Clc.Deployment -ParameterFilter { $Sid -cne $global:ClcTestLifecycle.callerSid } {
             throw 'The synthetic runtime SID cannot initialize an authorization context.'
@@ -894,7 +897,9 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
 
     It 'rejects invalid host settings for <Case>' -ForEach @(
         @{Case='Account';Code='Clc.RuntimeIdentity'},@{Case='ManualGroupMembership';Code='Clc.RuntimeIdentity'},@{Case='LogonType';Code='Clc.RuntimeIdentity'},
-        @{Case='TLS';Code='Clc.HttpsBinding'},@{Case='Environment';Code='Clc.IisEnvironment'},@{Case='Path';Code='Clc.TargetMismatch'}
+        @{Case='TLS';Code='Clc.HttpsBinding'},@{Case='Environment';Code='Clc.IisEnvironment'},@{Case='Path';Code='Clc.TargetMismatch'},
+        @{Case='x86';Code='Clc.IisSettings'},@{Case='Classic pipeline';Code='Clc.IisSettings'},
+        @{Case='Web garden';Code='Clc.IisSettings'},@{Case='Overlapping recycling';Code='Clc.IisSettings'}
     ) {
         Initialize-TestTarget $fixture
         switch ($Case) {
@@ -904,6 +909,10 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
             TLS { $fixture.site.Bindings[1].SslFlags=2 }
             Environment { $fixture.environment=$false }
             Path { $fixture.layout.application=Join-Path $fixture.layout.root 'WrongApplication' }
+            x86 { $fixture.pool.Enable32BitAppOnWin64=$true }
+            'Classic pipeline' { $fixture.pool.ManagedPipelineMode='Classic' }
+            'Web garden' { $fixture.pool.ProcessModel.MaxProcesses=2 }
+            'Overlapping recycling' { $fixture.pool.Recycling.DisallowOverlappingRotation=$false }
         }
         $result=Test-ClcDeploymentHost @identity
         $result.ready | Should -BeFalse
@@ -941,6 +950,19 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         $fixture.pool.ProcessModel.LogonType=1 # IIS schema value for LogonService
         { Invoke-TestPrivate Assert-ClcEffectContext @($context) } | Should -Throw -ErrorId 'Clc.IisSettings*'
         (Test-ClcDeploymentHost @identity).ready | Should -BeTrue
+    }
+
+    It 'preserves administrator-selected CLR and profile settings through validation and deployment' {
+        Initialize-TestTarget $fixture
+        $fixture.pool.ManagedRuntimeVersion='v4.0'
+        $fixture.pool.ProcessModel.LoadUserProfile=$false
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForFirstDeployment'
+        (Initialize-ClcDeploymentHost -Operation Initialize @initialize).status | Should -BeExactly 'AlreadyInitialized'
+        $deploy=New-LifecycleRelease $fixture 1
+        (Invoke-ClcIisDeployment @deploy).status | Should -BeExactly 'Deployed'
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForDeployment'
+        $fixture.pool.ManagedRuntimeVersion | Should -BeExactly 'v4.0'
+        $fixture.pool.ProcessModel.LoadUserProfile | Should -BeFalse
     }
     It 'keeps built-in pool identities out of deployment admission' {
         Initialize-TestTarget $fixture
@@ -3247,16 +3269,16 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
                 }
                 $this
             }
-            Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { @{} }
+            Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { $null }
             $beforeRecovery=Get-TestTreeHashes $fixture.layout.application
-            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.HostNotReady*' -ExpectedMessage '*site ANCM*'
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.HostNotReady*' -ExpectedMessage '*effective ANCM configuration*'
             $fixture.launches | Should -Be 0
             (Get-Content -Raw -LiteralPath $fixture.journal) | Should -BeExactly $original
             [IO.File]::Exists($commitment) | Should -BeFalse
 
             $fixture.siteEnvironment=$identity.RuntimeEnvironment
             $fixture.fault='site environment drift'
-            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*runtime environment changed*'
+            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*effective ANCM configuration*specifies 'Development'*"
             [IO.File]::Exists($commitment) | Should -BeFalse
             $fixture.operations.Count | Should -Be 0
             (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
