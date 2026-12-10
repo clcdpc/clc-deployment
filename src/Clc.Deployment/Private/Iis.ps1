@@ -458,12 +458,26 @@ function Wait-ClcIisState {
 }
 
 function Get-ClcMachineEnvironment {
-    param([string] $Name)
-    return [Environment]::GetEnvironmentVariable($Name,'Machine')
+    param([ValidateSet('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')][string] $Name)
+    $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment',$false)
+    if ($null -eq $key) { throw 'Could not open the machine environment key.' }
+    try {
+        $value=$key.GetValue($Name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($value -is [string]) { return $value }
+        if ($null -eq $value) {
+            # GetValue can return its default for an unreadable value. Confirm absence by name.
+            try { $null=$key.GetValueKind($Name) }
+            catch [IO.IOException] {
+                if ($_.Exception.GetBaseException().HResult -eq 2) { return } # ERROR_FILE_NOT_FOUND
+                throw
+            }
+        }
+        throw 'Could not observe a string value for the machine environment selector.'
+    } finally { $key.Dispose() }
 }
 
 function Assert-ClcAncmAttributeLocks {
-    param($Manager,$Site,[string] $ApplicationRoot)
+    param($Manager,$Site,[string] $ApplicationRoot,[switch] $ObserveInheritedEnvironment)
     $path=Join-Path $ApplicationRoot 'web.config'
     if (-not (Test-ClcStorageEntry $path)) { return }
     $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Site.Name)
@@ -471,12 +485,14 @@ function Assert-ClcAncmAttributeLocks {
     $split=[StringSplitOptions]'RemoveEmptyEntries, TrimEntries'
     $locks=([string]$ancm.GetMetadata('lockAttributes')).Split([char]',',$split)
     $exceptions=([string]$ancm.GetMetadata('lockAllAttributesExcept')).Split([char]',',$split)
-    if (-not $sectionLocked -and -not $locks.Count -and -not $exceptions.Count) { return }
-    $lockedAttributes=@(foreach ($attribute in $ancm.Schema.AttributeSchemas) {
-        if ($locks -contains '*' -or $locks -icontains $attribute.Name -or
-            ($exceptions.Count -and $exceptions -inotcontains $attribute.Name)) { $attribute.Name }
+    $lockedAttributes=@(if ($locks.Count -or $exceptions.Count) {
+        foreach ($attribute in $ancm.Schema.AttributeSchemas) {
+            if ($locks -contains '*' -or $locks -icontains $attribute.Name -or
+                ($exceptions.Count -and $exceptions -inotcontains $attribute.Name)) { $attribute.Name }
+        }
     })
-    if (-not $sectionLocked -and -not $lockedAttributes.Count) { return }
+    $verifyLocks=$sectionLocked -or $lockedAttributes.Count -gt 0
+    if (-not $verifyLocks -and -not $ObserveInheritedEnvironment) { return }
 
     # Read only the protected release file. IIS must not load the staged configuration.
     $handles=[Collections.Generic.List[IDisposable]]::new()
@@ -491,19 +507,29 @@ function Assert-ClcAncmAttributeLocks {
         $settings.MaxCharactersInDocument=$script:ClcLimits.File
         $reader=[Xml.XmlReader]::Create($stream,$settings)
         try {
+            # shortcut: observe inheritance only for a single ordinary inline ANCM section, defer other shapes to startup.
+            $inheritsEnvironment=[bool]$ObserveInheritedEnvironment
+            $inlineSections=0
             # IIS reads the section directly under configuration or inside a location.
             $elements=[string[]]::new(4)
             while ($reader.Read()) {
                 Assert-ClcDeadline $clock 30
+                if ($reader.NodeType -ne 'Element') { continue }
+                if ($inheritsEnvironment -and ($reader.NamespaceURI -or $reader.LocalName -ieq 'environmentVariables' -or
+                    $null -ne $reader.GetAttribute('configSource') -or $null -ne $reader.GetAttribute('configProtectionProvider') -or
+                    ($reader.LocalName -ieq 'location' -and $reader.GetAttribute('path') -cne '.'))) {
+                    $inheritsEnvironment=$false
+                }
                 $depth=$reader.Depth
-                if ($reader.NodeType -ne 'Element' -or $depth -gt 3) { continue }
+                if ($depth -gt 3) { continue }
                 $elements[$depth]=$reader.Name
                 if ($reader.Name -ceq 'aspNetCore' -and $depth -ge 2 -and $elements[0] -ceq 'configuration' -and
                     $elements[$depth-1] -ceq 'system.webServer' -and ($depth -eq 2 -or $elements[1] -ceq 'location')) {
+                    $inlineSections++
                     if ($sectionLocked) {
                         Stop-ClcError Clc.IisSettings 'IIS locks the entire ANCM section for this site. Remove the aspNetCore declaration from the release web.config to inherit the IIS settings.'
                     }
-                    if ($null -ne $reader.GetAttribute('configSource')) {
+                    if ($verifyLocks -and $null -ne $reader.GetAttribute('configSource')) {
                         Stop-ClcError Clc.IisSettings 'The release must declare its ANCM configuration inline in web.config when the site locks ANCM attributes. Remove configSource before publishing.'
                     }
                     foreach ($name in $lockedAttributes) {
@@ -514,8 +540,10 @@ function Assert-ClcAncmAttributeLocks {
                 }
             }
             Assert-ClcDeadline $clock 30
+            if ($inheritsEnvironment -and $inlineSections -eq 1) { return $ancm }
         } finally { $reader.Dispose() }
     } catch {
+        if (-not $verifyLocks) { return }
         if ($_.FullyQualifiedErrorId -like 'Clc.*') { throw }
         Stop-ClcError Clc.IisSettings 'Could not inspect the release web.config for site-managed ANCM attribute locks. Verify that it uses well-formed XML without a document type.'
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
@@ -553,7 +581,8 @@ function Get-ClcIisEnvironmentMismatch {
         if ($null -ne $entry) {
             @{name=$name;value=[string]$entry['value'];scope=$scope}
         } else {
-            $value=Get-ClcMachineEnvironment $name
+            try { $value=Get-ClcMachineEnvironment $name }
+            catch { return }
             if ($null -ne $value) { @{name=$name;value=$value;scope='the machine environment'} }
         }
         foreach ($entry in $ancmVariables) {

@@ -190,6 +190,24 @@ Describe 'Site-specific commissioning policy' {
             Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*well-formed XML without a document type*'
     }
 
+    It 'observes inherited ANCM selectors for <Case> without relying on locks' -ForEach @(
+        @{Case='ordinary inline configuration';Section='<aspNetCore processPath="dotnet"></aspNetCore>';Inherits=$true},
+        @{Case='an external include';Section='<aspNetCore configSource="external.config" />';Inherits=$false},
+        @{Case='an application collection change';Section='<aspNetCore processPath="dotnet"><environmentVariables><clear /></environmentVariables></aspNetCore>';Inherits=$false}
+    ) {
+        $ancm.SetMetadata('lockAttributes','')
+        $ancm | Add-Member -NotePropertyName OverrideModeEffective -NotePropertyValue 'Allow'
+        $path=Join-Path $TestDrive 'web.config'
+        [IO.File]::WriteAllText($path,('<configuration><location path="."><system.webServer>'+$Section+'</system.webServer></location></configuration>'))
+        Mock Test-ClcStorageEntry -ModuleName Clc.Deployment -ParameterFilter { $Path -eq $path } { $true }
+        $observed=& (Get-Module Clc.Deployment) {
+            param($Manager,$Site,$Root)
+            Assert-ClcAncmAttributeLocks $Manager $Site $Root -ObserveInheritedEnvironment
+        } $manager $site $TestDrive
+        if ($Inherits) { $observed | Should -Be $ancm }
+        else { $observed | Should -BeNullOrEmpty }
+    }
+
     It 'reads the configured <Setting> logon for the Windows credential check' -ForEach @(
         @{Setting='LogonBatch';Logon=4},@{Setting='LogonService';Logon=5},@{Setting=0;Logon=4},@{Setting=1;Logon=5}
     ) {
@@ -244,6 +262,68 @@ Describe 'Site-specific commissioning policy' {
         $recoveryAncm=& (Get-Module Clc.Deployment) { param($Manager,$Site) Get-ClcIisAncmConfiguration $Manager $Site -SkipApplicationConfiguration } $manager $site
         $recoveryAncm | Should -BeNullOrEmpty
         Should -Invoke Test-ClcStorageEntry -ModuleName Clc.Deployment -Times 1 -Exactly
+    }
+
+    It 'defers when the machine selector cannot be observed' {
+        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { throw [UnauthorizedAccessException]::new() }
+        (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Staging')) | Should -BeNullOrEmpty
+    }
+
+    if ($env:CLC_REQUIRE_NATIVE_INITIALIZE -ceq '1') {
+        It 'reads raw machine selectors without expanding or changing their registry values' -Tag MachineEnvironment {
+            if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+                throw 'Machine environment qualification requires the disposable GitHub-hosted runner.'
+            }
+            $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment',$true)
+            $names='ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT'
+            $saved=@{}
+            $raw=[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+            try {
+                foreach ($name in $names) {
+                    try { $kind=$key.GetValueKind($name) }
+                    catch [IO.IOException] {
+                        if ($_.Exception.GetBaseException().HResult -eq 2) { continue }
+                        throw
+                    }
+                    $value=$key.GetValue($name,$null,$raw)
+                    if ($null -eq $value) { throw 'Could not save the original machine selector.' }
+                    $saved[$name]=@{value=$value;kind=$kind}
+                }
+                $variable='CLC_REGISTRY_PROBE_'+[guid]::NewGuid().ToString('N')
+                $reference='%'+$variable+'%'
+                try {
+                    foreach ($name in $names) { $key.DeleteValue($name,$false) }
+                    (Invoke-TestPrivate Get-ClcMachineEnvironment @('DOTNET_ENVIRONMENT')) | Should -Be $null
+                    (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Staging')) |
+                        Should -BeLike '*defaults to ''Production''*'
+
+                    foreach ($value in 'Production','Staging') {
+                        $key.SetValue('DOTNET_ENVIRONMENT',$value,[Microsoft.Win32.RegistryValueKind]::String)
+                        (Invoke-TestPrivate Get-ClcMachineEnvironment @('dotnet_environment')) | Should -BeExactly $value
+                        $key.GetValue('DOTNET_ENVIRONMENT',$null,$raw) | Should -BeExactly $value
+                    }
+
+                    [Environment]::SetEnvironmentVariable($variable,'Production','Process')
+                    $key.SetValue('DOTNET_ENVIRONMENT',$reference,[Microsoft.Win32.RegistryValueKind]::ExpandString)
+                    $key.GetValue('DOTNET_ENVIRONMENT') | Should -BeExactly 'Production'
+                    (Invoke-TestPrivate Get-ClcMachineEnvironment @('DOTNET_ENVIRONMENT')) | Should -BeExactly $reference
+                    (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Staging')) | Should -BeNullOrEmpty
+                    $key.GetValue('DOTNET_ENVIRONMENT',$null,$raw) | Should -BeExactly $reference
+                    $key.GetValueKind('DOTNET_ENVIRONMENT') | Should -Be ([Microsoft.Win32.RegistryValueKind]::ExpandString)
+                    { Invoke-TestPrivate Get-ClcMachineEnvironment @('PATH') } | Should -Throw
+
+                    $key.SetValue('DOTNET_ENVIRONMENT',24,[Microsoft.Win32.RegistryValueKind]::DWord)
+                    { Invoke-TestPrivate Get-ClcMachineEnvironment @('DOTNET_ENVIRONMENT') } | Should -Throw
+                    (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Staging')) | Should -BeNullOrEmpty
+                } finally {
+                    [Environment]::SetEnvironmentVariable($variable,[NullString]::Value,'Process')
+                    foreach ($name in $names) {
+                        if ($saved.ContainsKey($name)) { $key.SetValue($name,$saved[$name].value,$saved[$name].kind) }
+                        else { $key.DeleteValue($name,$false) }
+                    }
+                }
+            } finally { $key.Dispose() }
+        }
     }
 }
 

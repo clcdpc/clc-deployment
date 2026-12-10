@@ -24,9 +24,12 @@ function Assert-ClcEffectContext {
             Stop-ClcError Clc.IisSettings 'The site, pool identity or logon settings, or HTTPS bindings changed during deployment or recovery.'
         }
         $ancm=Get-ClcIisAncmConfiguration $manager $resources.site -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig
+        if ($ProposedApplicationRoot) {
+            $inheritedAncm=Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot -ObserveInheritedEnvironment:$Context.ignoreLiveWebConfig
+            if ($Context.ignoreLiveWebConfig) { $ancm=$inheritedAncm }
+        }
         $mismatch=Get-ClcIisEnvironmentMismatch $manager $resources $ancm $Context.environment
         if ($mismatch) { Stop-ClcError Clc.IisSettings $mismatch }
-        if ($ProposedApplicationRoot) { Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot }
     } finally { $manager.Dispose() }
     foreach ($name in $script:ClcHostDirectories) {
         Assert-ClcStoragePath (Join-Path $Context.layout.root $name) -Directory

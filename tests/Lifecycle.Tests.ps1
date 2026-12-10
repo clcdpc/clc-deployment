@@ -3099,6 +3099,52 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'environment-corrected').status | Should -BeExactly 'RestoredPrevious'
     }
 
+    It 'keeps a file-changing recovery retryable when the verified backup inherits a mismatched selector' -Tag EnvironmentTiming,RecoveryPreflight {
+        Set-LifecycleEnvironmentMocks $fixture
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
+        $first=New-LifecycleRelease $fixture 1
+        $installed=Invoke-ClcIisDeployment @first
+        $installed.status | Should -BeExactly 'Deployed'
+        $prior=Get-TestTreeHashes $fixture.layout.application
+
+        $upgrade=New-LifecycleRelease $fixture 2
+        $fixture.health=$false
+        { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $failed=Get-UnresolvedAttempt $fixture
+        $backup=Join-Path $failed.root 'backup'
+        $journal=Join-Path $failed.root 'attempt.json'
+        $marker=Join-Path $failed.root 'before-recovery.json'
+        $before=Invoke-TestPrivate Read-ClcLocalRecord @($journal,'attempt')
+        $before.phase | Should -BeExactly 'Checking'
+        $before.backupVerified | Should -BeTrue
+        (Get-TestTreeHashes $backup) | Should -BeExactly $prior
+        $live=Get-TestTreeHashes $fixture.layout.application
+
+        $fixture.health=$true
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Production'
+        $fixture.operations.Clear()
+        { Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'environment-drift' } |
+            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*DOTNET_ENVIRONMENT*machine environment*specifies 'Production'*"
+        [IO.File]::Exists($marker) | Should -BeFalse
+        (Get-LifecycleState $fixture).pending.attemptId | Should -BeExactly $failed.id
+        $prepared=Invoke-TestPrivate Read-ClcLocalRecord @($journal,'attempt')
+        $prepared.phase | Should -BeExactly 'PreparingRecovery'
+        $prepared.errorCode | Should -BeExactly 'Clc.IisSettings'
+        (Get-TestTreeHashes $backup) | Should -BeExactly $prior
+        (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+        $fixture.operations | Should -BeNullOrEmpty
+
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
+        $restored=Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'environment-corrected'
+        $restored.status | Should -BeExactly 'RestoredPrevious'
+        $restored.releaseId | Should -BeExactly $installed.releaseId
+        $restored.readiness.verified | Should -Be 1
+        $state=Get-LifecycleState $fixture
+        $state.current.environment | Should -BeExactly 'Staging'
+        $state.pending | Should -BeNullOrEmpty
+        (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $prior
+    }
+
     It 'blocks an invalid secondary before recording deployment intent' {
         $fixture.site.Bindings[1].CertificateHash=$null
         $deploy=New-LifecycleRelease $fixture 1
