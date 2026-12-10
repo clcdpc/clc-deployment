@@ -539,20 +539,27 @@ function Get-ClcIisAncmConfiguration {
 }
 
 function Get-ClcIisEnvironmentMismatch {
-    param($Resources,$Ancm,[string] $Environment)
+    param($Manager,$Resources,$Ancm,[string] $Environment)
     $poolVariables=$Resources.pool.GetCollection('environmentVariables')
+    $defaults=$Manager.ApplicationPoolDefaults.GetCollection('environmentVariables')
     $ancmVariables=$Ancm.GetCollection('environmentVariables')
     $selectors=@(foreach ($name in 'ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT') {
-        # Let IIS resolve the pool defaults and any local overrides for this selector.
-        $entry=$poolVariables | Where-Object { $_['name'] -ieq $name } | Select-Object -First 1
+        $scope="IIS application pool '$($Resources.pool.Name)'"
+        $entry=$poolVariables | Where-Object { [string]::Equals($_['name'],$name,[StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+        if ($null -eq $entry) {
+            $entry=$defaults | Where-Object { [string]::Equals($_['name'],$name,[StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+            # IIS exposes defaults separately. A local collection could remove the missing default.
+            if ($null -ne $entry -and $poolVariables.IsLocallyStored) { return }
+            $scope='IIS application pool defaults'
+        }
         if ($null -ne $entry) {
-            @{name=$name;value=[string]$entry['value'];scope="the effective settings for IIS application pool '$($Resources.pool.Name)'"}
+            @{name=$name;value=[string]$entry['value'];scope=$scope}
         } else {
             $value=Get-ClcMachineEnvironment $name
             if ($null -ne $value) { @{name=$name;value=$value;scope='the machine environment'} }
         }
         foreach ($entry in $ancmVariables) {
-            if ($entry['name'] -ieq $name) {
+            if ([string]::Equals($entry['name'],$name,[StringComparison]::OrdinalIgnoreCase)) {
                 @{name=$name;value=[string]$entry['value'];scope="the effective ANCM configuration for IIS site '$($Resources.site.Name)'"}
             }
         }
@@ -565,8 +572,8 @@ function Get-ClcIisEnvironmentMismatch {
     }
     # Hosting APIs can prioritize the two selectors differently, and ANCM can prefer existing worker values.
     $observed=$selectors[0]
-    if ($observed.value -ceq $Environment -or -not $observed.value -or $observed.value -match '%[^%]+%' -or
-        @($selectors | Where-Object { $_.value -cne $observed.value }).Count) { return }
-    $value=if ($observed.value -iin @('Production','Staging','Development')) { "'$($observed.value)'" } else { 'an unexpected value' }
+    if ([string]::Equals($observed.value,$Environment,[StringComparison]::Ordinal) -or -not $observed.value -or $observed.value -match '%[^%]+%' -or
+        @($selectors | Where-Object { -not [string]::Equals($_.value,$observed.value,[StringComparison]::Ordinal) }).Count) { return }
+    $value=if ($observed.value -cmatch '\A(?:Production|Staging|Development)\z') { "'$($observed.value)'" } else { 'an unexpected value' }
     return "Expected ASP.NET Core environment '$Environment'. $($observed.name) in $($observed.scope) specifies $value. Configure the selector for '$Environment'."
 }

@@ -83,6 +83,7 @@ namespace Clc.Test {
     }
     public sealed class Recycling { public bool DisallowOverlappingRotation {get;set;} }
     public sealed class Elements : List<Element> {
+        public bool IsLocallyStored => Count > 0;
         public Element CreateElement(string name) => new(name);
         public new Element Add(Element element) { base.Add(element); return element; }
     }
@@ -210,20 +211,25 @@ Describe 'Site-specific commissioning policy' {
         @{Case='clear ANCM mismatch';Expected='Production';AncmEntries=@{DOTNET_ENVIRONMENT='Staging'};Message="*DOTNET_ENVIRONMENT*effective ANCM configuration*specifies 'Staging'*"},
         @{Case='machine selector';Expected='Staging';Machine=@{DOTNET_ENVIRONMENT='Staging'}},
         @{Case='dedicated pool override of the machine';Expected='Production';Machine=@{ASPNETCORE_ENVIRONMENT='Staging'};PoolEntries=@{ASPNETCORE_ENVIRONMENT='Production'}},
+        @{Case='local collection with uncertain inheritance';Expected='Staging';DefaultEntries=@{DOTNET_ENVIRONMENT='Production'};PoolEntries=@{DOTNET_gcServer='1'}},
         @{Case='ANCM selector';Expected='Staging';AncmEntries=@{ASPNETCORE_ENVIRONMENT='Staging'}},
         @{Case='conflicting ANCM and worker values';Expected='Staging';AncmEntries=@{ASPNETCORE_ENVIRONMENT='Staging'};PoolEntries=@{ASPNETCORE_ENVIRONMENT='Production'}},
         @{Case='conflicting selector names';Expected='Staging';PoolEntries=@{ASPNETCORE_ENVIRONMENT='Staging';DOTNET_ENVIRONMENT='Production'}},
         @{Case='environment reference expanded at startup';Expected='Staging';AncmEntries=@{ASPNETCORE_ENVIRONMENT='%CLC_RUNTIME%'}},
         @{Case='unrelated framework options';Expected='Production';Machine=@{DOTNET_ROOT='C:\dotnet';ASPNETCORE_DETAILEDERRORS='false'};
             PoolEntries=@{COMPlus_gcServer='1';DOTNET_EnableDiagnostics='0'};AncmEntries=@{CORECLR_ENABLE_PROFILING='0';DOTNET_SYSTEM_GLOBALIZATION_INVARIANT='1'}},
-        @{Case='unexpected value is redacted';Expected='Staging';PoolEntries=@{DOTNET_ENVIRONMENT="unsafe`nprivate-fixture"};Message='*specifies an unexpected value*'}
+        @{Case='unexpected value is redacted';Expected='Staging';PoolEntries=@{DOTNET_ENVIRONMENT="unsafe`nprivate-fixture"};Message='*specifies an unexpected value*'},
+        @{Case='selector names ignore case';Expected='Staging';PoolEntries=@{dotnet_environment='Staging'}},
+        @{Case='similar variable names are unrelated';Expected='Production';PoolEntries=@{ ("DOTNET_$([char]0x00AD)ENVIRONMENT")='Staging' }},
+        @{Case='unexpected variants of known values are redacted';Expected='Staging';PoolEntries=@{DOTNET_ENVIRONMENT="Sta$([char]0x00AD)ging"};Message='*specifies an unexpected value*'}
     ) {
         $caseData=$_
         $machineEntries=if ($caseData['Machine']) { $caseData['Machine'] } else { @{} }
         Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { $machineEntries[$Name] }
         if ($caseData['PoolEntries']) { Add-TestIisEnvironment ($pool.GetCollection('environmentVariables')) $caseData['PoolEntries'] }
+        if ($caseData['DefaultEntries']) { Add-TestIisEnvironment ($manager.ApplicationPoolDefaults.GetCollection('environmentVariables')) $caseData['DefaultEntries'] }
         if ($caseData['AncmEntries']) { Add-TestIisEnvironment ($ancm.GetCollection('environmentVariables')) $caseData['AncmEntries'] }
-        $mismatch=Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($resources,$ancm,$Expected)
+        $mismatch=Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,$Expected)
         if ($caseData['Message']) { $mismatch | Should -BeLike $caseData['Message'] }
         else { $mismatch | Should -BeNullOrEmpty }
         $mismatch | Should -Not -Match 'private-fixture'

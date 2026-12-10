@@ -82,7 +82,8 @@ namespace Clc.Test {
             foreach ($name in 'processPath','arguments','hostingModel','stdoutLogEnabled','startupTimeLimit','shutdownTimeLimit') { @{Name=$name} }
         )}}
         $ancm | Add-Member ScriptMethod GetMetadata { param($Name) $this[$Name] }
-        $manager=[pscustomobject]@{Sites=@($site);WorkerProcesses=@();locations=@()}
+        $defaults=[pscustomobject]@{} | Add-Member ScriptMethod GetCollection { @() } -PassThru
+        $manager=[pscustomobject]@{Sites=@($site);WorkerProcesses=@();locations=@();ApplicationPoolDefaults=$defaults}
         $manager | Add-Member ScriptMethod GetApplicationHostConfiguration { $this }
         $manager | Add-Member ScriptMethod GetLocationPaths { $this.locations }
         $manager | Add-Member ScriptMethod GetSection { $global:ClcTestLifecycle.ancm }

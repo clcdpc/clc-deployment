@@ -199,7 +199,7 @@ function Set-ClcIisCommissioning {
         try {
             $variables=$pool.GetCollection('environmentVariables')
             foreach ($name in @('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')) {
-                $existing=@($variables | Where-Object { $_['name'] -ieq $name })
+                $existing=@($variables | Where-Object { [string]::Equals($_['name'],$name,[StringComparison]::OrdinalIgnoreCase) })
                 foreach ($entry in $existing) { $null=$variables.Remove($entry) }
                 $element=$variables.CreateElement('add')
                 $element['name']=$name
@@ -237,7 +237,8 @@ function Assert-ClcIisCommissioning {
     if ($Plan.runtimeEnvironment) {
         $variables=$pool.GetCollection('environmentVariables')
         foreach ($name in @('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')) {
-            if (@($variables | Where-Object { $_.IsLocallyStored -and $_['name'] -ieq $name -and $_['value'] -ceq $Plan.runtimeEnvironment }).Count -ne 1) {
+            if (@($variables | Where-Object { $_.IsLocallyStored -and [string]::Equals($_['name'],$name,[StringComparison]::OrdinalIgnoreCase) -and
+                [string]::Equals($_['value'],$Plan.runtimeEnvironment,[StringComparison]::Ordinal) }).Count -ne 1) {
                 Stop-ClcError Clc.IisEnvironment 'Could not verify the dedicated pool runtime environment variables.'
             }
         }

@@ -280,7 +280,7 @@ function Open-ClcHostContext {
         }
 
         $ancm=Get-ClcIisAncmConfiguration $manager $resources.site -SkipApplicationConfiguration:($Recovery -or -not $sid)
-        $mismatch=Get-ClcIisEnvironmentMismatch $resources $ancm $RuntimeEnvironment
+        $mismatch=Get-ClcIisEnvironmentMismatch $manager $resources $ancm $RuntimeEnvironment
         if ($mismatch) {
             $findings.Add(@{code='Clc.IisEnvironment';message=$mismatch})
         }
