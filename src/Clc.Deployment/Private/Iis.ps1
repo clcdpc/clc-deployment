@@ -518,6 +518,8 @@ function Assert-ClcAncmAttributeLocks {
             $inheritsEnvironment=[bool]$ObserveInheritedEnvironment
             $environmentCollectionDepth=-1
             $inlineSections=0
+            $processPath=$null
+            $arguments=$null
             # IIS reads the section directly under configuration or inside a location.
             $elements=[string[]]::new(4)
             while ($reader.Read()) {
@@ -557,14 +559,17 @@ function Assert-ClcAncmAttributeLocks {
                         }
                     }
                     if ($inheritsEnvironment) {
-                        $processPath=$reader.GetAttribute('processPath') ?? $ancm['processPath']
-                        $arguments=$reader.GetAttribute('arguments') ?? $ancm['arguments']
-                        if (Test-ClcAncmApplicationArguments $processPath $arguments) { $inheritsEnvironment=$false }
+                        $processPath=$reader.GetAttribute('processPath')
+                        $arguments=$reader.GetAttribute('arguments')
                     }
                 }
             }
             Assert-ClcDeadline $clock 30
-            if ($inheritsEnvironment -and ($inlineSections -eq 1 -or ($sectionLocked -and $inlineSections -eq 0))) { return $ancm }
+            if ($inheritsEnvironment -and ($inlineSections -eq 1 -or ($sectionLocked -and $inlineSections -eq 0))) {
+                $processPath=$processPath ?? $ancm['processPath']
+                $arguments=$arguments ?? $ancm['arguments']
+                if (-not (Test-ClcAncmApplicationArguments $processPath $arguments)) { return $ancm }
+            }
         } finally { $reader.Dispose() }
     } catch {
         if (-not $verifyLocks) { return }
@@ -583,13 +588,14 @@ function Get-ClcIisAncmConfiguration {
     if ([string]$ancm['hostingModel'] -ine 'inprocess') {
         Stop-ClcError Clc.IisSettings "Configure in-process ASP.NET Core Module hosting for IIS site '$($Site.Name)'. Check the effective hostingModel in IIS and web.config."
     }
+    # Startup arguments can select the environment independently of the worker variables.
+    if (Test-ClcAncmApplicationArguments $ancm['processPath'] $ancm['arguments']) { return }
     return $ancm
 }
 
 function Get-ClcIisEnvironmentMismatch {
     param($Manager,$Resources,$Ancm,[string] $Environment)
-    # Startup arguments can select the environment independently of the worker variables.
-    if ($null -eq $Ancm -or (Test-ClcAncmApplicationArguments $Ancm['processPath'] $Ancm['arguments'])) { return }
+    if ($null -eq $Ancm) { return }
     $poolVariables=$Resources.pool.GetCollection('environmentVariables')
     $defaults=$Manager.ApplicationPoolDefaults.GetCollection('environmentVariables')
     $ancmVariables=$Ancm.GetCollection('environmentVariables')

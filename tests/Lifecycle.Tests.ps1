@@ -1097,14 +1097,16 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
     }
 
     It 'deploys a first Staging release with <ArgumentScope> startup arguments' -Tag EnvironmentTiming -ForEach @(
-        @{ArgumentScope='application'},@{ArgumentScope='inherited site'}
+        @{ArgumentScope='application'},@{ArgumentScope='inherited locked site'}
     ) {
         Set-LifecycleEnvironmentMocks $fixture
         $webConfig=Get-LifecycleStagingArgumentWebConfig
-        if ($ArgumentScope -ceq 'inherited site') {
+        if ($ArgumentScope -ceq 'inherited locked site') {
+            $fixture.ancm.OverrideModeEffective='Deny'
+            $fixture.ancm['processPath']='dotnet'
             $fixture.ancm['arguments']='.\Probe.dll --environment Staging'
             $fixture.machineEnvironment['ASPNETCORE_ENVIRONMENT']='Production'
-            $webConfig=(Get-TestWebConfig).Replace(' arguments=".\Probe.dll"','')
+            $webConfig=(Get-TestWebConfig) -creplace '<aspNetCore [^>]+ />',''
         }
         (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForFirstDeployment'
         $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
@@ -1115,10 +1117,18 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForDeployment'
     }
 
-    It 'keeps the running release for a clear staged environment mismatch' -Tag EnvironmentTiming {
+    It 'keeps the running release for a clear staged environment mismatch after <ArgumentScope> startup arguments' -Tag EnvironmentTiming -ForEach @(
+        @{ArgumentScope='application'},@{ArgumentScope='inherited site'}
+    ) {
         Set-LifecycleEnvironmentMocks $fixture
         $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Production'
-        $first=New-LifecycleRelease $fixture 1 -WebConfig (Get-LifecycleStagingArgumentWebConfig)
+        $webConfig=Get-LifecycleStagingArgumentWebConfig
+        if ($ArgumentScope -ceq 'inherited site') {
+            $fixture.ancm['processPath']='dotnet'
+            $fixture.ancm['arguments']='.\Probe.dll --environment Staging'
+            $webConfig=(Get-TestWebConfig).Replace(' arguments=".\Probe.dll"','')
+        }
+        $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
         $installed=Invoke-ClcIisDeployment @first
         $installed.status | Should -BeExactly 'Deployed'
         $installed.readiness.verified | Should -Be 1
@@ -3159,7 +3169,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
     It 'keeps file-changing recovery retryable with a mismatch and <Configuration>' -Tag EnvironmentTiming,RecoveryPreflight -ForEach @(
         @{Configuration='an inline ANCM section';Locked=$false;AddUnrelatedVariable=$false},
         @{Configuration='an inherited locked ANCM section';Locked=$true;AddUnrelatedVariable=$false},
-        @{Configuration='an unrelated inline variable';Locked=$false;AddUnrelatedVariable=$true}
+        @{Configuration='an unrelated inline variable';Locked=$false;AddUnrelatedVariable=$true},
+        @{Configuration='a backup that overrides site startup arguments';Locked=$false;AddUnrelatedVariable=$false}
     ) {
         Set-LifecycleEnvironmentMocks $fixture
         $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
@@ -3172,6 +3183,9 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         } elseif ($AddUnrelatedVariable) {
             $variables='<environmentVariables><environmentVariable name="DOTNET_NOLOGO" value="1" /></environmentVariables>'
             $webConfig=$webConfig.Replace('hostingModel="inprocess" />',('hostingModel="inprocess">'+$variables+'</aspNetCore>'))
+        } elseif ($Configuration -ceq 'a backup that overrides site startup arguments') {
+            $fixture.ancm['processPath']='dotnet'
+            $fixture.ancm['arguments']='.\Probe.dll --environment Staging'
         }
         $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
         $installed=Invoke-ClcIisDeployment @first

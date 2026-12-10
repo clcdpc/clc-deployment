@@ -258,8 +258,13 @@ Describe 'Site-specific commissioning policy' {
         if ($caseData['DefaultEntries']) { Add-TestIisEnvironment ($manager.ApplicationPoolDefaults.GetCollection('environmentVariables')) $caseData['DefaultEntries'] }
         if ($caseData['AncmEntries']) { Add-TestIisEnvironment ($ancm.GetCollection('environmentVariables')) $caseData['AncmEntries'] }
         if ($caseData['Arguments']) {
+            Mock Test-ClcStorageEntry -ModuleName Clc.Deployment { $true }
+            Mock Assert-ClcStoragePath -ModuleName Clc.Deployment {}
+            $ancm=$manager.GetSection('system.webServer/aspNetCore')
+            $ancm['hostingModel']='inprocess'
             $ancm['processPath']='dotnet'
             $ancm['arguments']=$caseData['Arguments']
+            $ancm=Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$site)
         }
         $mismatch=Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,$Expected)
         if ($caseData['Message']) { $mismatch | Should -BeLike $caseData['Message'] }
