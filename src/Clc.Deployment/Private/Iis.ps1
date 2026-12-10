@@ -523,23 +523,21 @@ function Assert-ClcAncmAttributeLocks {
 
 function Get-ClcIisAncmConfiguration {
     param($Manager,$Site,[switch] $SkipApplicationConfiguration)
-    if (-not $SkipApplicationConfiguration) {
-        $webConfig=Join-Path $Site.Applications['/'].VirtualDirectories['/'].PhysicalPath 'web.config'
-        if (Test-ClcStorageEntry $webConfig) {
-            Assert-ClcStoragePath $webConfig
-            $ancm=$Manager.GetWebConfiguration($Site.Name).GetSection('system.webServer/aspNetCore')
-            if ([string]$ancm['hostingModel'] -ine 'inprocess') {
-                Stop-ClcError Clc.IisSettings "Configure in-process ASP.NET Core Module hosting for IIS site '$($Site.Name)'. Check the effective hostingModel in IIS and web.config."
-            }
-            return $ancm
-        }
+    if ($SkipApplicationConfiguration) { return }
+    $webConfig=Join-Path $Site.Applications['/'].VirtualDirectories['/'].PhysicalPath 'web.config'
+    if (-not (Test-ClcStorageEntry $webConfig)) { return }
+    Assert-ClcStoragePath $webConfig
+    $ancm=$Manager.GetWebConfiguration($Site.Name).GetSection('system.webServer/aspNetCore')
+    if ([string]$ancm['hostingModel'] -ine 'inprocess') {
+        Stop-ClcError Clc.IisSettings "Configure in-process ASP.NET Core Module hosting for IIS site '$($Site.Name)'. Check the effective hostingModel in IIS and web.config."
     }
-    # Site policy is available before publication and during recovery of an unusable web.config.
-    return $Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Site.Name)
+    return $ancm
 }
 
 function Get-ClcIisEnvironmentMismatch {
     param($Manager,$Resources,$Ancm,[string] $Environment)
+    # The application can supply or override a selector once its configuration is available.
+    if ($null -eq $Ancm) { return }
     $poolVariables=$Resources.pool.GetCollection('environmentVariables')
     $defaults=$Manager.ApplicationPoolDefaults.GetCollection('environmentVariables')
     $ancmVariables=$Ancm.GetCollection('environmentVariables')

@@ -69,6 +69,7 @@ function Restore-ClcIisDeployment {
         }
         $restoreRoot=$null
         if ($null -ne $context.previous) {
+            if (-not $mayHaveReplaced) { $context.ignoreLiveWebConfig=$false }
             $restoreRoot=if ($attempt.backupVerified) {$paths.backup} else {$layout.application}
             $configuration=Invoke-ClcApplicationValidation $context $preparation $paths $context.previous $restoreRoot
             if ($configuration.keyStoreCompatibilityId -cne $context.state.current.keyStoreCompatibilityId) {

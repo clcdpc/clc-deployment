@@ -813,19 +813,29 @@ Describe 'Public native IIS initialization' {
         try {
             $resources=Invoke-TestPrivate Add-ClcIisResources @($manager,$target)
             $ancm=Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$resources.site)
-            (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Production')) | Should -BeNullOrEmpty
-            (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Staging')) |
-                Should -BeLike '*IIS application pool defaults*specifies ''Production''*'
-            Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$preview.iis)
-            $entry=$ancm.GetCollection('environmentVariables').CreateElement('environmentVariable')
-            $entry['name']='ASPNETCORE_ENVIRONMENT'
-            $entry['value']='Production'
-            $null=$ancm.GetCollection('environmentVariables').Add($entry)
+            $ancm | Should -BeNullOrEmpty
+            (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Staging')) | Should -BeNullOrEmpty
             $manager.CommitChanges()
         } finally { $manager.Dispose() }
 
         $webConfig=Join-Path $application 'web.config'
-        [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore processPath="dotnet" /></system.webServer></configuration>')
+        [IO.File]::WriteAllText($webConfig,'<configuration><system.webServer><aspNetCore processPath="dotnet" hostingModel="inprocess" /></system.webServer></configuration>')
+        $manager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
+        try {
+            $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$target)
+            $ancm=Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$resources.site)
+            (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Production')) | Should -BeNullOrEmpty
+            (Invoke-TestPrivate Get-ClcIisEnvironmentMismatch @($manager,$resources,$ancm,'Staging')) |
+                Should -BeLike '*IIS application pool defaults*specifies ''Production''*'
+            Invoke-TestPrivate Set-ClcIisCommissioning @($manager,$resources,$preview.iis)
+            $variables=$manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$id).GetCollection('environmentVariables')
+            $entry=$variables.CreateElement('environmentVariable')
+            $entry['name']='ASPNETCORE_ENVIRONMENT'
+            $entry['value']='Production'
+            $null=$variables.Add($entry)
+            $manager.CommitChanges()
+        } finally { $manager.Dispose() }
+
         $manager=[Microsoft.Web.Administration.ServerManager]::new($copyPath)
         try {
             $resources=Invoke-TestPrivate Get-ClcIisResources @($manager,$target)

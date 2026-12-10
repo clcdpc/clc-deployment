@@ -242,7 +242,7 @@ Describe 'Site-specific commissioning policy' {
         { Invoke-TestPrivate Get-ClcIisAncmConfiguration @($manager,$site) } |
             Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*in-process ASP.NET Core Module hosting*'
         $recoveryAncm=& (Get-Module Clc.Deployment) { param($Manager,$Site) Get-ClcIisAncmConfiguration $Manager $Site -SkipApplicationConfiguration } $manager $site
-        [object]::ReferenceEquals($recoveryAncm,$ancm) | Should -BeTrue
+        $recoveryAncm | Should -BeNullOrEmpty
         Should -Invoke Test-ClcStorageEntry -ModuleName Clc.Deployment -Times 1 -Exactly
     }
 }

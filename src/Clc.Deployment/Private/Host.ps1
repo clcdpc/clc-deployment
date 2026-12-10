@@ -279,10 +279,14 @@ function Open-ClcHostContext {
             catch { $findings.Add((Get-ClcSafeFinding $_)) }
         }
 
-        $ancm=Get-ClcIisAncmConfiguration $manager $resources.site -SkipApplicationConfiguration:($Recovery -or -not $sid)
-        $mismatch=Get-ClcIisEnvironmentMismatch $manager $resources $ancm $RuntimeEnvironment
-        if ($mismatch) {
-            $findings.Add(@{code='Clc.IisEnvironment';message=$mismatch})
+        try {
+            $ancm=Get-ClcIisAncmConfiguration $manager $resources.site -SkipApplicationConfiguration:($Recovery -or -not $sid)
+            $mismatch=Get-ClcIisEnvironmentMismatch $manager $resources $ancm $RuntimeEnvironment
+            if ($mismatch) { $findings.Add(@{code='Clc.IisEnvironment';message=$mismatch}) }
+        } catch {
+            $finding=Get-ClcSafeFinding $_
+            if ($null -ne $HeldLock -or $finding.code -cne 'Clc.IisSettings') { throw }
+            $findings.Add($finding)
         }
         $iis=Get-ClcIisState $manager $resources
         $stopSeconds=[int][Math]::Clamp([Math]::Ceiling($resources.pool.ProcessModel.ShutdownTimeLimit.TotalSeconds)+5,60,605)
