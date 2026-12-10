@@ -530,7 +530,7 @@ function Assert-ClcAncmAttributeLocks {
                     if ($depth -le $environmentCollectionDepth) { $environmentCollectionDepth=-1 }
                     if ($reader.NamespaceURI -or $null -ne $reader.GetAttribute('configSource') -or
                         $null -ne $reader.GetAttribute('configProtectionProvider') -or
-                        ($reader.LocalName -ieq 'location' -and ($reader.GetAttribute('path') ?? '.') -cne '.')) {
+                        ($reader.LocalName -ieq 'location' -and $reader.GetAttribute('path') -cnotin @($null, '', '.'))) {
                         $inheritsEnvironment=$false
                     } elseif ($environmentCollectionDepth -ge 0) {
                         $variableName=$reader.GetAttribute('name')

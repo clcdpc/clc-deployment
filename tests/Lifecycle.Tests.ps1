@@ -1121,7 +1121,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         @{Configuration='installed application startup arguments'},
         @{Configuration='installed site startup arguments'},
         @{Configuration='an omitted unlocked ANCM section'},
-        @{Configuration='a location without a path'}
+        @{Configuration='a location without a path'},
+        @{Configuration='a location with an empty path'}
     ) {
         Set-LifecycleEnvironmentMocks $fixture
         $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Production'
@@ -1140,6 +1141,9 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             }
             'a location without a path' {
                 $candidateWebConfig=$candidateWebConfig.Replace(' path="."','')
+            }
+            'a location with an empty path' {
+                $candidateWebConfig=$candidateWebConfig.Replace(' path="."',' path=""')
             }
         }
         $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
@@ -3126,19 +3130,26 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
 
     It 'retains wrong-environment readiness outcomes and restores an empty first installation' -Tag EnvironmentTiming {
         Set-LifecycleEnvironmentMocks $fixture
+        Mock Start-Sleep -ModuleName Clc.Deployment -ParameterFilter { $Milliseconds -eq 2000 } {}
         Mock Invoke-ClcReadinessRequests -ModuleName Clc.Deployment {
+            # Let startup save the retry diagnostics, then fail commissioned readiness to exercise empty recovery.
+            if ($global:ClcTestLifecycle.site.ServerAutoStart -or $Round -gt 1) {
+                throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new('Synthetic readiness failure.'),'Clc.ReadinessFailed','InvalidData',$null)
+            }
             $body=$global:ClcTestLifecycle.responses['v1-0-0-dev-1'].Clone()
+            if ($Round -eq 0) { @{Accepted=$false;Status='Timeout'} }
+            else { @{Accepted=$true;Status='';Bytes=[Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json))} }
             $body.runtimeEnvironment='Production'
-            @{Accepted=$false;Status='Timeout'}
             @{Accepted=$true;Status='';Bytes=[Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json))}
         }
         $deploy=New-LifecycleRelease $fixture 1 -WebConfig (Get-LifecycleStagingArgumentWebConfig)
         { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        Should -Invoke Invoke-ClcReadinessRequests -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter { $Round -eq 1 }
         $failed=Get-UnresolvedAttempt $fixture
         $report=Get-Content (Join-Path $failed.root 'deployment-readiness-startup.json') -Raw | ConvertFrom-Json
-        $report.counts.verified | Should -Be 0
+        $report.counts.verified | Should -Be 1
         $report.counts.failures.IdentityMismatch | Should -Be 1
-        $report.counts.failures.Timeout | Should -Be 1
+        $report.endpoints.'https://alias.invalid/health/ready' | Should -Be 'Verified'
         $report.endpoints.'https://probe.invalid/health/ready' | Should -Be 'IdentityMismatch'
         $fixture.operations.Clear()
         $restored=Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'wrong-environment'
@@ -3186,7 +3197,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         @{Configuration='an unrelated inline variable';Locked=$false;AddUnrelatedVariable=$true},
         @{Configuration='a backup that overrides site startup arguments';Locked=$false;AddUnrelatedVariable=$false},
         @{Configuration='an omitted unlocked ANCM section';Locked=$false;AddUnrelatedVariable=$false},
-        @{Configuration='a location without a path';Locked=$false;AddUnrelatedVariable=$false}
+        @{Configuration='a location without a path';Locked=$false;AddUnrelatedVariable=$false},
+        @{Configuration='a location with an empty path';Locked=$false;AddUnrelatedVariable=$false}
     ) {
         Set-LifecycleEnvironmentMocks $fixture
         $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
@@ -3204,6 +3216,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $fixture.ancm['arguments']='.\Probe.dll --environment Staging'
         } elseif ($Configuration -ceq 'a location without a path') {
             $webConfig=$webConfig.Replace(' path="."','')
+        } elseif ($Configuration -ceq 'a location with an empty path') {
+            $webConfig=$webConfig.Replace(' path="."',' path=""')
         }
         $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
         $installed=Invoke-ClcIisDeployment @first
