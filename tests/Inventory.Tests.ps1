@@ -31,6 +31,21 @@ Describe 'Deployment filesystem boundaries' {
         } finally { [IO.Directory]::Delete($junction) }
     }
 
+    It 'permits a persistent junction to separate storage and refuses an application overlap' {
+        $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'namespace')).FullName
+        $application=[IO.Directory]::CreateDirectory((Join-Path $root 'Application')).FullName
+        $deployment=[IO.Directory]::CreateDirectory((Join-Path $root 'Deployment')).FullName
+        $separate=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'data')).FullName
+        $keys=Join-Path $root 'Keys'
+        $layout=@{root=$root;application=$application;deployment=$deployment}
+        $null=New-Item -ItemType Junction -Path $keys -Target $separate
+        try { { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } | Should -Not -Throw }
+        finally { [IO.Directory]::Delete($keys) }
+        $null=New-Item -ItemType Junction -Path $keys -Target $application
+        try { { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } | Should -Throw -ErrorId 'Clc.UnsafePath*' }
+        finally { [IO.Directory]::Delete($keys) }
+    }
+
     It 'rejects a backup with unexpected bytes or additional directories' {
         $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'Application')).FullName
         $backup=Join-Path $TestDrive 'Backup'

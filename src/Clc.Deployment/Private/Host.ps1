@@ -79,6 +79,22 @@ function Resolve-ClcRuntimeSid {
     }
 }
 
+function Assert-ClcPersistentIsolation {
+    param($Layout)
+    foreach ($name in @('Config','Keys','Logs')) {
+        $path=Join-Path $Layout.root $name
+        if (-not ((Get-ClcPathAttributes $path) -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        try { $persistent=[Clc.Deployment.NativeStorage]::PhysicalPath($path) }
+        catch { Stop-ClcError Clc.UnsafePath "Could not resolve redirected persistent storage '$path'. Verify that it is separate from Application and Deployment." }
+        foreach ($managed in @($Layout.application,$Layout.deployment)) {
+            $physical=Get-ClcIisPhysicalRoot $managed
+            if ((Test-ClcPathAncestry $persistent $physical) -or (Test-ClcPathAncestry $physical $persistent)) {
+                Stop-ClcError Clc.UnsafePath "Persistent storage '$path' overlaps managed content at '$managed'."
+            }
+        }
+    }
+}
+
 function Read-ClcTarget {
     param($Layout,[string] $ApplicationId,[string] $TargetId)
     if (-not (Test-ClcStorageEntry $Layout.root)) {
@@ -97,7 +113,9 @@ function Open-ClcHostContext {
     Assert-ClcId $TargetId
     $layout=Get-ClcHostLayout $ApplicationId
     $target=Read-ClcTarget $layout $ApplicationId $TargetId
-    foreach ($name in $script:ClcHostDirectories) { Assert-ClcStoragePath (Join-Path $layout.root $name) -Directory }
+    Assert-ClcStoragePath $layout.application -Directory
+    Assert-ClcStoragePath $layout.deployment -Directory
+    Assert-ClcPersistentIsolation $layout
     $state=Read-ClcLocalRecord $layout.state state
     if ($state.applicationId -cne $ApplicationId -or $state.targetId -cne $TargetId) { Stop-ClcError Clc.TargetMismatch 'Local host and state records name different targets.' }
     $manager=Open-ClcIis

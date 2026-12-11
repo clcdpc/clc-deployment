@@ -82,7 +82,8 @@ function Write-ClcLocalBytes {
         $stream=[IO.File]::Open($temporary,'CreateNew','Write','None')
         try { $stream.Write($Bytes); $stream.Flush($true) }
         finally { $stream.Dispose() }
-        [IO.File]::Move($temporary,$Path,[bool]$Replace)
+        if ($Replace) { [IO.File]::Replace($temporary,$Path,[NullString]::Value) }
+        else { [IO.File]::Move($temporary,$Path) }
     } catch {
         Stop-ClcError Clc.RecordWriteFailed ("Could not publish '$Path' (0x{0:X8}). Check directory write access, disk space and open file handles." -f $_.Exception.GetBaseException().HResult)
     } finally {

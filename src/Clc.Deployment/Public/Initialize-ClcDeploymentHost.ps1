@@ -75,7 +75,8 @@ function Initialize-ClcDeploymentHost {
             Assert-ClcIisOwnership $manager $existing $resources
             Assert-ClcIisPhysicalIsolation $manager $existing
             if ($resources.site.Id -ne $existing.siteId) { Stop-ClcError Clc.IisConflict 'The existing IIS site ID differs from the recorded initialization.' }
-            foreach ($name in $script:ClcHostDirectories) { Assert-ClcStoragePath (Join-Path $layout.root $name) -Directory }
+            Assert-ClcStoragePath $layout.application -Directory
+            Assert-ClcPersistentIsolation $layout
             $state=Read-ClcLocalRecord $layout.state state
             if ($state.applicationId -cne $ApplicationId -or $state.targetId -cne $TargetId) { Stop-ClcError Clc.InvalidState }
             $result.status='AlreadyInitialized'
@@ -97,9 +98,8 @@ function Initialize-ClcDeploymentHost {
                 (Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne (Resolve-ClcRuntimeSid $ExpectedRuntimeAccount)) {
                 Stop-ClcError Clc.RuntimeIdentity 'Verify the existing dedicated x64 pool, one-worker configuration and expected SpecificUser account.'
             }
-            foreach ($name in $script:ClcHostDirectories | Where-Object { $_ -cne 'Deployment' }) {
-                Assert-ClcStoragePath (Join-Path $layout.root $name) -Directory
-            }
+            Assert-ClcStoragePath $layout.application -Directory
+            Assert-ClcPersistentIsolation $layout
             $deploymentExists=Test-ClcStorageEntry $layout.deployment
             if ($deploymentExists) {
                 Assert-ClcStoragePath $layout.deployment -Directory

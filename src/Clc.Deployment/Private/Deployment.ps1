@@ -12,6 +12,7 @@ function Test-ClcIisStopped {
 function Assert-ClcReplacementSafe {
     param($Context)
     Assert-ClcStoragePath $Context.layout.application -Directory
+    Assert-ClcPersistentIsolation $Context.layout
     $manager=Open-ClcIis
     try {
         $resources=Get-ClcIisResources $manager $Context.target

@@ -292,7 +292,7 @@ Add-Category 'Restrict actors' '1-restrict-github-actions' "$repoUrl/settings/ac
     Observation -Manual 'Read-only APIs do not reliably expose this repository-wide policy. Review Restrict actors in GitHub; do not create a second application allowlist.'
 }
 
-Add-Category 'Workflow trigger' '6-configure-the-release-workflow' "$repoUrl/tree/$IntegrationBranch/.github/workflows" 'Repository > Code > .github/workflows > application release workflow' 'Version-tag push only; package then publication then deployment using needs; caller runs at the tag, including unmerged DEV commits.' {
+Add-Category 'Workflow trigger' '6-configure-the-release-workflow' "$repoUrl/tree/$IntegrationBranch/.github/workflows" 'Repository > Code > .github/workflows > application release workflow' 'Version-tag push only; qualify and package before calling the pinned publication and deployment workflow; caller runs at the tag, including unmerged DEV commits.' {
     Observation -Manual 'Review the tagged consumer workflow and immutable shared pins. No workflow_run or manual release trigger; ordinary build/test jobs use hosted runners. This diagnostic does not analyze workflow code.'
 }
 
