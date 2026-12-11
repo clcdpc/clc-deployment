@@ -157,9 +157,9 @@ function Assert-ClcIisOwnership {
 function Test-ClcIisPoolSettings {
     param($Pool)
     $enable32Bit=$Pool.Enable32BitAppOnWin64
-    return $Pool.ManagedRuntimeVersion -ceq '' -and $Pool.ManagedPipelineMode.ToString() -ceq 'Integrated' -and
+    return $Pool.ManagedPipelineMode.ToString() -ceq 'Integrated' -and
         $enable32Bit -is [bool] -and -not $enable32Bit -and $Pool.ProcessModel.MaxProcesses -eq 1 -and
-        $Pool.ProcessModel.LoadUserProfile -and $Pool.Recycling.DisallowOverlappingRotation
+        $Pool.Recycling.DisallowOverlappingRotation
 }
 
 function Get-ClcIisLogonSettings {
@@ -458,11 +458,33 @@ function Wait-ClcIisState {
 }
 
 function Get-ClcMachineEnvironment {
-    return [Environment]::GetEnvironmentVariables('Machine')
+    param([ValidateSet('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')][string] $Name)
+    $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment',$false)
+    if ($null -eq $key) { throw 'Could not open the machine environment key.' }
+    try {
+        $value=$key.GetValue($Name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($value -is [string]) { return $value }
+        if ($null -eq $value) {
+            # GetValue can return its default for an unreadable value. Confirm absence by name.
+            try { $null=$key.GetValueKind($Name) }
+            catch [IO.IOException] {
+                if ($_.Exception.GetBaseException().HResult -eq 2) { return } # ERROR_FILE_NOT_FOUND
+                throw
+            }
+        }
+        throw 'Could not observe a string value for the machine environment selector.'
+    } finally { $key.Dispose() }
+}
+
+function Test-ClcAncmApplicationArguments {
+    param([string] $ProcessPath,[string] $Arguments)
+    if ([string]::IsNullOrWhiteSpace($Arguments)) { return $false }
+    # shortcut: recognize the usual dotnet DLL operand, defer other launch forms to startup.
+    return $ProcessPath -ine 'dotnet' -or $Arguments.Trim() -notmatch '\A\.[\\/][^\s%"'']+\.dll\z'
 }
 
 function Assert-ClcAncmAttributeLocks {
-    param($Manager,$Site,[string] $ApplicationRoot)
+    param($Manager,$Site,[string] $ApplicationRoot,[switch] $ObserveInheritedEnvironment)
     $path=Join-Path $ApplicationRoot 'web.config'
     if (-not (Test-ClcStorageEntry $path)) { return }
     $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Site.Name)
@@ -470,12 +492,14 @@ function Assert-ClcAncmAttributeLocks {
     $split=[StringSplitOptions]'RemoveEmptyEntries, TrimEntries'
     $locks=([string]$ancm.GetMetadata('lockAttributes')).Split([char]',',$split)
     $exceptions=([string]$ancm.GetMetadata('lockAllAttributesExcept')).Split([char]',',$split)
-    if (-not $sectionLocked -and -not $locks.Count -and -not $exceptions.Count) { return }
-    $lockedAttributes=@(foreach ($attribute in $ancm.Schema.AttributeSchemas) {
-        if ($locks -contains '*' -or $locks -icontains $attribute.Name -or
-            ($exceptions.Count -and $exceptions -inotcontains $attribute.Name)) { $attribute.Name }
+    $lockedAttributes=@(if ($locks.Count -or $exceptions.Count) {
+        foreach ($attribute in $ancm.Schema.AttributeSchemas) {
+            if ($locks -contains '*' -or $locks -icontains $attribute.Name -or
+                ($exceptions.Count -and $exceptions -inotcontains $attribute.Name)) { $attribute.Name }
+        }
     })
-    if (-not $sectionLocked -and -not $lockedAttributes.Count) { return }
+    $verifyLocks=$sectionLocked -or $lockedAttributes.Count -gt 0
+    if (-not $verifyLocks -and -not $ObserveInheritedEnvironment) { return }
 
     # Read only the protected release file. IIS must not load the staged configuration.
     $handles=[Collections.Generic.List[IDisposable]]::new()
@@ -490,19 +514,31 @@ function Assert-ClcAncmAttributeLocks {
         $settings.MaxCharactersInDocument=$script:ClcLimits.File
         $reader=[Xml.XmlReader]::Create($stream,$settings)
         try {
+            # shortcut: observe inheritance for ordinary inline ANCM or an omitted section, defer other shapes to startup.
+            $inheritsEnvironment=[bool]$ObserveInheritedEnvironment
+            $currentLocation=$false
+            $rootAncmDepth=-1
+            $environmentCollectionDepth=-1
+            $inlineSections=0
+            $processPath=$null
+            $arguments=$null
             # IIS reads the section directly under configuration or inside a location.
             $elements=[string[]]::new(4)
             while ($reader.Read()) {
                 Assert-ClcDeadline $clock 30
+                if ($reader.NodeType -ne 'Element') { continue }
                 $depth=$reader.Depth
-                if ($reader.NodeType -ne 'Element' -or $depth -gt 3) { continue }
-                $elements[$depth]=$reader.Name
-                if ($reader.Name -ceq 'aspNetCore' -and $depth -ge 2 -and $elements[0] -ceq 'configuration' -and
-                    $elements[$depth-1] -ceq 'system.webServer' -and ($depth -eq 2 -or $elements[1] -ceq 'location')) {
+                if ($depth -eq 1) {
+                    $currentLocation=$reader.LocalName -ceq 'location' -and $reader.GetAttribute('path') -cin @($null, '', '.')
+                }
+                if ($depth -le 3) { $elements[$depth]=$reader.Name }
+                $ancmSection=$depth -in 2,3 -and $reader.LocalName -ceq 'aspNetCore' -and $elements[0] -ceq 'configuration' -and
+                    $elements[$depth-1] -ceq 'system.webServer' -and ($depth -eq 2 -or $elements[1] -ceq 'location')
+                if ($ancmSection -and $reader.Name -ceq 'aspNetCore') {
                     if ($sectionLocked) {
                         Stop-ClcError Clc.IisSettings 'IIS locks the entire ANCM section for this site. Remove the aspNetCore declaration from the release web.config to inherit the IIS settings.'
                     }
-                    if ($null -ne $reader.GetAttribute('configSource')) {
+                    if ($verifyLocks -and $null -ne $reader.GetAttribute('configSource')) {
                         Stop-ClcError Clc.IisSettings 'The release must declare its ANCM configuration inline in web.config when the site locks ANCM attributes. Remove configSource before publishing.'
                     }
                     foreach ($name in $lockedAttributes) {
@@ -511,55 +547,99 @@ function Assert-ClcAncmAttributeLocks {
                         }
                     }
                 }
+
+                if (-not $inheritsEnvironment) { continue }
+                if ($depth -le $rootAncmDepth) { $rootAncmDepth=-1 }
+                if ($depth -le $environmentCollectionDepth) { $environmentCollectionDepth=-1 }
+                if ($ancmSection -and ($depth -eq 2 -or $currentLocation)) { $rootAncmDepth=$depth }
+                $rootWebServer=$reader.LocalName -ceq 'system.webServer' -and ($depth -eq 1 -or ($depth -eq 2 -and $currentLocation))
+                if ($rootAncmDepth -lt 0 -and $depth -ne 0 -and -not $rootWebServer -and
+                    -not ($depth -eq 1 -and $currentLocation)) { continue }
+
+                if ($reader.NamespaceURI -or $null -ne $reader.GetAttribute('configSource') -or
+                    $null -ne $reader.GetAttribute('configProtectionProvider')) {
+                    $inheritsEnvironment=$false
+                } elseif ($depth -eq $rootAncmDepth) {
+                    $inlineSections++
+                    $processPath=$reader.GetAttribute('processPath')
+                    $arguments=$reader.GetAttribute('arguments')
+                } elseif ($environmentCollectionDepth -ge 0) {
+                    $variableName=$reader.GetAttribute('name')
+                    $inheritsEnvironment=$depth -eq ($environmentCollectionDepth+1) -and $reader.LocalName -ceq 'environmentVariable' -and
+                        -not [string]::IsNullOrWhiteSpace($variableName) -and
+                        -not [string]::Equals($variableName,'ASPNETCORE_ENVIRONMENT',[StringComparison]::OrdinalIgnoreCase) -and
+                        -not [string]::Equals($variableName,'DOTNET_ENVIRONMENT',[StringComparison]::OrdinalIgnoreCase)
+                } elseif ($reader.LocalName -ieq 'environmentVariables') {
+                    $environmentCollectionDepth=$depth
+                }
             }
             Assert-ClcDeadline $clock 30
+            if ($inheritsEnvironment -and $inlineSections -le 1) {
+                $processPath=$processPath ?? $ancm['processPath']
+                $arguments=$arguments ?? $ancm['arguments']
+                if (-not (Test-ClcAncmApplicationArguments $processPath $arguments)) { return $ancm }
+            }
         } finally { $reader.Dispose() }
     } catch {
+        if (-not $verifyLocks) { return }
         if ($_.FullyQualifiedErrorId -like 'Clc.*') { throw }
         Stop-ClcError Clc.IisSettings 'Could not inspect the release web.config for site-managed ANCM attribute locks. Verify that it uses well-formed XML without a document type.'
     } finally { foreach ($handle in $handles) { $handle.Dispose() } }
 }
 
-function Test-ClcIisEnvironment {
-    param($Manager,$Resources,[string] $Environment,[switch] $SkipApplicationConfiguration,[switch] $AllowUnset,
-        [switch] $InspectSiteConfiguration)
-    $seen=0
-    $values=[Collections.Generic.List[object]]::new()
-    $machine=Get-ClcMachineEnvironment
-    foreach ($key in $machine.Keys) {
-        if ($key -imatch '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)') { $values.Add(@{name=$key;value=$machine[$key]}) }
+function Get-ClcIisAncmConfiguration {
+    param($Manager,$Site,[switch] $SkipApplicationConfiguration)
+    if ($SkipApplicationConfiguration) { return }
+    $webConfig=Join-Path $Site.Applications['/'].VirtualDirectories['/'].PhysicalPath 'web.config'
+    if (-not (Test-ClcStorageEntry $webConfig)) { return }
+    Assert-ClcStoragePath $webConfig
+    $ancm=$Manager.GetWebConfiguration($Site.Name).GetSection('system.webServer/aspNetCore')
+    if ([string]$ancm['hostingModel'] -ine 'inprocess') {
+        Stop-ClcError Clc.IisSettings "Configure in-process ASP.NET Core Module hosting for IIS site '$($Site.Name)'. Check the effective hostingModel in IIS and web.config."
     }
-    $pools=@($Resources.pool)
-    if ($Manager.PSObject.Properties['ApplicationPoolDefaults']) { $pools+=@($Manager.ApplicationPoolDefaults) }
-    foreach ($pool in $pools) {
-        foreach ($element in $pool.GetCollection('environmentVariables')) {
-            $values.Add(@{name=$element['name'];value=$element['value']})
+    # Startup arguments can select the environment independently of the worker variables.
+    if (Test-ClcAncmApplicationArguments $ancm['processPath'] $ancm['arguments']) { return }
+    return $ancm
+}
+
+function Get-ClcIisEnvironmentMismatch {
+    param($Manager,$Resources,$Ancm,[string] $Environment)
+    if ($null -eq $Ancm) { return }
+    $poolVariables=$Resources.pool.GetCollection('environmentVariables')
+    $defaults=$Manager.ApplicationPoolDefaults.GetCollection('environmentVariables')
+    $ancmVariables=$Ancm.GetCollection('environmentVariables')
+    $selectors=@(foreach ($name in 'ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT') {
+        $scope="IIS application pool '$($Resources.pool.Name)'"
+        $entry=$poolVariables | Where-Object { [string]::Equals($_['name'],$name,[StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+        if ($null -eq $entry) {
+            $entry=$defaults | Where-Object { [string]::Equals($_['name'],$name,[StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+            # IIS exposes defaults separately. A local collection could remove the missing default.
+            if ($null -ne $entry -and $poolVariables.IsLocallyStored) { return }
+            $scope='IIS application pool defaults'
         }
-    }
-    # Observe effective application-level selectors only once a web.config exists.
-    $root=$Resources.site.Applications['/'].VirtualDirectories['/'].PhysicalPath
-    $webConfig=Join-Path $root 'web.config'
-    $ancm=$null
-    if (-not $SkipApplicationConfiguration -and (Test-ClcStorageEntry $webConfig)) {
-        Assert-ClcStoragePath $webConfig
-        $ancm=$Manager.GetWebConfiguration($Resources.site.Name).GetSection('system.webServer/aspNetCore')
-        if ($ancm['hostingModel'].ToString() -ine 'inprocess') { return $false }
-    } elseif ($InspectSiteConfiguration) {
-        # Recovery can skip the failed application's web.config while still checking trusted site policy.
-        $ancm=$Manager.GetApplicationHostConfiguration().GetSection('system.webServer/aspNetCore',$Resources.site.Name)
-    }
-    if ($null -ne $ancm) {
-        foreach ($element in $ancm.GetCollection('environmentVariables')) {
-            $values.Add(@{name=$element['name'];value=$element['value']})
+        if ($null -ne $entry) {
+            @{name=$name;value=[string]$entry['value'];scope=$scope}
+        } else {
+            try { $value=Get-ClcMachineEnvironment $name }
+            catch { return }
+            if ($null -ne $value) { @{name=$name;value=$value;scope='the machine environment'} }
         }
+        foreach ($entry in $ancmVariables) {
+            if ([string]::Equals($entry['name'],$name,[StringComparison]::OrdinalIgnoreCase)) {
+                @{name=$name;value=[string]$entry['value'];scope="the effective ANCM configuration for IIS site '$($Resources.site.Name)'"}
+            }
+        }
+    })
+    if (-not $selectors.Count) {
+        if ($Environment -cne 'Production') {
+            return "Expected ASP.NET Core environment '$Environment'. Without ASPNETCORE_ENVIRONMENT or DOTNET_ENVIRONMENT, ASP.NET Core normally defaults to 'Production'. Configure a selector for '$Environment'."
+        }
+        return
     }
-    foreach ($entry in $values) {
-        # CLI-only settings and the legacy multilevel lookup switch do not select the .NET 10 IIS runtime.
-        if ($entry.name -iin @('DOTNET_NOLOGO','DOTNET_SKIP_FIRST_TIME_EXPERIENCE','DOTNET_MULTILEVEL_LOOKUP')) { continue }
-        if ($entry.name -iin @('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')) {
-            $seen++
-            if ($entry.value -cne $Environment) { return $false }
-        } elseif ($entry.name -imatch '^(DOTNET_|ASPNETCORE_|COMPlus_|CORECLR_)') { return $false }
-    }
-    return $seen -gt 0 -or $AllowUnset -or $Environment -ceq 'Production'
+    # Hosting APIs can prioritize the two selectors differently, and ANCM can prefer existing worker values.
+    $observed=$selectors[0]
+    if ([string]::Equals($observed.value,$Environment,[StringComparison]::Ordinal) -or -not $observed.value -or $observed.value -match '%[^%]+%' -or
+        @($selectors | Where-Object { -not [string]::Equals($_.value,$observed.value,[StringComparison]::Ordinal) }).Count) { return }
+    $value=if ($observed.value -cmatch '\A(?:Production|Staging|Development)\z') { "'$($observed.value)'" } else { 'an unexpected value' }
+    return "Expected ASP.NET Core environment '$Environment'. $($observed.name) in $($observed.scope) specifies $value. Configure the selector for '$Environment'."
 }

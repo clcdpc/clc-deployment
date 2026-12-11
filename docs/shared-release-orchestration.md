@@ -30,11 +30,11 @@ Select Preview, Initialize or Validate. Preview and Initialize take application 
 
 ### SSRS Web adoption
 
-Once `v0.1.0-beta.17` is officially available, update the three reusable release workflow pins, the commissioning checkout and `orchestration.sharedRevision` together to its exact released commit. Use the exact released `Clc.Deployment.AspNetCore` version `0.1.0-beta.17` and regenerate the affected dependency locks with the release build's SDK and restore properties.
+After `v0.1.0-beta.18` is published and approved for adoption, update the three reusable release workflow pins, the commissioning checkout and `orchestration.sharedRevision` together to its exact released commit. Use the exact released `Clc.Deployment.AspNetCore` version `0.1.0-beta.18` and regenerate the affected dependency locks with the release build's SDK and restore properties.
 
 Update consumer compatibility assertions, tests and operational documentation for the new pin and the deployment-token preflight checks. Retain target variable isolation, local credential management, protected `master` admission, deployment history and the shared per-target queue. [Commissioning example](examples/shared-host-commissioning.yml)
 
-After adoption, run read-only **Validate** from protected `master` for `ssrs-web-dev` on the existing initialized DEVWEB host. Keep its IIS site and pool, namespace, ACLs and owners, deployment records, external configuration, keys and logs in place. Check the reported identity and deployment access. After `ReadyForFirstDeployment` and deployment authorization, use the first managed deployment and application acceptance to verify the actual worker. DEVWEB validation and consumer acceptance with beta.17 are **NOT RUN**. [Existing managed hosts](setup-guide.md#existing-managed-hosts)
+After adoption, run read-only **Validate** from protected `master` for `ssrs-web-dev` on the existing initialized DEVWEB host. Keep its IIS site and pool, namespace, ACLs and owners, deployment records, external configuration, keys and logs in place. Check the reported identity and deployment access and complete the existing HTTPS certificate prerequisites. After `ReadyForFirstDeployment` and deployment authorization, use the first managed deployment and application acceptance to verify the actual worker. DEVWEB validation and consumer acceptance with beta.18 are **NOT RUN**. [Existing managed hosts](setup-guide.md#existing-managed-hosts)
 
 Keep `devRuntimeEnvironment: "Production"` in `.clc/release.json`. Production routing already selects `Production`. Keep these commissioning defaults for subscriptions-enabled installations.
 

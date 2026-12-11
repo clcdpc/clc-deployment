@@ -20,11 +20,16 @@ function Assert-ClcEffectContext {
             (Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne $Context.runtimeSid -or
             $logonSettings.logonType -ne $Context.logonSettings.logonType -or
             $logonSettings.manualGroupMembership -ne $Context.logonSettings.manualGroupMembership -or
-            $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature -or
-            -not (Test-ClcIisEnvironment $manager $resources $Context.environment -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig -InspectSiteConfiguration)) {
-            Stop-ClcError Clc.IisSettings 'The site, pool identity or logon settings, HTTPS bindings, or runtime environment changed during deployment or recovery.'
+            $bindings.findings.Count -gt 0 -or $bindings.signature -cne $Context.bindings.signature) {
+            Stop-ClcError Clc.IisSettings 'The site, pool identity or logon settings, or HTTPS bindings changed during deployment or recovery.'
         }
-        if ($ProposedApplicationRoot) { Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot }
+        # Check live hosting even when the environment observation uses the proposed release.
+        $ancm=Get-ClcIisAncmConfiguration $manager $resources.site -SkipApplicationConfiguration:$Context.ignoreLiveWebConfig
+        if ($ProposedApplicationRoot) {
+            $ancm=Assert-ClcAncmAttributeLocks $manager $resources.site $ProposedApplicationRoot -ObserveInheritedEnvironment
+        }
+        $mismatch=Get-ClcIisEnvironmentMismatch $manager $resources $ancm $Context.environment
+        if ($mismatch) { Stop-ClcError Clc.IisSettings $mismatch }
     } finally { $manager.Dispose() }
     foreach ($name in $script:ClcHostDirectories) {
         Assert-ClcStoragePath (Join-Path $Context.layout.root $name) -Directory

@@ -82,7 +82,8 @@ namespace Clc.Test {
             foreach ($name in 'processPath','arguments','hostingModel','stdoutLogEnabled','startupTimeLimit','shutdownTimeLimit') { @{Name=$name} }
         )}}
         $ancm | Add-Member ScriptMethod GetMetadata { param($Name) $this[$Name] }
-        $manager=[pscustomobject]@{Sites=@($site);WorkerProcesses=@();locations=@()}
+        $defaults=[pscustomobject]@{} | Add-Member ScriptMethod GetCollection { @() } -PassThru
+        $manager=[pscustomobject]@{Sites=@($site);WorkerProcesses=@();locations=@();ApplicationPoolDefaults=$defaults}
         $manager | Add-Member ScriptMethod GetApplicationHostConfiguration { $this }
         $manager | Add-Member ScriptMethod GetLocationPaths { $this.locations }
         $manager | Add-Member ScriptMethod GetSection { $global:ClcTestLifecycle.ancm }
@@ -136,11 +137,14 @@ namespace Clc.Test {
         }
         Mock Test-ClcBindingCertificate -ModuleName Clc.Deployment { $true }
         Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment { [ipaddress]::Loopback }
-        Mock Test-ClcIisEnvironment -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['inspectIisEnvironment'] } {
+        Mock Get-ClcIisAncmConfiguration -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['inspectIisEnvironment'] } {
             $fixture=$global:ClcTestLifecycle
             $webConfig=Join-Path $fixture.layout.application 'web.config'
-            if ($fixture.unusableWebConfig -and -not $SkipApplicationConfiguration -and [IO.File]::Exists($webConfig)) { return $false }
-            return $fixture.environment
+            if ($fixture.unusableWebConfig -and -not $SkipApplicationConfiguration -and [IO.File]::Exists($webConfig)) { Stop-ClcError Clc.IisSettings }
+            return $fixture.ancm
+        }
+        Mock Get-ClcIisEnvironmentMismatch -ModuleName Clc.Deployment -ParameterFilter { -not $global:ClcTestLifecycle['inspectIisEnvironment'] } {
+            if (-not $global:ClcTestLifecycle.environment) { 'Synthetic IIS environment mismatch.' }
         }
         Mock Get-ClcEffectiveAccess -ModuleName Clc.Deployment -ParameterFilter { $Sid -cne $global:ClcTestLifecycle.callerSid } {
             throw 'The synthetic runtime SID cannot initialize an authorization context.'
@@ -189,6 +193,41 @@ namespace Clc.Test {
             @{Protocol='https';Host=$hostname;BindingInformation="*:443:$hostname";EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,443);
                 SslFlags=1;CertificateHash=[byte[]](1,2,3);CertificateStoreName='My'}
         })
+    }
+
+    function Set-LifecycleEnvironmentMocks($Fixture) {
+        $Fixture.inspectIisEnvironment=$true
+        $Fixture.machineEnvironment=@{}
+        Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { $global:ClcTestLifecycle.machineEnvironment[$Name] }
+        $Fixture.pool | Add-Member ScriptMethod GetCollection { @() }
+        $Fixture.ancm | Add-Member ScriptMethod GetCollection { @() }
+        $Fixture.manager | Add-Member ScriptMethod GetWebConfiguration {
+            $f=$global:ClcTestLifecycle
+            $webConfig=[xml][IO.File]::ReadAllText((Join-Path $f.layout.application 'web.config'))
+            $node=$webConfig.SelectSingleNode('/configuration/location/system.webServer/aspNetCore')
+            $section=$f.ancm
+            if ($null -ne $node) {
+                if ($node.GetAttribute('processPath') -ceq 'unusable') { throw 'IIS cannot load the failed release configuration.' }
+                $section=$f.ancm.Clone()
+                foreach ($name in 'hostingModel','processPath','arguments') {
+                    if ($node.HasAttribute($name)) { $section[$name]=$node.GetAttribute($name) }
+                }
+                $section.variables=@(foreach ($entry in $node.SelectNodes('environmentVariables/environmentVariable')) {
+                    @{name=$entry.GetAttribute('name');value=$entry.GetAttribute('value')}
+                })
+                $section | Add-Member ScriptMethod GetCollection { $this.variables } -Force
+            }
+            [pscustomobject]@{section=$section} | Add-Member ScriptMethod GetSection { $this.section } -PassThru
+        }
+    }
+
+    function Get-LifecycleStagingWebConfig {
+        $selector='<environmentVariables><environmentVariable name="ASPNETCORE_ENVIRONMENT" value="Staging" /></environmentVariables>'
+        (Get-TestWebConfig).Replace('hostingModel="inprocess" />',('hostingModel="inprocess">'+$selector+'</aspNetCore>'))
+    }
+
+    function Get-LifecycleStagingArgumentWebConfig {
+        (Get-TestWebConfig).Replace('arguments=".\Probe.dll"','arguments=".\Probe.dll --environment Staging"')
     }
 
     function Initialize-TestTarget {
@@ -894,7 +933,9 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
 
     It 'rejects invalid host settings for <Case>' -ForEach @(
         @{Case='Account';Code='Clc.RuntimeIdentity'},@{Case='ManualGroupMembership';Code='Clc.RuntimeIdentity'},@{Case='LogonType';Code='Clc.RuntimeIdentity'},
-        @{Case='TLS';Code='Clc.HttpsBinding'},@{Case='Environment';Code='Clc.IisEnvironment'},@{Case='Path';Code='Clc.TargetMismatch'}
+        @{Case='TLS';Code='Clc.HttpsBinding'},@{Case='Environment';Code='Clc.IisEnvironment'},@{Case='Path';Code='Clc.TargetMismatch'},
+        @{Case='x86';Code='Clc.IisSettings'},@{Case='Classic pipeline';Code='Clc.IisSettings'},
+        @{Case='Web garden';Code='Clc.IisSettings'},@{Case='Overlapping recycling';Code='Clc.IisSettings'}
     ) {
         Initialize-TestTarget $fixture
         switch ($Case) {
@@ -904,6 +945,10 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
             TLS { $fixture.site.Bindings[1].SslFlags=2 }
             Environment { $fixture.environment=$false }
             Path { $fixture.layout.application=Join-Path $fixture.layout.root 'WrongApplication' }
+            x86 { $fixture.pool.Enable32BitAppOnWin64=$true }
+            'Classic pipeline' { $fixture.pool.ManagedPipelineMode='Classic' }
+            'Web garden' { $fixture.pool.ProcessModel.MaxProcesses=2 }
+            'Overlapping recycling' { $fixture.pool.Recycling.DisallowOverlappingRotation=$false }
         }
         $result=Test-ClcDeploymentHost @identity
         $result.ready | Should -BeFalse
@@ -941,6 +986,19 @@ Describe 'Host initialization and validation with synthetic IIS observations' {
         $fixture.pool.ProcessModel.LogonType=1 # IIS schema value for LogonService
         { Invoke-TestPrivate Assert-ClcEffectContext @($context) } | Should -Throw -ErrorId 'Clc.IisSettings*'
         (Test-ClcDeploymentHost @identity).ready | Should -BeTrue
+    }
+
+    It 'preserves administrator-selected CLR and profile settings through validation and deployment' {
+        Initialize-TestTarget $fixture
+        $fixture.pool.ManagedRuntimeVersion='v4.0'
+        $fixture.pool.ProcessModel.LoadUserProfile=$false
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForFirstDeployment'
+        (Initialize-ClcDeploymentHost -Operation Initialize @initialize).status | Should -BeExactly 'AlreadyInitialized'
+        $deploy=New-LifecycleRelease $fixture 1
+        (Invoke-ClcIisDeployment @deploy).status | Should -BeExactly 'Deployed'
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForDeployment'
+        $fixture.pool.ManagedRuntimeVersion | Should -BeExactly 'v4.0'
+        $fixture.pool.ProcessModel.LoadUserProfile | Should -BeFalse
     }
     It 'keeps built-in pool identities out of deployment admission' {
         Initialize-TestTarget $fixture
@@ -1012,6 +1070,9 @@ Describe 'Deployment admission by release tag and runtime' {
 }
 
 Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
+    BeforeAll {
+        $childLocation='<location path="assets"><system.webServer><httpProtocol><customHeaders><add name="X-Fixture" value="assets" /></customHeaders></httpProtocol></system.webServer></location>'
+    }
     BeforeEach {
         $fixture=New-LifecycleFixture
         Set-LifecycleMocks
@@ -1019,6 +1080,134 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         $identity=$fixture.identity
     }
     AfterEach { Remove-TestWorkspace $fixture.parent }
+
+    It 'validates an empty Staging host and deploys an application selector with <HostEnvironment>' -Tag EnvironmentTiming -ForEach @(
+        @{HostEnvironment='no host selector';Selector=$null},@{HostEnvironment='an overrideable machine selector';Selector='Production'}
+    ) {
+        Set-LifecycleEnvironmentMocks $fixture
+        $fixture.machineEnvironment['ASPNETCORE_ENVIRONMENT']=$Selector
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForFirstDeployment'
+
+        $webConfig=Get-LifecycleStagingWebConfig
+        $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
+        $installed=Invoke-ClcIisDeployment @first
+        $installed.status | Should -BeExactly 'Deployed'
+        $installed.readiness.verified | Should -Be 1
+        (Get-LifecycleState $fixture).current.environment | Should -BeExactly 'Staging'
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForDeployment'
+        $upgrade=New-LifecycleRelease $fixture 2 -WebConfig $webConfig
+        (Invoke-ClcIisDeployment @upgrade).status | Should -BeExactly 'Deployed'
+    }
+
+    It 'deploys a first Staging release with <ArgumentScope> startup arguments' -Tag EnvironmentTiming -ForEach @(
+        @{ArgumentScope='application'},@{ArgumentScope='inherited locked site'}
+    ) {
+        Set-LifecycleEnvironmentMocks $fixture
+        $webConfig=Get-LifecycleStagingArgumentWebConfig
+        if ($ArgumentScope -ceq 'inherited locked site') {
+            $fixture.ancm.OverrideModeEffective='Deny'
+            $fixture.ancm['processPath']='dotnet'
+            $fixture.ancm['arguments']='.\Probe.dll --environment Staging'
+            $fixture.machineEnvironment['ASPNETCORE_ENVIRONMENT']='Production'
+            $webConfig=(Get-TestWebConfig) -creplace '<aspNetCore [^>]+ />',''
+        }
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForFirstDeployment'
+        $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
+        $installed=Invoke-ClcIisDeployment @first
+        $installed.status | Should -BeExactly 'Deployed'
+        $installed.readiness.verified | Should -Be 1
+        (Get-LifecycleState $fixture).current.environment | Should -BeExactly 'Staging'
+        (Test-LifecycleReadOnlyValidation $fixture).status | Should -BeExactly 'ReadyForDeployment'
+    }
+
+    It 'keeps the running release for a clear staged environment mismatch with <Configuration>' -Tag EnvironmentTiming -ForEach @(
+        @{Configuration='installed application startup arguments'},
+        @{Configuration='installed site startup arguments'},
+        @{Configuration='an omitted unlocked ANCM section'},
+        @{Configuration='a location without a path'},
+        @{Configuration='a location with an empty path'},
+        @{Configuration='an unrelated child URL location'}
+    ) {
+        Set-LifecycleEnvironmentMocks $fixture
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Production'
+        $webConfig=Get-LifecycleStagingArgumentWebConfig
+        $candidateWebConfig=Get-TestWebConfig
+        switch ($Configuration) {
+            'installed site startup arguments' {
+                $fixture.ancm['processPath']='dotnet'
+                $fixture.ancm['arguments']='.\Probe.dll --environment Staging'
+                $webConfig=$candidateWebConfig.Replace(' arguments=".\Probe.dll"','')
+            }
+            'an omitted unlocked ANCM section' {
+                $fixture.ancm['processPath']='dotnet'
+                $fixture.ancm['arguments']='.\Probe.dll'
+                $candidateWebConfig=$candidateWebConfig -creplace '<aspNetCore [^>]+ />',''
+            }
+            'a location without a path' {
+                $candidateWebConfig=$candidateWebConfig.Replace(' path="."','')
+            }
+            'a location with an empty path' {
+                $candidateWebConfig=$candidateWebConfig.Replace(' path="."',' path=""')
+            }
+            'an unrelated child URL location' {
+                $candidateWebConfig=$candidateWebConfig.Replace('</configuration>',"$childLocation</configuration>")
+            }
+        }
+        $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
+        $installed=Invoke-ClcIisDeployment @first
+        $installed.status | Should -BeExactly 'Deployed'
+        $installed.readiness.verified | Should -Be 1
+        $prior=Get-TestTreeHashes $fixture.layout.application
+        $fixture.operations.Clear()
+
+        $upgrade=New-LifecycleRelease $fixture 2 -WebConfig $candidateWebConfig
+        { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*DOTNET_ENVIRONMENT*machine environment*specifies 'Production'*"
+
+        $fixture.operations | Should -BeNullOrEmpty
+        $fixture.site.State | Should -BeExactly 'Started'
+        $fixture.pool.State | Should -BeExactly 'Started'
+        $fixture.manager.WorkerProcesses.Count | Should -Be 1
+        $fixture.site.ServerAutoStart | Should -BeTrue
+        $fixture.pool.AutoStart | Should -BeTrue
+        (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $prior
+        (Get-LifecycleState $fixture).current.release.attemptId | Should -BeExactly $installed.attemptId
+        $failed=Get-UnresolvedAttempt $fixture
+        $journal=Invoke-TestPrivate Read-ClcLocalRecord @((Join-Path $failed.root 'attempt.json'),'attempt')
+        $journal.release.tag | Should -BeExactly $upgrade.ReleaseTag
+        $journal.phase | Should -BeExactly 'Preparing'
+        $journal.errorCode | Should -BeExactly 'Clc.IisSettings'
+    }
+
+    It 'keeps other read-only findings and enforces the hosting model before activation' -Tag EnvironmentTiming {
+        Set-LifecycleEnvironmentMocks $fixture
+        $webConfig=Get-LifecycleStagingWebConfig
+        $first=New-LifecycleRelease $fixture 1 -WebConfig ($webConfig.Replace(' hostingModel="inprocess"',''))
+        $installed=Invoke-ClcIisDeployment @first
+        $installed.status | Should -BeExactly 'Deployed'
+
+        $config=[IO.File]::ReadAllBytes($fixture.layout.config)
+        [IO.File]::Delete($fixture.layout.config)
+        $fixture.ancm.hostingModel='outofprocess'
+        $validation=Test-LifecycleReadOnlyValidation $fixture
+        $validation.ready | Should -BeFalse
+        $validation.status | Should -BeExactly 'InvalidConfiguration'
+        @($validation.findings.code) | Should -Be @('Clc.ConfigurationMissing','Clc.IisSettings')
+        $validation.siteState | Should -BeExactly 'Started'
+        $validation.poolState | Should -BeExactly 'Started'
+        $validation.workerCount | Should -Be 1
+        $validation.configuredBindings | Should -Be 2
+        $validation.validBindings | Should -Be 2
+
+        [IO.File]::WriteAllBytes($fixture.layout.config,$config)
+        $upgrade=New-LifecycleRelease $fixture 2 -WebConfig ($webConfig.Replace('hostingModel="inprocess"','hostingModel="outofprocess"'))
+        { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.IisSettings*'
+        (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+        $fixture.ancm.hostingModel='inprocess'
+        $fixture.operations.Clear()
+        { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*in-process ASP.NET Core Module hosting*'
+        $fixture.operations | Should -Not -Contain 'StartPool'
+        (Get-LifecycleState $fixture).current.release.attemptId | Should -BeExactly $installed.attemptId
+    }
 
     It 'blocks Validate, deploy and recovery while a reader denies IIS write sharing' -Tag IisConfigSharing {
         $config=New-LifecycleIisConfig $fixture
@@ -2946,19 +3135,166 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         [IO.File]::ReadAllText((Join-Path $fixture.layout.logs 'example.log')) | Should -BeExactly 'persistent-log'
     }
 
-    It 'retains unsuccessful endpoint outcomes and fails when the readiness deadline expires' {
+    It 'retains wrong-environment readiness outcomes and restores an empty first installation' -Tag EnvironmentTiming {
+        Set-LifecycleEnvironmentMocks $fixture
+        Mock Start-Sleep -ModuleName Clc.Deployment -ParameterFilter { $Milliseconds -eq 2000 } {}
         Mock Invoke-ClcReadinessRequests -ModuleName Clc.Deployment {
-            @{Accepted=$false;Status='Timeout'}
-            @{Accepted=$true;Status='';Bytes=[Text.Encoding]::UTF8.GetBytes('{}')}
+            # Let startup save the retry diagnostics, then fail commissioned readiness to exercise empty recovery.
+            if ($global:ClcTestLifecycle.site.ServerAutoStart -or $Round -gt 1) {
+                throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new('Synthetic readiness failure.'),'Clc.ReadinessFailed','InvalidData',$null)
+            }
+            $body=$global:ClcTestLifecycle.responses['v1-0-0-dev-1'].Clone()
+            if ($Round -eq 0) { @{Accepted=$false;Status='Timeout'} }
+            else { @{Accepted=$true;Status='';Bytes=[Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json))} }
+            $body.runtimeEnvironment='Production'
+            @{Accepted=$true;Status='';Bytes=[Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json))}
         }
-        $deploy=New-LifecycleRelease $fixture 1
+        $deploy=New-LifecycleRelease $fixture 1 -WebConfig (Get-LifecycleStagingArgumentWebConfig)
         { Invoke-ClcIisDeployment @deploy } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        Should -Invoke Invoke-ClcReadinessRequests -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter { $Round -eq 1 }
         $failed=Get-UnresolvedAttempt $fixture
         $report=Get-Content (Join-Path $failed.root 'deployment-readiness-startup.json') -Raw | ConvertFrom-Json
-        $report.counts.verified | Should -Be 0
+        $report.counts.verified | Should -Be 1
         $report.counts.failures.IdentityMismatch | Should -Be 1
-        $report.counts.failures.Timeout | Should -Be 1
+        $report.endpoints.'https://alias.invalid/health/ready' | Should -Be 'Verified'
         $report.endpoints.'https://probe.invalid/health/ready' | Should -Be 'IdentityMismatch'
+        $fixture.operations.Clear()
+        $restored=Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'wrong-environment'
+        $restored.status | Should -BeExactly 'RestoredEmpty'
+        $restored.workerCount | Should -Be 0
+        $restored.siteState | Should -BeExactly 'Stopped'
+        $restored.poolState | Should -BeExactly 'Stopped'
+        $restored.readiness | Should -BeNullOrEmpty
+        $fixture.operations | Should -Not -Contain 'StartPool'
+        (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+        @(Get-ChildItem -LiteralPath $fixture.layout.application -Force).Count | Should -Be 0
+    }
+
+    It 'blocks a clear mismatch on the verified intact prior release before recovery commits' -Tag EnvironmentTiming {
+        Set-LifecycleEnvironmentMocks $fixture
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
+        $first=New-LifecycleRelease $fixture 1
+        (Invoke-ClcIisDeployment @first).status | Should -BeExactly 'Deployed'
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Production'
+        $validation=Test-LifecycleReadOnlyValidation $fixture
+        $validation.ready | Should -BeFalse
+        $validation.findings[0].code | Should -BeExactly 'Clc.IisEnvironment'
+        $validation.findings[0].message | Should -BeLike "*DOTNET_ENVIRONMENT*machine environment*specifies 'Production'*"
+
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
+        Mock Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -ParameterFilter { $Attempt.phase -ceq 'Preparing' } {
+            throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new('Fixture rejected the candidate configuration.'),'Clc.ConfigurationInvalid','InvalidData',$null)
+        }
+        $upgrade=New-LifecycleRelease $fixture 2
+        { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ConfigurationInvalid*'
+        $failed=Get-UnresolvedAttempt $fixture
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Production'
+        $fixture.operations.Clear()
+        { Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'environment-drift' } |
+            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*DOTNET_ENVIRONMENT*machine environment*specifies 'Production'*"
+        [IO.File]::Exists((Join-Path $failed.root 'before-recovery.json')) | Should -BeFalse
+        $fixture.operations.Count | Should -Be 0
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
+        (Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'environment-corrected').status | Should -BeExactly 'RestoredPrevious'
+    }
+
+    It 'keeps file-changing recovery retryable with a mismatch and <Configuration>' -Tag EnvironmentTiming,RecoveryPreflight -ForEach @(
+        @{Configuration='an inline ANCM section';Locked=$false;AddUnrelatedVariable=$false},
+        @{Configuration='an inherited locked ANCM section';Locked=$true;AddUnrelatedVariable=$false},
+        @{Configuration='an unrelated inline variable';Locked=$false;AddUnrelatedVariable=$true},
+        @{Configuration='a backup that overrides site startup arguments';Locked=$false;AddUnrelatedVariable=$false},
+        @{Configuration='an omitted unlocked ANCM section';Locked=$false;AddUnrelatedVariable=$false},
+        @{Configuration='a location without a path';Locked=$false;AddUnrelatedVariable=$false},
+        @{Configuration='a location with an empty path';Locked=$false;AddUnrelatedVariable=$false},
+        @{Configuration='an unrelated child URL location';Locked=$false;AddUnrelatedVariable=$false}
+    ) {
+        Set-LifecycleEnvironmentMocks $fixture
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
+        $webConfig=Get-TestWebConfig
+        if ($Locked -or $Configuration -ceq 'an omitted unlocked ANCM section') {
+            if ($Locked) { $fixture.ancm.OverrideModeEffective='Deny' }
+            $fixture.ancm['processPath']='dotnet'
+            $fixture.ancm['arguments']='.\Probe.dll'
+            $webConfig=$webConfig -creplace '<aspNetCore [^>]+ />',''
+        } elseif ($AddUnrelatedVariable) {
+            $variables='<environmentVariables><environmentVariable name="DOTNET_NOLOGO" value="1" /></environmentVariables>'
+            $webConfig=$webConfig.Replace('hostingModel="inprocess" />',('hostingModel="inprocess">'+$variables+'</aspNetCore>'))
+        } elseif ($Configuration -ceq 'a backup that overrides site startup arguments') {
+            $fixture.ancm['processPath']='dotnet'
+            $fixture.ancm['arguments']='.\Probe.dll --environment Staging'
+        } elseif ($Configuration -ceq 'a location without a path') {
+            $webConfig=$webConfig.Replace(' path="."','')
+        } elseif ($Configuration -ceq 'a location with an empty path') {
+            $webConfig=$webConfig.Replace(' path="."',' path=""')
+        } elseif ($Configuration -ceq 'an unrelated child URL location') {
+            $webConfig=$webConfig.Replace('</configuration>',"$childLocation</configuration>")
+        }
+        $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
+        $installed=Invoke-ClcIisDeployment @first
+        $installed.status | Should -BeExactly 'Deployed'
+        $prior=Get-TestTreeHashes $fixture.layout.application
+
+        $upgrade=New-LifecycleRelease $fixture 2 -WebConfig $webConfig
+        $fixture.health=$false
+        { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $failed=Get-UnresolvedAttempt $fixture
+        $backup=Join-Path $failed.root 'backup'
+        $journal=Join-Path $failed.root 'attempt.json'
+        $marker=Join-Path $failed.root 'before-recovery.json'
+        $before=Invoke-TestPrivate Read-ClcLocalRecord @($journal,'attempt')
+        $before.phase | Should -BeExactly 'Checking'
+        $before.backupVerified | Should -BeTrue
+        (Get-TestTreeHashes $backup) | Should -BeExactly $prior
+        $live=Get-TestTreeHashes $fixture.layout.application
+
+        $fixture.health=$true
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Production'
+        $fixture.operations.Clear()
+        { Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'environment-drift' } |
+            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage "*DOTNET_ENVIRONMENT*machine environment*specifies 'Production'*"
+        [IO.File]::Exists($marker) | Should -BeFalse
+        (Get-LifecycleState $fixture).pending.attemptId | Should -BeExactly $failed.id
+        $prepared=Invoke-TestPrivate Read-ClcLocalRecord @($journal,'attempt')
+        $prepared.phase | Should -BeExactly 'PreparingRecovery'
+        $prepared.errorCode | Should -BeExactly 'Clc.IisSettings'
+        (Get-TestTreeHashes $backup) | Should -BeExactly $prior
+        (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $live
+        $fixture.operations | Should -BeNullOrEmpty
+
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
+        $restored=Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'environment-corrected'
+        $restored.status | Should -BeExactly 'RestoredPrevious'
+        $restored.attemptId | Should -BeExactly $failed.id
+        $restored.releaseId | Should -BeExactly $installed.releaseId
+        $restored.readiness.verified | Should -Be 1
+        $state=Get-LifecycleState $fixture
+        $state.current.environment | Should -BeExactly 'Staging'
+        $state.pending | Should -BeNullOrEmpty
+        (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $prior
+    }
+
+    It 'uses exact readiness when the verified backup has startup arguments' -Tag EnvironmentTiming,RecoveryPreflight {
+        Set-LifecycleEnvironmentMocks $fixture
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
+        $first=New-LifecycleRelease $fixture 1 -WebConfig (Get-LifecycleStagingArgumentWebConfig)
+        $installed=Invoke-ClcIisDeployment @first
+        $prior=Get-TestTreeHashes $fixture.layout.application
+
+        $upgrade=New-LifecycleRelease $fixture 2
+        $fixture.health=$false
+        { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $failed=Get-UnresolvedAttempt $fixture
+        $fixture.health=$true
+        $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Production'
+
+        $restored=Restore-ClcIisDeployment @identity -AttemptId $failed.id -Reason 'restore-application-arguments'
+        $restored.status | Should -BeExactly 'RestoredPrevious'
+        $restored.releaseId | Should -BeExactly $installed.releaseId
+        $restored.readiness.verified | Should -Be 1
+        $state=Get-LifecycleState $fixture
+        $state.current.environment | Should -BeExactly 'Staging'
+        $state.pending | Should -BeNullOrEmpty
+        (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $prior
     }
 
     It 'blocks an invalid secondary before recording deployment intent' {
@@ -3160,11 +3496,11 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $seed=New-LifecycleFixture
             Set-LifecycleMocks
             Initialize-TestTarget $seed
-            $webConfig=(Get-TestWebConfig).Replace('<aspNetCore ','<aspNetCore shutdownTimeLimit="60" ')
+            $webConfig=(Get-LifecycleStagingWebConfig).Replace('<aspNetCore ','<aspNetCore shutdownTimeLimit="60" ')
             $first=New-LifecycleRelease $seed 1 -WebConfig $webConfig
             $former=Invoke-ClcIisDeployment @first
             $previous=Get-TestTreeHashes $seed.layout.application
-            $upgrade=New-LifecycleRelease $seed 2
+            $upgrade=New-LifecycleRelease $seed 2 -WebConfig ((Get-TestWebConfig).Replace('processPath="dotnet"','processPath="unusable"'))
             $seed.health=$false
             { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
         }
@@ -3214,7 +3550,6 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
                     $result.keyStoreCompatibilityId=$config.keyStore
                     if (-not $result.valid) { $result.errorCodes=@('ConfigurationRejected') }
                 }
-                if ($f.fault -ceq 'site environment drift') { $f.siteEnvironment='Development' }
                 $json=if ($f.fault -ceq 'malformed') { '{' } else { $result | ConvertTo-Json -Compress }
                 @{Failed=$f.fault -ceq 'unsuccessful';Bytes=[Text.Encoding]::UTF8.GetBytes($json)}
             }
@@ -3227,44 +3562,40 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             } { $global:ClcTestLifecycle.observation }
         }
 
-        It 'rejects site environment conflicts before committing recovery from a <FailedWebConfig> web.config' -ForEach @(
-            @{FailedWebConfig='missing'},@{FailedWebConfig='IIS-incompatible'}
+        It 'recovers around a <FailedWebConfig> web.config with <Runtime> readiness' -Tag EnvironmentTiming -ForEach @(
+            @{FailedWebConfig='missing';Runtime='Staging'},
+            @{FailedWebConfig='IIS-incompatible';Runtime='Staging'},
+            @{FailedWebConfig='IIS-incompatible';Runtime='Production'}
         ) {
-            $fixture.inspectIisEnvironment=$true
-            $fixture.siteEnvironment='Development'
-            $fixture.rejectLiveWebConfig=$FailedWebConfig -ceq 'IIS-incompatible'
-            if (-not $fixture.rejectLiveWebConfig) { [IO.File]::Delete((Join-Path $fixture.layout.application 'web.config')) }
-            $fixture.ancm | Add-Member ScriptMethod GetCollection {
-                param($Name)
-                @{name='ASPNETCORE_ENVIRONMENT';value=$global:ClcTestLifecycle.siteEnvironment}
-            }
-            $fixture.pool | Add-Member ScriptMethod GetCollection { @() }
-            $fixture.manager | Add-Member ScriptMethod GetWebConfiguration {
-                $f=$global:ClcTestLifecycle
-                $path=Join-Path $f.layout.application 'web.config'
-                if ($f.rejectLiveWebConfig -and -not [IO.File]::ReadAllText($path).Contains('shutdownTimeLimit="60"')) {
-                    throw 'IIS cannot load the failed release configuration.'
+            Set-LifecycleEnvironmentMocks $fixture
+            if ($FailedWebConfig -ceq 'missing') { [IO.File]::Delete((Join-Path $fixture.layout.application 'web.config')) }
+            else { $fixture.machineEnvironment['ASPNETCORE_ENVIRONMENT']='Production' }
+
+            if ($Runtime -ceq 'Staging') {
+                $restored=Restore-ClcIisDeployment @restore
+                $restored.status | Should -BeExactly 'RestoredPrevious'
+                $restored.readiness.verified | Should -Be 1
+                (Get-LifecycleState $fixture).pending | Should -BeNullOrEmpty
+            } else {
+                Mock Invoke-ClcReadinessRequests -ModuleName Clc.Deployment {
+                    # End the probe after the incorrect response has forced a retry.
+                    if ($Round -gt 0) {
+                        throw [Management.Automation.ErrorRecord]::new([IO.InvalidDataException]::new('Fixture readiness reported the wrong environment.'),'Clc.ReadinessFailed','InvalidData',$null)
+                    }
+                    $body=$global:ClcTestLifecycle.responses['v1-0-0-dev-1'].Clone()
+                    $body.runtimeEnvironment='Production'
+                    foreach ($endpoint in $Endpoints.Keys) {
+                        @{Accepted=$true;Status='';Bytes=[Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json))}
+                    }
                 }
-                $this
+                { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+                Should -Invoke Invoke-ClcReadinessRequests -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter { $Round -eq 1 }
+                (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
+                (Invoke-TestPrivate Read-ClcLocalRecord @($fixture.journal,'attempt')).errorCode | Should -BeExactly 'Clc.ReadinessFailed'
+                $fixture.site.State | Should -BeExactly 'Stopped'
+                $fixture.pool.AutoStart | Should -BeFalse
             }
-            Mock Get-ClcMachineEnvironment -ModuleName Clc.Deployment { @{} }
-            $beforeRecovery=Get-TestTreeHashes $fixture.layout.application
-            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.HostNotReady*' -ExpectedMessage '*site ANCM*'
-            $fixture.launches | Should -Be 0
-            (Get-Content -Raw -LiteralPath $fixture.journal) | Should -BeExactly $original
-            [IO.File]::Exists($commitment) | Should -BeFalse
-
-            $fixture.siteEnvironment=$identity.RuntimeEnvironment
-            $fixture.fault='site environment drift'
-            { Restore-ClcIisDeployment @restore } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*runtime environment changed*'
-            [IO.File]::Exists($commitment) | Should -BeFalse
-            $fixture.operations.Count | Should -Be 0
-            (Get-FileHash $fixture.layout.state).Hash | Should -BeExactly $stateHash
-            (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $beforeRecovery
-
-            $fixture.siteEnvironment=$identity.RuntimeEnvironment
-            $fixture.fault=''
-            (Restore-ClcIisDeployment @restore).status | Should -BeExactly 'RestoredPrevious'
+            $fixture.launches | Should -Be 1
             [IO.File]::Exists($commitment) | Should -BeTrue
             (Get-TestTreeHashes $fixture.layout.application) | Should -BeExactly $previous
         }

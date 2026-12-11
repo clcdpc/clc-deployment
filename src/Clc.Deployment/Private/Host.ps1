@@ -223,7 +223,7 @@ function Open-ClcHostContext {
         Assert-ClcIisOwnership $manager $target $resources
         Assert-ClcIisPhysicalIsolation $manager $target
         if ($resources.site.Id -ne $target.siteId -or -not (Test-ClcIisPoolSettings $resources.pool)) {
-            Stop-ClcError Clc.IisSettings 'Verify the recorded IIS site and standard dedicated one-worker pool settings.'
+            Stop-ClcError Clc.IisSettings 'Verify the recorded IIS site and dedicated x64 Integrated pool with one worker and overlapping recycling disabled.'
         }
 
         $state=Read-ClcLocalRecord $layout.state state
@@ -279,8 +279,14 @@ function Open-ClcHostContext {
             catch { $findings.Add((Get-ClcSafeFinding $_)) }
         }
 
-        if (-not (Test-ClcIisEnvironment $manager $resources $RuntimeEnvironment -SkipApplicationConfiguration:($Recovery -or -not $sid) -InspectSiteConfiguration)) {
-            $findings.Add(@{code='Clc.IisEnvironment';message='Set the expected ASP.NET Core environment on the dedicated pool. Check machine, pool defaults and site ANCM settings for conflicting overrides.'})
+        try {
+            $ancm=Get-ClcIisAncmConfiguration $manager $resources.site -SkipApplicationConfiguration:($Recovery -or -not $sid)
+            $mismatch=Get-ClcIisEnvironmentMismatch $manager $resources $ancm $RuntimeEnvironment
+            if ($mismatch) { $findings.Add(@{code='Clc.IisEnvironment';message=$mismatch}) }
+        } catch {
+            $finding=Get-ClcSafeFinding $_
+            if ($null -ne $HeldLock -or $finding.code -cne 'Clc.IisSettings') { throw }
+            $findings.Add($finding)
         }
         $iis=Get-ClcIisState $manager $resources
         $stopSeconds=[int][Math]::Clamp([Math]::Ceiling($resources.pool.ProcessModel.ShutdownTimeLimit.TotalSeconds)+5,60,605)
