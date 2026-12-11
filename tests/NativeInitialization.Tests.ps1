@@ -85,7 +85,7 @@ Describe 'Disposable IIS commissioning and deployment' {
             $parameters=@{RuntimeCredential=[pscredential]::new($inputs.ExpectedRuntimeAccount,$password);
                 HttpsBindings=@(@{hostname=$dns;address='127.0.0.1';port=$port;certificateThumbprint=$cert.Thumbprint})}
             $preview=Initialize-ClcDeploymentHost -Operation Preview @inputs @parameters
-            $preview.status | Should -Be 'Preview' -Because ($preview.findings.message -join ' ')
+            $preview.status | Should -Be 'Preview' -Because (($preview.findings | ForEach-Object { $_.message }) -join ' ')
             $created=$true
             $result=Initialize-ClcDeploymentHost -Operation Initialize @inputs @parameters
             $result.status | Should -Be 'InitializedNeedsConfiguration'

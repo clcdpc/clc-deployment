@@ -44,9 +44,8 @@ function Assert-ClcHostRecord {
             Assert-ClcGuid $pending.attemptId
             Assert-ClcReleaseReference $pending.release
             Assert-ClcTimestamp $pending.startedUtc
-            Assert-ClcObject $pending.previousIis @('siteState','poolState','workerCount','siteAutoStart','poolAutoStart')
+            Assert-ClcObject $pending.previousIis @('siteState','poolState','siteAutoStart','poolAutoStart')
             foreach ($name in @('siteState','poolState')) { Assert-ClcEnum $pending.previousIis[$name] @('Started','Stopped') }
-            Assert-ClcInteger $pending.previousIis.workerCount 0 1
             Assert-ClcBoolean $pending.previousIis.siteAutoStart
             Assert-ClcBoolean $pending.previousIis.poolAutoStart
             if ($null -ne $pending.backupSha256) { Assert-ClcHash $pending.backupSha256 }

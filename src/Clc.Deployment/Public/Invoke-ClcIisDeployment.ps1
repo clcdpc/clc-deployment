@@ -92,7 +92,7 @@ function Invoke-ClcIisDeployment {
             $baseline=$paths
             $iis=Get-ClcLiveIisState $context
             $previous=@{}
-            foreach ($key in @('poolState','siteState','workerCount','poolAutoStart','siteAutoStart')) { $previous[$key]=$iis[$key] }
+            foreach ($key in @('poolState','siteState','poolAutoStart','siteAutoStart')) { $previous[$key]=$iis[$key] }
             $pending=@{attemptId=$attemptId;startedUtc=(Get-ClcUtc);release=$release;previousIis=$previous;backupSha256=$null}
         }
         $pending.release=$release

@@ -13,7 +13,7 @@ Describe 'Read-only native IIS preflight' {
         $config=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
         $before=(Get-FileHash -LiteralPath $config).Hash
         $result=Initialize-ClcDeploymentHost -Operation Preview -ApplicationId $id -TargetId "$id-dev"
-        $result.status | Should -Be 'Preview' -Because ($result.findings.message -join ' ')
+        $result.status | Should -Be 'Preview' -Because (($result.findings | ForEach-Object { $_.message }) -join ' ')
         $result.root | Should -Not -Exist
         (Get-FileHash -LiteralPath $config).Hash | Should -BeExactly $before
     }
