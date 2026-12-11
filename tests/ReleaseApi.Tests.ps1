@@ -98,11 +98,13 @@ Describe 'Application release GitHub REST responses' {
         { Get-SharedReleaseByTag $script:repository v1 $get } | Should -Throw $Message
     }
 
-    It 'rejects HTTP <Status> without exposing the response body' -ForEach @(
+    It 'reports the API path and HTTP <Status> without sensitive data' -ForEach @(
         @{Status=401}, @{Status=403}, @{Status=429}, @{Status=500}
     ) {
         $script:handler.Enqueue($Status, $null, [Text.Encoding]::UTF8.GetBytes('response-body-sentinel'))
-        { Invoke-ClcReleaseApi $script:repository GET $script:branchPath } | Should -Throw "GitHub request refused; status $Status."
+        $path = $script:branchPath + '?filter=query-sentinel'
+        $failure = { Invoke-ClcReleaseApi $script:repository GET $path } | Should -Throw -PassThru
+        $failure.Exception.Message | Should -BeExactly "GitHub request refused: GET $script:branchPath; status $Status."
     }
 
     It 'rejects malformed JSON after a successful status' {
@@ -253,16 +255,24 @@ Describe 'Application release GitHub REST responses' {
             $script:download={param($m,$p,$b,$ArtifactStream,$ExpectedSize) Invoke-ClcReleaseApi $script:repository $m $p $b -ArtifactStream $ArtifactStream -ExpectedSize $ExpectedSize}
         }
 
-        It 'extracts the verified bytes with Content-Length present=<Declared>' -ForEach @(@{Declared=$true},@{Declared=$false}) {
+        It 'downloads and verifies the redirected artifact with Content-Length present=<Declared>' -ForEach @(@{Declared=$true},@{Declared=$false}) {
             $content=[Net.Http.ByteArrayContent]::new($script:transport)
             if (-not $Declared) { $content.Headers.ContentLength=$null }
             $script:handler.Enqueue(302,'https://fixture.blob.core.windows.net/archive',[byte[]]::new(0))
             $script:handler.EnqueueContent(200,$null,$content)
             $path=Save-ClcVerifiedArtifact $script:repository $script:provenance $script:destination $script:download
+            $script:handler.AcceptValues[0] | Should -BeExactly 'application/vnd.github+json'
             (Get-FileHash $path).Hash | Should -Be ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($script:payload)))
             @(Get-ChildItem $script:root -Force).Count | Should -Be 1
             $script:handler.AuthorizationValues[0] | Should -BeExactly 'Bearer fixture-token'
             $script:handler.AuthorizationValues[1] | Should -BeNullOrEmpty
+        }
+
+        It 'reports the original artifact endpoint when a signed redirect fails' {
+            $script:handler.Enqueue(302,'https://fixture.blob.core.windows.net/archive?sig=signature-sentinel',[byte[]]::new(0))
+            $script:handler.Enqueue(403,$null,[Text.Encoding]::UTF8.GetBytes('response-body-sentinel'))
+            $failure = { Save-ClcVerifiedArtifact $script:repository $script:provenance $script:destination $script:download } | Should -Throw -PassThru
+            $failure.Exception.Message | Should -BeExactly 'GitHub request refused: GET /repos/example/portal/actions/artifacts/456/zip; status 403.'
         }
 
         It 'cleans up before extraction for <Case>' -ForEach @(
