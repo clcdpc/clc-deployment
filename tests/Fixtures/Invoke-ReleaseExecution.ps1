@@ -138,7 +138,7 @@ try {
                 -RunAttempt $producerOutputs.producer_run_attempt -ArtifactId $producerOutputs.artifact_id -OutputDirectory $directory @deployInputs
         } catch {
             if (-not $fail) { throw }
-            if ($action -ceq 'Release' -and $_.Exception.Message -cne 'GitHub request refused; status 503.') { throw }
+            if ($action -ceq 'Release' -and $_.Exception.Message -cne "GitHub request refused: GET /repos/$repo/releases/tags/$tag; status 503.") { throw }
             if ($action -ceq 'Deploy' -and $_.Exception.Message -notlike 'Deployment failed. Inspect retained local host evidence*') { throw }
             $currentAttempt++
             continue
@@ -174,10 +174,14 @@ try {
         throw 'Qualification did not use the retained producer attempt at both checks.'
     }
     if (@($http.RequestMethods | Where-Object { $_ -cne 'GET' }).Count -ne 0) { throw 'The fixture attempted to mutate the release.' }
-    foreach ($path in @('https://fixture.blob.core.windows.net/artifact', $assetStorage)) {
+    $redirectAccept = @{
+        'https://fixture.blob.core.windows.net/artifact' = 'application/vnd.github+json'
+        $assetStorage = 'application/octet-stream'
+    }
+    foreach ($path in $redirectAccept.Keys) {
         $index = $http.RequestUris.IndexOf($path)
-        if ($index -lt 0 -or $http.AuthorizationValues[$index] -or $http.AcceptValues[$index - 1] -cne 'application/octet-stream') {
-            throw 'Binary redirect handling differed from the expected credential boundary.'
+        if ($index -lt 1 -or $http.AuthorizationValues[$index] -or $http.AcceptValues[$index - 1] -cne $redirectAccept[$path]) {
+            throw 'Download request differed from the expected media type or credential boundary.'
         }
     }
     Write-Output 'Offline release execution verified.'

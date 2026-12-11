@@ -165,14 +165,16 @@ function Invoke-ClcReleaseApi {
     $client=New-SharedReleaseHttpClient
     $client.Timeout=[TimeSpan]::FromSeconds(60); $client.DefaultRequestHeaders.UserAgent.ParseAdd('clc-application-release/1')
     $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method),'https://api.github.com'+$Path)
-    $request.Headers.Accept.ParseAdd($(if ($actionsDownload) {'application/octet-stream'} else {'application/vnd.github+json'}))
+    $request.Headers.Accept.ParseAdd('application/vnd.github+json')
     $request.Headers.Add('X-GitHub-Api-Version','2022-11-28')
     try {
         if ($null -ne $Body) { $request.Content=[Net.Http.StringContent]::new(($Body | ConvertTo-Json -Depth 20 -Compress),[Text.Encoding]::UTF8,'application/json') }
         $response=Send-SharedReleaseHttpRequest -Client $client -Request $request -Repository $Repository -GitHubToken $env:GH_TOKEN -GitHubAuthorization -AllowActionsStorageRedirect:$actionsDownload -AllowedRedirectHosts @('api.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com','results-receiver.actions.githubusercontent.com') -CancellationToken $CancellationToken
         try {
             if ([int]$response.StatusCode -eq 404) { return $null }
-            if (-not $response.IsSuccessStatusCode -or ($Method -ceq 'GET' -and -not $actionsDownload -and [int]$response.StatusCode -ne 200)) { throw ('GitHub request refused; status '+[int]$response.StatusCode+'.') }
+            if (-not $response.IsSuccessStatusCode -or ($Method -ceq 'GET' -and -not $actionsDownload -and [int]$response.StatusCode -ne 200)) {
+                throw "GitHub request refused: $Method $($request.RequestUri.AbsolutePath); status $([int]$response.StatusCode)."
+            }
             if ($actionsDownload) { return Copy-SharedReleaseArtifactResponse $response.Content $ArtifactStream $ExpectedSize }
             if ($null -ne $PageInfo -and $response.Headers.Contains('Link')) { $PageInfo.link=$response.Headers.GetValues('Link') -join ', ' }
             $responseBytes=Read-SharedReleaseBoundedResponseBytes $response.Content 4194304 $CancellationToken
