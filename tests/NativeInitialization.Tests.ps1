@@ -127,6 +127,7 @@ Describe 'Disposable IIS commissioning and deployment' {
             $installed.workerCount | Should -Be 1
             $installed.siteAutoStart | Should -BeTrue
             $installed.poolAutoStart | Should -BeTrue
+            (Test-ClcDeploymentHost @inputs).status | Should -BeExactly 'ReadyForDeployment'
 
             $fileRedirect=Join-Path $layout.keys 'redirected-file'
             $null=[IO.File]::CreateSymbolicLink($fileRedirect,(Join-Path $layout.application 'web.config'))
@@ -154,6 +155,46 @@ Describe 'Disposable IIS commissioning and deployment' {
             $incomplete=New-NativeTestPackage $inputs 3 ('c'*40) Incomplete
             { Invoke-ClcIisDeployment @incomplete } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*in-process ASP.NET Core hosting*'
             $failed=Get-Content -LiteralPath $layout.state -Raw | ConvertFrom-Json
+
+            $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+            try { $share=New-SmbShare -Name $name -Path $layout.application -ReadAccess $identity.Name -Temporary }
+            finally { $identity.Dispose() }
+            $sharePath="\\localhost\$name"
+            try {
+                $manager=Invoke-TestPrivate Open-ClcIis
+                try {
+                    $app=$manager.Sites[$name].Applications['/']
+                    $null=$app.VirtualDirectories.Add('/share-isolation',$sharePath)
+                    $manager.CommitChanges()
+                } finally { $manager.Dispose() }
+                $expected="*'$name/'*'$sharePath'*'$($layout.application)'*"
+                $blocked=Initialize-ClcDeploymentHost -Operation Preview @inputs
+                $blocked.status | Should -BeExactly 'Blocked'
+                $blocked.findings.code | Should -BeExactly 'Clc.IisConflict'
+                $blocked.findings.message | Should -BeLike $expected
+                $validation=Test-ClcDeploymentHost @inputs
+                $validation.ready | Should -BeFalse
+                $validation.findings.code | Should -BeExactly 'Clc.IisConflict'
+                { Invoke-ClcIisDeployment @second } | Should -Throw -ErrorId 'Clc.IisConflict*' -ExpectedMessage $expected
+                { Restore-ClcIisDeployment @inputs -AttemptId $failed.pending.attemptId -Reason 'native-fixture' } |
+                    Should -Throw -ErrorId 'Clc.IisConflict*' -ExpectedMessage $expected
+                Write-Host 'Verified rejection of a local SMB content overlap during Preview, Validate, deployment and restore.'
+            } finally {
+                try {
+                    $manager=Invoke-TestPrivate Open-ClcIis
+                    try {
+                        $directories=$manager.Sites[$name].Applications['/'].VirtualDirectories
+                        $directory=$directories['/share-isolation']
+                        if ($null -ne $directory) { $directories.Remove($directory); $manager.CommitChanges() }
+                    } finally { $manager.Dispose() }
+                } finally { $share | Remove-SmbShare -Force }
+            }
+
+            $iisBefore=(Get-FileHash -LiteralPath $configPath).Hash
+            $validation=Test-ClcDeploymentHost @inputs
+            $validation.status | Should -BeExactly 'RecoveryRequired'
+            $validation.findings.code | Should -BeExactly 'Clc.RecoveryRequired'
+            (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisBefore
             $restored=Restore-ClcIisDeployment @inputs -AttemptId $failed.pending.attemptId -Reason 'native-fixture'
             $restored.status | Should -BeExactly 'RestoredPrevious'
             $restored.workerCount | Should -Be 1

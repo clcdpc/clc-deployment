@@ -56,6 +56,12 @@ namespace Clc.Deployment {
             return info.NumberOfLinks==1;
         }
 
+        public static int GetDirectoryCreateAccessError(string path) {
+            const uint addFile=0x2, addSubdirectory=0x4, openExisting=3, directoryHandle=0x02000000;
+            using var handle=CreateFile(path,addFile|addSubdirectory,7,IntPtr.Zero,openExisting,directoryHandle,IntPtr.Zero);
+            return handle.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+        }
+
         public static void FlushVolume(string drive) {
             using var handle=CreateFile(@"\\.\"+drive,0x40000000,7,IntPtr.Zero,3,0,IntPtr.Zero);
             if (handle.IsInvalid || !FlushFileBuffers(handle)) throw new Win32Exception();

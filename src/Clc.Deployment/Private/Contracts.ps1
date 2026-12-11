@@ -204,12 +204,14 @@ function Assert-ClcFiles {
         Assert-ClcObject $file @('path','length','sha256')
         Assert-ClcArchiveName $file.path -PayloadOnly
         if (-not $seen.Add($file.path) -or ($null -ne $prior -and [StringComparer]::Ordinal.Compare($prior, $file.path) -ge 0)) { Stop-ClcError Clc.InvalidContract }
-        foreach ($prefix in (Get-ClcNamePrefixes $file.path)) { if ($seen.Contains($prefix)) { Stop-ClcError Clc.InvalidContract } }
         Assert-ClcInteger $file.length 0 268435456
         Assert-ClcHash $file.sha256
         $total += $file.length
         if ($total -gt 1073741824) { Stop-ClcError Clc.InvalidContract }
         $prior = $file.path
+    }
+    foreach ($path in $seen) {
+        foreach ($prefix in (Get-ClcNamePrefixes $path)) { if ($seen.Contains($prefix)) { Stop-ClcError Clc.InvalidContract } }
     }
 }
 

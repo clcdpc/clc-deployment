@@ -498,6 +498,63 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
         (Invoke-ClcIisDeployment @candidate).status | Should -BeExactly 'Deployed'
     }
 
+    It 'checks Deployment directory <Right> access during Validate' -ForEach @(
+        @{Right='CreateFiles';ExistingLock=$false},@{Right='CreateDirectories';ExistingLock=$true}
+    ) {
+        if ($ExistingLock) { [IO.File]::WriteAllBytes($layout.lock,[byte[]]::new(0)) }
+        (Test-ClcDeploymentHost @hostInput).ready | Should -BeTrue
+        $directory=[IO.DirectoryInfo]::new($layout.deployment)
+        $acl=[IO.FileSystemAclExtensions]::GetAccessControl($directory)
+        $original=$acl.GetSecurityDescriptorSddlForm('Access')
+        $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($identity.User,$Right,'Deny'))
+        } finally { $identity.Dispose() }
+        [IO.FileSystemAclExtensions]::SetAccessControl($directory,$acl)
+        try {
+            $permissions=[IO.FileSystemAclExtensions]::GetAccessControl($directory).GetSecurityDescriptorSddlForm('Access')
+            $entries=([IO.Directory]::GetFileSystemEntries($layout.deployment) | Sort-Object) -join '|'
+            $before=Get-TestTreeHashes $layout.deployment
+            $result=Test-ClcDeploymentHost @hostInput
+            $result.ready | Should -BeFalse
+            $result.findings.code | Should -BeExactly 'Clc.InsufficientAccess'
+            $result.findings.message | Should -BeLike "*create files and subdirectories*'$($layout.deployment)'*"
+            ([IO.Directory]::GetFileSystemEntries($layout.deployment) | Sort-Object) -join '|' | Should -BeExactly $entries
+            (Get-TestTreeHashes $layout.deployment) | Should -BeExactly $before
+            [IO.FileSystemAclExtensions]::GetAccessControl($directory).GetSecurityDescriptorSddlForm('Access') | Should -BeExactly $permissions
+        } finally {
+            $acl.SetSecurityDescriptorSddlForm($original,'Access')
+            [IO.FileSystemAclExtensions]::SetAccessControl($directory,$acl)
+        }
+        (Test-ClcDeploymentHost @hostInput).ready | Should -BeTrue
+        $candidate=New-LifecycleRelease 1
+        (Invoke-ClcIisDeployment @candidate).status | Should -BeExactly 'Deployed'
+    }
+
+    It 'checks effective <Model> hosting for a running application during Validate' -ForEach @(
+        @{Model='InProcess';Ready=$true},@{Model='OutOfProcess';Ready=$false}
+    ) {
+        $first=New-LifecycleRelease 1
+        $null=Invoke-ClcIisDeployment @first
+        $global:ClcLifecycle.operations.Clear()
+        $global:ClcLifecycle.hostingModel=$Model
+        $result=Test-ClcDeploymentHost @hostInput
+        $result.ready | Should -Be $Ready
+        if (-not $Ready) {
+            $result.findings.code | Should -BeExactly 'Clc.IisSettings'
+            $result.findings.message | Should -BeLike '*in-process ASP.NET Core hosting*confirm the application process has exited*'
+        }
+        $global:ClcLifecycle.operations.Count | Should -Be 0
+    }
+
+    It 'validates an empty stopped target before IIS has usable application configuration' {
+        $global:ClcLifecycle.hostingModel='Unreadable'
+        $result=Test-ClcDeploymentHost @hostInput
+        $result.ready | Should -BeTrue
+        $result.status | Should -BeExactly 'ReadyForFirstDeployment'
+        $global:ClcLifecycle.operations.Count | Should -Be 0
+    }
+
     It 'checks a read-only lock during Validate without creating or changing it' {
         (Test-ClcDeploymentHost @hostInput).ready | Should -BeTrue
         $layout.lock | Should -Not -Exist

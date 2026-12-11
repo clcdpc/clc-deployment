@@ -125,7 +125,7 @@ Describe 'Authenticated consumer runtime configuration and deployment routing' {
     }
 }
 
-Describe 'Validator opt-in at application publication' {
+Describe 'Package verification at application publication' {
     BeforeAll {
         . "$PSScriptRoot/Support.ps1"
         $inputs=New-TestPublish $TestDrive
@@ -183,6 +183,34 @@ public sealed class ClcPublicationValidatorFixture {}
         $config.validateConfiguration='false'
         $bytes=[Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json -Depth 4))
         { Read-ClcConsumerConfiguration -Bytes $bytes } | Should -Throw -ErrorId 'Clc.InvalidContract*'
+    }
+
+    It 'checks Windows paths before publishing <Case>' -ForEach @(
+        @{Case='a child that sorts before its parent file';Names=@('Assets/icon.txt','assets');Code='Clc.InvalidContract*'},
+        @{Case='a parent file that sorts before its child';Names=@('Assets','assets/icon.txt');Code='Clc.InvalidContract*'},
+        @{Case='a nested parent file';Names=@('media/Assets/icons/icon.txt','media/assets');Code='Clc.InvalidContract*'},
+        @{Case='case-insensitive duplicate files';Names=@('Assets/icon.txt','assets/ICON.txt');Code='Clc.UnsafeArchive*'},
+        @{Case='ordinary sibling files';Names=@('assets/icon.txt','assets/label.txt');Code=$null}
+    ) {
+        $entries=@(Get-TestZipEntries $archives[$false])
+        $manifest=$entries | Where-Object name -ceq 'manifest.json'
+        $payload=@($entries | Where-Object name -cne 'manifest.json')
+        $payload+=@(foreach ($name in $Names) { @{name="application/$name";bytes=[byte[]]@(1);attributes=0} })
+        $paths=[string[]]$payload.name
+        [Array]::Sort($paths,[StringComparer]::Ordinal)
+        $files=@(foreach ($path in $paths) {
+            $entry=$payload | Where-Object name -ceq $path
+            @{path=$path;length=$entry.bytes.Length;sha256=(Invoke-TestPrivate Get-ClcBytesHash @(,$entry.bytes))}
+        })
+        $manifest.bytes=Invoke-TestPrivate ConvertTo-ClcManifestBytes @($metadata,$files)
+        $archive=Join-Path $TestDrive ('paths-'+[guid]::NewGuid().ToString('N')+'.zip')
+        New-TestZip $archive (@($manifest)+$payload)
+        if ($Code) {
+            { Test-ClcRelease -ArchivePath $archive } | Should -Throw -ErrorId $Code
+            { Get-ClcVerifiedPackage $settings $source $producer $archive } | Should -Throw -ErrorId $Code
+        } else {
+            (Get-ClcVerifiedPackage $settings $source $producer $archive).integrityVerified | Should -BeTrue
+        }
     }
 }
 

@@ -1,5 +1,5 @@
 function Resolve-ClcIisContentPath {
-    param([string] $Path)
+    param([string] $Path,[switch] $ResolveNamedShare)
     if (-not $Path) { return }
     $windows=[Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
     $known=@{SystemDrive=[IO.Path]::GetPathRoot($windows).TrimEnd('\');SystemRoot=$windows;windir=$windows;ProgramData=(Get-ClcProgramDataRoot)}
@@ -11,11 +11,24 @@ function Resolve-ClcIisContentPath {
         if ($value) { return $value }
         return $match.Value
     })
-    if ($expanded -match '^\\\\([^\\]+)\\([a-z])\$\\(.*)$' -and
-        $Matches[1] -in @('localhost','127.0.0.1',[Environment]::MachineName)) {
-        $expanded=$Matches[2]+':\'+$Matches[3]
-    }
     if ($expanded.StartsWith('\\?\',[StringComparison]::Ordinal)) { $expanded=$expanded.Substring(4) }
+    if ($expanded -match '^\\\\([^\\]+)\\([^\\]+)(?:\\(.*))?$') {
+        $server=$Matches[1]; $name=$Matches[2]; $relative=[string]$Matches[3]
+        $local=$server -in @('localhost','127.0.0.1',[Environment]::MachineName)
+        if ($ResolveNamedShare -and -not $local) {
+            $hostNames=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+            $local=$server -ieq $hostNames.HostName -or
+                ($hostNames.DomainName -and $server -ieq "$($hostNames.HostName).$($hostNames.DomainName)")
+        }
+        if (-not $local) { return }
+        if ($name -match '^[a-z]\$$') {
+            $expanded=$name.Substring(0,1)+':\'+$relative
+        } elseif ($ResolveNamedShare) {
+            $shares=@(Get-SmbShare -Name $name -ErrorAction Stop | Where-Object { $_.Name -ieq $name -and $_.Path })
+            if ($shares.Count -ne 1) { return }
+            $expanded=[IO.Path]::Combine($shares[0].Path,$relative)
+        }
+    }
     if ($expanded -notmatch '^[A-Za-z]:\\') { return }
     return [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($expanded))
 }
@@ -47,14 +60,14 @@ function Assert-ClcIisPhysicalIsolation {
                 $other=$null
                 $physical=$null
                 try {
-                    $other=Resolve-ClcIisContentPath $directory.PhysicalPath
+                    $other=Resolve-ClcIisContentPath $directory.PhysicalPath -ResolveNamedShare
                     if ($other) { $physical=Get-ClcIisPhysicalRoot $other }
                 } catch {
                     # A site may use an unavailable or unrelated physical path.
                 }
                 if (($other -and ((Test-ClcPathAncestry $other $Target.applicationRoot) -or (Test-ClcPathAncestry $Target.applicationRoot $other))) -or
                     ($physical -and $selected -and ((Test-ClcPathAncestry $physical $selected) -or (Test-ClcPathAncestry $selected $physical)))) {
-                    Stop-ClcError Clc.IisConflict "IIS application '$($site.Name)$($app.Path)' has a physical path that overlaps the managed Application directory."
+                    Stop-ClcError Clc.IisConflict "IIS application '$($site.Name)$($app.Path)' uses '$($directory.PhysicalPath)', which overlaps the managed directory '$($Target.applicationRoot)'."
                 }
             }
         }

@@ -36,4 +36,31 @@ Describe 'IIS target selection' {
             { Invoke-TestPrivate Assert-ClcIisPhysicalIsolation @($manager,$target) } | Should -Throw -ErrorId 'Clc.IisConflict*'
         } finally { if ($alias) { [IO.Directory]::Delete($alias) } }
     }
+
+    It 'checks IIS content reached through <Case>' -ForEach @(
+        @{Case='a named share at Application';Root='host\Application';Server='localhost';Suffix='';Conflict=$true;Lookups=1},
+        @{Case='a named share at an ancestor';Root='host';Server='127.0.0.1';Suffix='';Conflict=$true;Lookups=1},
+        @{Case='a relative path under a named share';Root='host';Server=[Environment]::MachineName;Suffix='\Application\assets';Conflict=$true;Lookups=1},
+        @{Case='an unrelated named share';Root='exports';Server='localhost';Suffix='';Conflict=$false;Lookups=1},
+        @{Case='an administrative drive share';Root='';Server='localhost';Suffix='';Conflict=$true;Lookups=0},
+        @{Case='an unrelated remote share';Root='';Server='unrelated.example.invalid';Suffix='';Conflict=$false;Lookups=0}
+    ) {
+        $application=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'host\Application')).FullName
+        $null=[IO.Directory]::CreateDirectory((Join-Path $application 'assets'))
+        if ($Root) { $sharePath=[IO.Directory]::CreateDirectory((Join-Path $TestDrive $Root)).FullName }
+        Mock Get-SmbShare -ModuleName Clc.Deployment { @{Name=$Name;Path=$sharePath} }
+        $path=if ($Case -ceq 'an administrative drive share') {
+            '\\localhost\'+$application.Substring(0,1)+'$\'+$application.Substring(3)
+        } else { "\\$Server\content$Suffix" }
+        $target=@{siteName='probe';applicationPoolName='probe';applicationRoot=$application}
+        $app=@{Path='/';ApplicationPoolName='other';VirtualDirectories=@(@{Path='/';PhysicalPath=$path})}
+        $manager=@{Sites=@(@{Name='other';Applications=@($app)})}
+        if ($Conflict) {
+            { Invoke-TestPrivate Assert-ClcIisPhysicalIsolation @($manager,$target) } |
+                Should -Throw -ErrorId 'Clc.IisConflict*' -ExpectedMessage "*'other/'*'$path'*'$application'*"
+        } else {
+            { Invoke-TestPrivate Assert-ClcIisPhysicalIsolation @($manager,$target) } | Should -Not -Throw
+        }
+        Should -Invoke Get-SmbShare -ModuleName Clc.Deployment -Times $Lookups -Exactly
+    }
 }

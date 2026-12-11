@@ -21,6 +21,15 @@ function Test-ClcDeploymentHost {
         $result.environmentWarning=$context.environmentWarning
         if ($context.environmentWarning) { Write-Warning $context.environmentWarning }
         $result.findings=$context.findings
+        try { Assert-ClcInProcessHosting $context -BeforeShutdown }
+        catch { $result.findings+=@(Get-ClcSafeFinding $_) }
+        $deployment=$context.layout.deployment
+        $accessError=[Clc.Deployment.NativeStorage]::GetDirectoryCreateAccessError($deployment)
+        if ($accessError -eq 5) {
+            $result.findings+=@{code='Clc.InsufficientAccess';message="Grant the deployment account permission to create files and subdirectories in '$deployment'."}
+        } elseif ($accessError -ne 0) {
+            $result.findings+=@{code='Clc.StorageFailed';message="Could not check creation access on '$deployment' (Windows error $accessError). Check the directory and local storage."}
+        }
         try { Open-ClcDeploymentLock $context.layout -Probe }
         catch { $result.findings+=@(Get-ClcSafeFinding $_) }
         if ($null -ne $context.state.pending -and $null -ne $context.state.pending.backupSha256) {
