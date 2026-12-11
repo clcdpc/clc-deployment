@@ -13,7 +13,7 @@ BeforeAll {
         $publish=Join-Path $workspace 'publish'
         $project=Join-Path $script:FixtureRoot 'Conventional/App/Probe.csproj'
         $properties=@("-p:ClcApplicationId=$($InputValues.ApplicationId)","-p:ClcReleaseId=$releaseId","-p:ClcSourceCommit=$Commit")
-        & $env:CLC_PINNED_DOTNET publish $project -c Release --no-self-contained -o $publish -p:RestoreLockedMode=true @properties | Out-Host
+        & $env:CLC_PINNED_DOTNET publish $project -c Release -r win-x64 --no-self-contained -o $publish -p:RestoreLockedMode=true @properties | Out-Host
         if ($LASTEXITCODE -ne 0) { throw 'Could not publish the disposable IIS test application.' }
         $metadata=Get-TestMetadata
         $metadata.releaseId=$releaseId
