@@ -28,7 +28,7 @@ Use elevated PowerShell on the affected server with the pinned toolkit and the i
 Restore-ClcIisDeployment @hostInputs -AttemptId '<attempt-id>' -Reason 'INC-123'
 ```
 
-The toolkit verifies the backup, keeps files that already match it, and verifies the full restored tree before activation. It requires in-process hosting and exact readiness before clearing a previous release's pending cutover. If the hosting model of a running application cannot be confirmed, stop the site and pool and independently verify the application process has exited before retrying. On a first install with no successful receipt, restore returns the original files and leaves IIS stopped. Beyond the application files, follow the application's recovery procedures for databases and other persistent resources.
+The toolkit verifies the backup, keeps independently stored files that already match it, and verifies the full restored tree before activation. It requires in-process hosting and exact readiness before clearing a previous release's pending cutover. If the hosting model of a running application cannot be confirmed, stop the site and pool and independently verify the application process has exited before retrying. On a first install with no successful receipt, restore returns the original files and leaves IIS stopped. Beyond the application files, follow the application's recovery procedures for databases and other persistent resources.
 
 ### Repair forward
 

@@ -21,10 +21,8 @@ function Test-ClcDeploymentHost {
         $result.environmentWarning=$context.environmentWarning
         if ($context.environmentWarning) { Write-Warning $context.environmentWarning }
         $result.findings=$context.findings
-        $attributes=Get-ClcPathAttributes $context.layout.lock
-        if (($attributes -band [IO.FileAttributes]::ReadOnly) -and -not ($attributes -band [IO.FileAttributes]::Directory)) {
-            $result.findings+=@{code='Clc.InsufficientAccess';message="Clear the Read-only attribute on '$($context.layout.lock)' so the deployment lock can be opened for writing."}
-        }
+        try { Open-ClcDeploymentLock $context.layout -Probe }
+        catch { $result.findings+=@(Get-ClcSafeFinding $_) }
         if ($null -ne $context.state.pending -and $null -ne $context.state.pending.backupSha256) {
             $result.status='RecoveryRequired'
             $result.findings+=@{code='Clc.RecoveryRequired';message="Inspect attempt '$($context.state.pending.attemptId)' and its backup before restoring or repairing forward."}

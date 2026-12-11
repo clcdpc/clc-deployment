@@ -196,9 +196,14 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
 
     It 'serializes even if a second deployment uses another package' {
         $candidate=New-LifecycleRelease 1
-        $locked=Invoke-TestPrivate Enter-ClcDeploymentLock @($layout)
-        try { { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.DeploymentLocked*' }
-        finally { $locked.Dispose() }
+        $locked=Invoke-TestPrivate Open-ClcDeploymentLock @($layout)
+        try {
+            $result=Test-ClcDeploymentHost @hostInput
+            $result.ready | Should -BeFalse
+            $result.findings.code | Should -BeExactly 'Clc.DeploymentLocked'
+            $result.findings.message | Should -BeLike "*'$($layout.lock)'*busy*"
+            { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.DeploymentLocked*'
+        } finally { $locked.Dispose() }
         (Get-LifecycleState).pending | Should -BeNullOrEmpty
     }
 
@@ -385,11 +390,121 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
         (Restore-ClcIisDeployment @hostInput -AttemptId $attempt -Reason test).status | Should -BeExactly 'RestoredPrevious'
     }
 
+    It 'preserves a key redirected into Application when <Operation> is blocked' -ForEach @(
+        @{Operation='deploy'},@{Operation='restore or repair-forward'}
+    ) {
+        $first=New-LifecycleRelease 1
+        $null=Invoke-ClcIisDeployment @first
+        $second=New-LifecycleRelease 2
+        if ($Operation -cne 'deploy') {
+            $global:ClcLifecycle.reject='v1-0-0-dev-2'
+            { Invoke-ClcIisDeployment @second } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+            $attempt=(Get-LifecycleState).pending.attemptId
+        }
+        $directory=[IO.Directory]::CreateDirectory((Join-Path $layout.application 'old-keys')).FullName
+        $link=Join-Path $layout.keys 'store'
+        [IO.File]::WriteAllText((Join-Path $directory 'key.xml'),'persistent key')
+        $null=New-Item -ItemType Junction -Path $link -Target $directory
+        try {
+            $before=(Get-FileHash -LiteralPath $layout.state).Hash
+            $global:ClcLifecycle.operations.Clear()
+            $expected="*'$link'*'$($layout.application)'*"
+            $result=Test-ClcDeploymentHost @hostInput
+            $result.ready | Should -BeFalse
+            $result.findings.code | Should -BeExactly 'Clc.UnsafePath'
+            $result.findings.message | Should -BeLike $expected
+            if ($Operation -ceq 'deploy') {
+                { Invoke-ClcIisDeployment @second } | Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage $expected
+            } else {
+                { Restore-ClcIisDeployment @hostInput -AttemptId $attempt -Reason fixture } |
+                    Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage $expected
+                { Invoke-ClcIisDeployment @second -RepairFromAttempt $attempt } |
+                    Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage $expected
+            }
+            [IO.File]::ReadAllText((Join-Path $link 'key.xml')) | Should -BeExactly 'persistent key'
+            (Get-FileHash -LiteralPath $layout.state).Hash | Should -BeExactly $before
+            $global:ClcLifecycle.operations.Count | Should -Be 0
+        } finally { [IO.Directory]::Delete($link) }
+    }
+
+    It 'isolates an unchanged linked web.config during <Operation>' -ForEach @(
+        @{Operation='deployment'},@{Operation='restore'}
+    ) {
+        $first=New-LifecycleRelease 1
+        $null=Invoke-ClcIisDeployment @first
+        $second=New-LifecycleRelease 2
+        if ($Operation -ceq 'restore') {
+            $global:ClcLifecycle.reject='v1-0-0-dev-2'
+            { Invoke-ClcIisDeployment @second } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+            $attempt=(Get-LifecycleState).pending.attemptId
+        }
+        $path=Join-Path $layout.application 'web.config'
+        $outside=Join-Path $layout.inbox 'other-web.config'
+        $original=[IO.File]::ReadAllText($path)
+        $null=New-Item -ItemType HardLink -Path $outside -Target $path
+        if ($Operation -ceq 'deployment') {
+            (Invoke-ClcIisDeployment @second).status | Should -BeExactly 'Deployed'
+        } else {
+            (Restore-ClcIisDeployment @hostInput -AttemptId $attempt -Reason fixture).status | Should -BeExactly 'RestoredPrevious'
+        }
+        [IO.File]::ReadAllText($outside) | Should -BeExactly $original
+        [IO.File]::AppendAllText($outside,'<!-- external edit -->')
+        [IO.File]::ReadAllText($path) | Should -BeExactly $original
+    }
+
+    It 'rejects a <Kind> lock entry during Validate' -ForEach @(
+        @{Kind='directory';Message='regular file'},
+        @{Kind='redirect';Message='redirected path'},
+        @{Kind='nonempty';Message='empty lock file'}
+    ) {
+        switch ($Kind) {
+            directory { $null=[IO.Directory]::CreateDirectory($layout.lock) }
+            redirect { $null=New-Item -ItemType Junction -Path $layout.lock -Target $layout.keys }
+            nonempty { [IO.File]::WriteAllText($layout.lock,'keep this evidence') }
+        }
+        try {
+            $result=Test-ClcDeploymentHost @hostInput
+            $result.ready | Should -BeFalse
+            $result.findings.code | Should -BeExactly 'Clc.UnsafePath'
+            $result.findings.message | Should -BeLike "*$Message*"
+            $result.findings.message | Should -BeLike "*'$($layout.lock)'*"
+            if ($Kind -ceq 'nonempty') { [IO.File]::ReadAllText($layout.lock) | Should -BeExactly 'keep this evidence' }
+        } finally {
+            if ($Kind -ceq 'redirect') { [IO.Directory]::Delete($layout.lock) }
+        }
+    }
+
+    It 'reports actual lock write denial and accepts the corrected permissions' {
+        [IO.File]::WriteAllBytes($layout.lock,[byte[]]::new(0))
+        $file=[IO.FileInfo]::new($layout.lock)
+        $acl=[IO.FileSystemAclExtensions]::GetAccessControl($file)
+        $original=$acl.GetSecurityDescriptorSddlForm('Access')
+        $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($identity.User,'WriteData','Deny'))
+        } finally { $identity.Dispose() }
+        [IO.FileSystemAclExtensions]::SetAccessControl($file,$acl)
+        try {
+            $result=Test-ClcDeploymentHost @hostInput
+            $result.ready | Should -BeFalse
+            $result.findings.code | Should -BeExactly 'Clc.InsufficientAccess'
+            $result.findings.message | Should -BeLike "*'$($layout.lock)'*for writing*"
+        } finally {
+            $acl.SetSecurityDescriptorSddlForm($original,'Access')
+            [IO.FileSystemAclExtensions]::SetAccessControl($file,$acl)
+        }
+        (Test-ClcDeploymentHost @hostInput).ready | Should -BeTrue
+        $candidate=New-LifecycleRelease 1
+        (Invoke-ClcIisDeployment @candidate).status | Should -BeExactly 'Deployed'
+    }
+
     It 'checks a read-only lock during Validate without creating or changing it' {
         (Test-ClcDeploymentHost @hostInput).ready | Should -BeTrue
         $layout.lock | Should -Not -Exist
         [IO.File]::WriteAllBytes($layout.lock,[byte[]]::new(0))
-        (Test-ClcDeploymentHost @hostInput).ready | Should -BeTrue
+        $reader=[IO.File]::Open($layout.lock,'Open','Read','ReadWrite')
+        try { (Test-ClcDeploymentHost @hostInput).ready | Should -BeTrue }
+        finally { $reader.Dispose() }
         $attributes=[IO.File]::GetAttributes($layout.lock)
         try {
             [IO.File]::SetAttributes($layout.lock,($attributes -bor [IO.FileAttributes]::ReadOnly))

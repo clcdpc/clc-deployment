@@ -248,6 +248,14 @@ function Get-ClcVerifiedPackage {
     if ($inspection.targetId -cne $route.targetId -or $inspection.applicationId -cne $Configuration.applicationId -or $inspection.releaseId -cne $s.releaseId -or $inspection.sourceCommit -cne $s.sourceCommit -or
         $manifest.source.repository -cne $s.repository -or $manifest.build.workflowPath -cne $p.workflowPath -or $manifest.build.runId -ne $p.runId -or $manifest.build.runAttempt -ne $p.runAttempt -or $manifest.build.job -cne $p.buildJob) { throw 'Package bytes do not bind the qualified source and producer.' }
     if (-not $Configuration.Contains('orchestration') -or $manifest.builder.sourceCommit -cne $Configuration.orchestration.sharedRevision) { throw 'Package builder revision differs from protected orchestration.sharedRevision.' }
+    $validateConfiguration=$false
+    if ($Configuration.Contains('validateConfiguration')) {
+        $validateConfiguration=$Configuration.validateConfiguration
+        Assert-ClcBoolean $validateConfiguration
+    }
+    if ($manifest.validateConfiguration -cne $validateConfiguration) {
+        throw 'Package validateConfiguration differs from the protected consumer configuration.'
+    }
     return $inspection
 }
 

@@ -1,19 +1,32 @@
 BeforeAll { . "$PSScriptRoot/Support.ps1" }
 
 Describe 'Deployment filesystem boundaries' {
-    It 'accepts existing named streams and replaces a hard-linked file without modifying its other name' {
-        $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'Application')).FullName
-        $stage=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'Stage')).FullName
-        $external=Join-Path $TestDrive 'external.txt'
-        [IO.File]::WriteAllText($external,'old')
+    It 'replaces a <Content> hard-linked file independently and preserves its permissions' -ForEach @(
+        @{Content='changed';Original='old'},@{Content='matching';Original='new'}
+    ) {
+        $work=Join-Path $TestDrive $Content
+        $root=[IO.Directory]::CreateDirectory((Join-Path $work 'Application')).FullName
+        $stage=[IO.Directory]::CreateDirectory((Join-Path $work 'Stage')).FullName
+        $external=Join-Path $work 'external.txt'
+        [IO.File]::WriteAllText($external,$Original)
         $installed=Join-Path $root 'file.txt'
         $null=New-Item -ItemType HardLink -Path $installed -Target $external
         Set-Content -LiteralPath $installed -Stream Zone.Identifier -Value 'test'
+        $file=[IO.FileInfo]::new($installed)
+        $acl=[IO.FileSystemAclExtensions]::GetAccessControl($file)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new('S-1-5-11'),'ReadAttributes','Allow'))
+        [IO.FileSystemAclExtensions]::SetAccessControl($file,$acl)
+        $expectedAccess=$acl.GetSecurityDescriptorSddlForm('Access')
+
         [IO.File]::WriteAllText((Join-Path $stage 'file.txt'),'new')
         $tree=Invoke-TestPrivate Get-ClcTreeInventory @($stage)
         Invoke-TestPrivate Set-ClcApplicationFiles @($root,$stage,$tree)
-        [IO.File]::ReadAllText($external) | Should -BeExactly 'old'
+        [IO.File]::ReadAllText($external) | Should -BeExactly $Original
+        [IO.File]::WriteAllText($external,'later external edit')
         [IO.File]::ReadAllText($installed) | Should -BeExactly 'new'
+        [IO.FileSystemAclExtensions]::GetAccessControl($file).GetSecurityDescriptorSddlForm('Access') |
+            Should -BeExactly $expectedAccess
     }
 
     It 'refuses a directory junction before deleting application files' {
@@ -31,21 +44,6 @@ Describe 'Deployment filesystem boundaries' {
         } finally { [IO.Directory]::Delete($junction) }
     }
 
-    It 'permits a persistent junction to separate storage and refuses an application overlap' {
-        $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'namespace')).FullName
-        $application=[IO.Directory]::CreateDirectory((Join-Path $root 'Application')).FullName
-        $deployment=[IO.Directory]::CreateDirectory((Join-Path $root 'Deployment')).FullName
-        $separate=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'data')).FullName
-        $keys=Join-Path $root 'Keys'
-        $layout=@{root=$root;application=$application;deployment=$deployment}
-        $null=New-Item -ItemType Junction -Path $keys -Target $separate
-        try { { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } | Should -Not -Throw }
-        finally { [IO.Directory]::Delete($keys) }
-        $null=New-Item -ItemType Junction -Path $keys -Target $application
-        try { { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } | Should -Throw -ErrorId 'Clc.UnsafePath*' }
-        finally { [IO.Directory]::Delete($keys) }
-    }
-
     It 'rejects a backup with unexpected bytes or additional directories' {
         $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'Application')).FullName
         $backup=Join-Path $TestDrive 'Backup'
@@ -54,5 +52,74 @@ Describe 'Deployment filesystem boundaries' {
         $null=Invoke-TestPrivate Get-ClcVerifiedBackup @($backup,$digest)
         $null=[IO.Directory]::CreateDirectory((Join-Path $backup 'unexpected'))
         { Invoke-TestPrivate Get-ClcVerifiedBackup @($backup,$digest) } | Should -Throw -ErrorId 'Clc.BackupInvalid*'
+    }
+}
+
+Describe 'Persistent storage isolation on NTFS' {
+    BeforeEach {
+        $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'namespace')).FullName
+        $layout=@{root=$root;application=(Join-Path $root 'Application');deployment=(Join-Path $root 'Deployment')}
+        $keys=Join-Path $root 'Keys'
+        $separate=Join-Path $TestDrive 'data'
+        foreach ($path in @($layout.application,$layout.deployment,$keys,$separate)) {
+            $null=[IO.Directory]::CreateDirectory($path)
+        }
+    }
+
+    It 'permits ordinary directories and top-level or nested redirects to separate storage' {
+        { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } | Should -Not -Throw
+        $top=Join-Path $root 'Logs'
+        $nested=Join-Path $keys 'store'
+        $null=New-Item -ItemType Junction -Path $top -Target $separate
+        try {
+            $null=New-Item -ItemType Junction -Path $nested -Target $separate
+            try { { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } | Should -Not -Throw }
+            finally { [IO.Directory]::Delete($nested) }
+        } finally { [IO.Directory]::Delete($top) }
+    }
+
+    It 'rejects a <Placement> redirect to <Target> with both paths in the finding' -ForEach @(
+        @{Placement='top-level';Target='application';Overlap='application'},
+        @{Placement='nested';Target='application';Overlap='application'},
+        @{Placement='nested';Target='deployment';Overlap='deployment'},
+        @{Placement='nested';Target='root';Overlap='application'}
+    ) {
+        $link=if ($Placement -ceq 'top-level') { Join-Path $root 'Logs' } else { Join-Path $keys 'store' }
+        $null=New-Item -ItemType Junction -Path $link -Target $layout[$Target]
+        try {
+            { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } |
+                Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage "*'$link'*'$($layout[$Overlap])'*"
+        } finally { [IO.Directory]::Delete($link) }
+    }
+
+    It 'follows a redirect chain and stops revisiting a separate directory cycle' {
+        $alias=Join-Path $TestDrive 'alias'
+        $store=Join-Path $keys 'store'
+        $cycle=Join-Path $separate 'back'
+        $overlap=Join-Path $separate 'overlap'
+        try {
+            $null=New-Item -ItemType Junction -Path $alias -Target $separate
+            $null=New-Item -ItemType Junction -Path $store -Target $alias
+            $null=New-Item -ItemType Junction -Path $cycle -Target $separate
+            { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } | Should -Not -Throw
+
+            $null=New-Item -ItemType Junction -Path $overlap -Target $layout.deployment
+            { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } |
+                Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage "*overlap'*'$($layout.deployment)'*"
+        } finally {
+            foreach ($link in @($overlap,$cycle,$store,$alias)) {
+                if ([IO.Directory]::Exists($link)) { [IO.Directory]::Delete($link) }
+            }
+        }
+    }
+
+    It 'rejects a nested junction whose target is missing' {
+        $link=Join-Path $keys 'missing'
+        $null=New-Item -ItemType Junction -Path $link -Target $separate
+        try {
+            [IO.Directory]::Delete($separate)
+            { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } |
+                Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage "*Could not resolve*'$link'*"
+        } finally { [IO.Directory]::Delete($link) }
     }
 }

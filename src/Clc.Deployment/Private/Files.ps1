@@ -140,6 +140,7 @@ function Set-ClcApplicationFiles {
                 $existing=[IO.File]::Open($path,'Open','Read','Read')
                 try {
                     if ($existing.Length -eq $expected.length -and
+                        [Clc.Deployment.NativeStorage]::HasSingleLink($existing.SafeFileHandle) -and
                         [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($existing)) -ceq $expected.sha256) { continue }
                 } finally { $existing.Dispose() }
             }

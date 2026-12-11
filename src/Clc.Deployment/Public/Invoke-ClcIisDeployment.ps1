@@ -42,7 +42,7 @@ function Invoke-ClcIisDeployment {
         Assert-ClcPlatform
         $layout=Get-ClcHostLayout $ApplicationId
         $null=Read-ClcTarget $layout $ApplicationId $TargetId
-        $lock=Enter-ClcDeploymentLock $layout
+        $lock=Open-ClcDeploymentLock $layout
         $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment
         Assert-ClcRunnableContext $context
         $pending=$context.state.pending

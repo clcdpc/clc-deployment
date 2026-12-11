@@ -25,7 +25,7 @@ The initializer also accepts fresh-site options for anonymous authentication, po
 
 Use a dedicated root application, its own x64 Integrated pool with one worker, an installed ASP.NET Core Hosting Bundle, and a local HTTPS readiness endpoint. The application must use in-process ASP.NET Core hosting, which can be inherited from IIS. The toolkit checks the effective hosting model before stopping a running target for replacement and before starting an installed or restored release. It verifies that the configured site and pool are stopped, automatic startup is disabled, and observed workers have exited before replacing files. Disallow overlapping recycling for applications that require one request-serving worker throughout normal recycling.
 
-Validate checks local hosting prerequisites, target isolation, directory access, the configured pool identity, and the availability of a local HTTPS binding. It can report a read-only deployment lock or a clear environment selector discrepancy. IIS startup and exact readiness establish the actual environment, certificate trust, and whether the application starts with its configured permissions. The readiness request uses the binding's hostname for TLS and HTTP over a local interface.
+Validate checks local hosting prerequisites, target isolation, directory access, the configured pool identity, and the availability of a local HTTPS binding. It reports invalid, read-only, unwritable, or busy deployment locks and can report a clear environment selector discrepancy. The lock probe leaves the file as found. IIS startup and exact readiness establish the actual environment, certificate trust, and whether the application starts with its configured permissions. The readiness request uses the binding's hostname for TLS and HTTP over a local interface.
 
 ## Runtime access policy
 
@@ -42,7 +42,7 @@ New binaries inherit from the destination directory. Replacement preserves the e
 
 ## Release and readiness formats
 
-Application metadata and manifests use `schemaVersion: 4`. They describe the source, build, target, toolkit, entry-point DLL and file inventory. `validateConfiguration` is a Boolean in the package. The workflow defaults it to false unless the consumer opts in. [Metadata schema](../schemas/release-metadata.schema.json) · [Manifest schema](../schemas/release-manifest.schema.json)
+Application metadata and manifests use `schemaVersion: 4`. They describe the source, build, target, toolkit, entry-point DLL and file inventory. `validateConfiguration` is a Boolean in the package. Publication requires it to match the protected consumer setting, which defaults to false. [Metadata schema](../schemas/release-metadata.schema.json) · [Manifest schema](../schemas/release-manifest.schema.json)
 
 The optional validator and `/health/ready` use contract version 2. See the [application integration guide](aspnetcore-integration.md) for the command, response fields, and what belongs in startup. [Validator schema](../schemas/application-validation.schema.json) · [Readiness schema](../schemas/readiness.schema.json)
 

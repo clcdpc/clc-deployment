@@ -29,7 +29,7 @@ The toolkit creates one native ProgramData root `clc-<application-id>` with `App
 
 Set the pool's approved SpecificUser credentials in IIS Manager or supply a local `PSCredential` to the initializer. Ensure the runtime account has the effective Batch or Service logon right required by IIS. Configure the expected HTTPS hostname and trusted certificate on the site. Give the runtime account access to the application resources it needs.
 
-Supply the consumer's external configuration, normally at `Config\application.json`, and provision its keys and dependencies. Keep persistent resources outside `Application`. Use the consumer's instructions for its configuration, secrets and startup prerequisites.
+Supply the consumer's external configuration, normally at `Config\application.json`, and provision its keys and dependencies. Keep persistent resources outside `Application` and `Deployment`. Redirects within `Config`, `Keys`, and `Logs` must resolve to separate local storage. The toolkit checks nested redirects and refuses targets that contain or overlap either managed directory. Use the consumer's instructions for its configuration, secrets and startup prerequisites.
 
 ## Adopt an existing host
 

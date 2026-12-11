@@ -14,7 +14,7 @@ function Restore-ClcIisDeployment {
     Assert-ClcPlatform
     $layout=Get-ClcHostLayout $ApplicationId
     $null=Read-ClcTarget $layout $ApplicationId $TargetId
-    $lock=Enter-ClcDeploymentLock $layout
+    $lock=Open-ClcDeploymentLock $layout
     $cutover=$null
     try {
         $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment

@@ -17,6 +17,16 @@ namespace Clc.Deployment {
         [DllImport("kernel32.dll", SetLastError=true)]
         private static extern bool FlushFileBuffers(SafeFileHandle file);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileStandardInfo {
+            private long allocationSize, endOfFile;
+            public uint NumberOfLinks;
+            private byte deletePending, directory;
+        }
+
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out FileStandardInfo info, uint size);
+
         [DllImport("shell32.dll", ExactSpelling=true)]
         private static extern int SHGetKnownFolderPath(in Guid id, uint flags, IntPtr token, out IntPtr path);
 
@@ -37,6 +47,13 @@ namespace Clc.Deployment {
             uint length=GetFinalPathNameByHandle(handle,result,(uint)result.Capacity,1);
             if (length==0 || length>=result.Capacity) throw new Win32Exception();
             return result.ToString();
+        }
+
+        public static bool HasSingleLink(SafeFileHandle file) {
+            const int fileStandardInfo = 1;
+            if (!GetFileInformationByHandleEx(file,fileStandardInfo,out var info,(uint)Marshal.SizeOf<FileStandardInfo>()))
+                throw new Win32Exception();
+            return info.NumberOfLinks==1;
         }
 
         public static void FlushVolume(string drive) {

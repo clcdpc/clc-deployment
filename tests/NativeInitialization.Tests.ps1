@@ -128,6 +128,15 @@ Describe 'Disposable IIS commissioning and deployment' {
             $installed.siteAutoStart | Should -BeTrue
             $installed.poolAutoStart | Should -BeTrue
 
+            $fileRedirect=Join-Path $layout.keys 'redirected-file'
+            $null=[IO.File]::CreateSymbolicLink($fileRedirect,(Join-Path $layout.application 'web.config'))
+            try {
+                $validation=Test-ClcDeploymentHost @inputs
+                $validation.ready | Should -BeFalse
+                $validation.findings.code | Should -BeExactly 'Clc.UnsafePath'
+                $validation.findings.message | Should -BeLike "*'$fileRedirect'*'$($layout.application)'*"
+            } finally { [IO.File]::Delete($fileRedirect) }
+
             $stateBefore=(Get-FileHash -LiteralPath $layout.state).Hash
             [IO.File]::WriteAllText($layout.config,'{"Portal":{"Diagnostics":{"ShowDetailsInBrowser":true}}}')
             { Invoke-ClcIisDeployment @second } | Should -Throw -ErrorId 'Clc.ConfigurationInvalid*' -ExpectedMessage '*Portal.Diagnostics.ShowDetailsInBrowser*'

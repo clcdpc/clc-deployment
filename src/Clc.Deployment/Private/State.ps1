@@ -115,17 +115,38 @@ function Get-ClcUtc {
     [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ',[Globalization.CultureInfo]::InvariantCulture)
 }
 
-function Enter-ClcDeploymentLock {
-    param($Layout)
-    Assert-ClcStoragePath $Layout.deployment -Directory
-    Assert-ClcStoragePath $Layout.lock -AllowMissing
-    try { $stream=[IO.File]::Open($Layout.lock,'OpenOrCreate','ReadWrite','None') }
-    catch { Stop-ClcError Clc.DeploymentLocked "Could not acquire '$($Layout.lock)'. Check for an active deployment and verify directory and lock-file access." }
-    if ($stream.Length -ne 0) {
-        $stream.Dispose()
-        Stop-ClcError Clc.UnsafePath "Expected an empty lock file at '$($Layout.lock)'. Preserve the unexpected file."
+function Open-ClcDeploymentLock {
+    param($Layout,[switch] $Probe)
+    $path=$Layout.lock
+    $stream=$null
+    try {
+        Assert-ClcStoragePath $path -AllowMissing
+        $attributes=Get-ClcPathAttributes $path
+        if ($Probe -and $null -eq $attributes) { return }
+        if ($attributes -band [IO.FileAttributes]::ReadOnly) {
+            Stop-ClcError Clc.InsufficientAccess "Clear the Read-only attribute on '$path' so the deployment lock can be opened for writing."
+        }
+        $mode=if ($Probe) { 'Open' } else { 'OpenOrCreate' }
+        $share=if ($Probe) { 'ReadWrite, Delete' } else { 'None' }
+        $stream=[IO.File]::Open($path,$mode,'ReadWrite',$share)
+        if ($stream.Length -ne 0) { Stop-ClcError Clc.UnsafePath "Expected an empty lock file at '$path'. Preserve the unexpected file." }
+        if (-not $Probe) {
+            $held=$stream
+            $stream=$null
+            return $held
+        }
+    } catch [UnauthorizedAccessException] {
+        Stop-ClcError Clc.InsufficientAccess "Could not open deployment lock '$path' for writing. Check access for the deployment account."
+    } catch [IO.IOException] {
+        $cause=$_.Exception.GetBaseException()
+        if ($Probe -and $cause -is [IO.FileNotFoundException]) { return }
+        if (($cause.HResult -band 0xffff) -in 32,33) {
+            Stop-ClcError Clc.DeploymentLocked "Deployment lock '$path' is busy. Wait for the active deployment or close the conflicting file handle."
+        }
+        Stop-ClcError Clc.StorageFailed "Could not open deployment lock '$path'. Check the path and local storage."
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
     }
-    return $stream
 }
 
 function Get-ClcAttemptPaths {

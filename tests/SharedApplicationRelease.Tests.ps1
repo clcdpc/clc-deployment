@@ -125,6 +125,67 @@ Describe 'Authenticated consumer runtime configuration and deployment routing' {
     }
 }
 
+Describe 'Validator opt-in at application publication' {
+    BeforeAll {
+        . "$PSScriptRoot/Support.ps1"
+        $inputs=New-TestPublish $TestDrive
+        $metadata=Get-TestMetadata
+        $metadata.source.commit='a'*40
+        $metadata.builder.sourceCommit='b'*40
+        $dll=Join-Path $inputs.PublishRoot 'Probe.dll'
+        [IO.File]::Delete($dll)
+        Add-Type -OutputAssembly $dll -TypeDefinition @"
+using System.Reflection;
+[assembly: AssemblyMetadata("Clc.ApplicationId", "$($metadata.applicationId)")]
+[assembly: AssemblyMetadata("Clc.ReleaseId", "$($metadata.releaseId)")]
+[assembly: AssemblyMetadata("Clc.SourceCommit", "$($metadata.source.commit)")]
+[assembly: AssemblyMetadata("Clc.IdentityKind", "Release")]
+public sealed class ClcPublicationValidatorFixture {}
+"@
+        $archives=@{}
+        foreach ($enabled in @($true,$false)) {
+            $metadata.validateConfiguration=$enabled
+            Write-TestJson $inputs.MetadataPath $metadata
+            $inputs.OutputPath=Join-Path $TestDrive "validator-$enabled.zip"
+            $archives[$enabled]=(New-ClcRelease @inputs).archivePath
+        }
+        $settings=@{contractVersion=4;requiredToolkitContractVersion=4;applicationId=$metadata.applicationId;
+            repository=$metadata.source.repository;integrationBranch='master';devRuntimeEnvironment='Production';
+            producer=@{workflowPath=$metadata.build.workflowPath;job=$metadata.build.job};
+            orchestration=@{sharedRevision=$metadata.builder.sourceCommit}}
+        $source=@{identity=@{channel='DEV';releaseId=$metadata.releaseId;
+            repository=$metadata.source.repository;sourceCommit=$metadata.source.commit}}
+        $producer=@{workflowPath=$metadata.build.workflowPath;runId=$metadata.build.runId;
+            runAttempt=$metadata.build.runAttempt;buildJob=$metadata.build.job}
+    }
+
+    It 'checks protected <Setting> against manifest <ManifestFlag> before publishing' -ForEach @(
+        @{Setting='true';ManifestFlag=$true;Expected=$true},
+        @{Setting='false';ManifestFlag=$false;Expected=$true},
+        @{Setting='omitted';ManifestFlag=$false;Expected=$true},
+        @{Setting='false';ManifestFlag=$true;Expected=$false},
+        @{Setting='true';ManifestFlag=$false;Expected=$false},
+        @{Setting='omitted';ManifestFlag=$true;Expected=$false}
+    ) {
+        $config=$settings.Clone()
+        if ($Setting -cne 'omitted') { $config.validateConfiguration=$Setting -ceq 'true' }
+        $configuration=Read-ClcConsumerConfiguration -Bytes ([Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json -Depth 4)))
+        if ($Expected) {
+            (Get-ClcVerifiedPackage $configuration $source $producer $archives[$ManifestFlag]).integrityVerified | Should -BeTrue
+        } else {
+            { Get-ClcVerifiedPackage $configuration $source $producer $archives[$ManifestFlag] } |
+                Should -Throw -ExpectedMessage '*validateConfiguration differs from the protected consumer configuration*'
+        }
+    }
+
+    It 'rejects a string validator setting without coercion' {
+        $config=$settings.Clone()
+        $config.validateConfiguration='false'
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json -Depth 4))
+        { Read-ClcConsumerConfiguration -Bytes $bytes } | Should -Throw -ErrorId 'Clc.InvalidContract*'
+    }
+}
+
 Describe 'Shared application source eligibility' {
     BeforeEach { New-ApplicationReleaseFixture }
     It 'classifies supported semantic releases independently from deployment authority' -ForEach @(
