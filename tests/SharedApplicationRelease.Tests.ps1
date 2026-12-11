@@ -190,7 +190,10 @@ public sealed class ClcPublicationValidatorFixture {}
         @{Case='a parent file that sorts before its child';Names=@('Assets','assets/icon.txt');Code='Clc.InvalidContract*'},
         @{Case='a nested parent file';Names=@('media/Assets/icons/icon.txt','media/assets');Code='Clc.InvalidContract*'},
         @{Case='case-insensitive duplicate files';Names=@('Assets/icon.txt','assets/ICON.txt');Code='Clc.UnsafeArchive*'},
-        @{Case='ordinary sibling files';Names=@('assets/icon.txt','assets/label.txt');Code=$null}
+        @{Case='inconsistent sibling directory spelling';Names=@('Assets/icon.txt','assets/label.txt');Code='Clc.InvalidContract*'},
+        @{Case='inconsistent nested directory spelling';Names=@('media/Assets/icons/icon.txt','media/assets/label.txt');Code='Clc.InvalidContract*'},
+        @{Case='ordinary sibling files';Names=@('assets/icon.txt','assets/label.txt');Code=$null},
+        @{Case='consistent nested directory spelling';Names=@('media/Assets/icons/icon.txt','media/Assets/label.txt');Code=$null}
     ) {
         $entries=@(Get-TestZipEntries $archives[$false])
         $manifest=$entries | Where-Object name -ceq 'manifest.json'

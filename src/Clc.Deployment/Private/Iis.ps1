@@ -16,9 +16,14 @@ function Resolve-ClcIisContentPath {
         $server=$Matches[1]; $name=$Matches[2]; $relative=[string]$Matches[3]
         $local=$server -in @('localhost','127.0.0.1',[Environment]::MachineName)
         if ($ResolveNamedShare -and -not $local) {
-            $hostNames=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
-            $local=$server -ieq $hostNames.HostName -or
-                ($hostNames.DomainName -and $server -ieq "$($hostNames.HostName).$($hostNames.DomainName)")
+            $address=$null
+            if ([ipaddress]::TryParse($server,[ref]$address)) {
+                $local=$address -in @(Get-ClcLocalUnicastAddresses)
+            } else {
+                $hostNames=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+                $local=$server -ieq $hostNames.HostName -or
+                    ($hostNames.DomainName -and $server -ieq "$($hostNames.HostName).$($hostNames.DomainName)")
+            }
         }
         if (-not $local) { return }
         if ($name -match '^[a-z]\$$') {

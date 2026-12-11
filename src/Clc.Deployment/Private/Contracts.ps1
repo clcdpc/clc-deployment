@@ -210,8 +210,14 @@ function Assert-ClcFiles {
         if ($total -gt 1073741824) { Stop-ClcError Clc.InvalidContract }
         $prior = $file.path
     }
+    $directories = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($path in $seen) {
-        foreach ($prefix in (Get-ClcNamePrefixes $path)) { if ($seen.Contains($prefix)) { Stop-ClcError Clc.InvalidContract } }
+        foreach ($prefix in (Get-ClcNamePrefixes $path)) {
+            if ($seen.Contains($prefix)) { Stop-ClcError Clc.InvalidContract }
+            if (-not $directories.TryAdd($prefix,$prefix) -and -not [StringComparer]::Ordinal.Equals($directories[$prefix],$prefix)) {
+                Stop-ClcError Clc.InvalidContract 'Package paths use inconsistent capitalization for the same directory.'
+            }
+        }
     }
 }
 

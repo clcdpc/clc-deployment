@@ -6,7 +6,7 @@ Use Windows Server 2022 x64, stable x64 PowerShell 7.6.6 or later within 7.x, II
 
 Select an [immutable toolkit revision or a verified distribution](installation.md). For GitHub, configure the target environment, runner and release authorization. [GitHub setup](github-setup.md)
 
-Keep other IIS content roots separate from the managed `Application` directory. The overlap check resolves drive paths, local administrative drive shares, and named local SMB shares with optional paths beneath them. It recognizes `localhost`, `127.0.0.1`, the Windows computer name, and the locally configured DNS host name and fully qualified name. Administrators must verify separation for content configured through custom aliases, DFS, or other remote paths.
+Keep other IIS content roots separate from the managed `Application` directory. The overlap check resolves drive paths, local administrative drive shares, and named local SMB shares with optional paths beneath them. It recognizes `localhost`, `127.0.0.1`, literal IP addresses assigned to active local interfaces, the Windows computer name, and the locally configured DNS host name and fully qualified name. Administrators must verify separation for content configured through custom aliases, DFS, or other remote paths.
 
 ## Preview and initialize
 

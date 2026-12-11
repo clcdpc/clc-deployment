@@ -42,12 +42,16 @@ Describe 'IIS target selection' {
         @{Case='a named share at an ancestor';Root='host';Server='127.0.0.1';Suffix='';Conflict=$true;Lookups=1},
         @{Case='a relative path under a named share';Root='host';Server=[Environment]::MachineName;Suffix='\Application\assets';Conflict=$true;Lookups=1},
         @{Case='an unrelated named share';Root='exports';Server='localhost';Suffix='';Conflict=$false;Lookups=1},
+        @{Case='an overlapping share at a local IPv4 address';Root='host\Application';Server='192.0.2.18';Suffix='';Conflict=$true;Lookups=1},
+        @{Case='an unrelated share at a local IPv4 address';Root='exports';Server='192.0.2.18';Suffix='';Conflict=$false;Lookups=1},
+        @{Case='a remote IPv4 address';Root='host\Application';Server='198.51.100.18';Suffix='';Conflict=$false;Lookups=0},
         @{Case='an administrative drive share';Root='';Server='localhost';Suffix='';Conflict=$true;Lookups=0},
         @{Case='an unrelated remote share';Root='';Server='unrelated.example.invalid';Suffix='';Conflict=$false;Lookups=0}
     ) {
         $application=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'host\Application')).FullName
         $null=[IO.Directory]::CreateDirectory((Join-Path $application 'assets'))
         if ($Root) { $sharePath=[IO.Directory]::CreateDirectory((Join-Path $TestDrive $Root)).FullName }
+        Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment { [ipaddress]'192.0.2.18' }
         Mock Get-SmbShare -ModuleName Clc.Deployment { @{Name=$Name;Path=$sharePath} }
         $path=if ($Case -ceq 'an administrative drive share') {
             '\\localhost\'+$application.Substring(0,1)+'$\'+$application.Substring(3)

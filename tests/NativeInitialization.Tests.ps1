@@ -156,10 +156,14 @@ Describe 'Disposable IIS commissioning and deployment' {
             { Invoke-ClcIisDeployment @incomplete } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*in-process ASP.NET Core hosting*'
             $failed=Get-Content -LiteralPath $layout.state -Raw | ConvertFrom-Json
 
+            $ipv4=Invoke-TestPrivate Get-ClcLocalUnicastAddresses | Where-Object {
+                $_.AddressFamily -eq 'InterNetwork' -and -not [ipaddress]::IsLoopback($_)
+            } | Select-Object -First 1
+            $ipv4 | Should -Not -BeNullOrEmpty
             $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
             try { $share=New-SmbShare -Name $name -Path $layout.application -ReadAccess $identity.Name -Temporary }
             finally { $identity.Dispose() }
-            $sharePath="\\localhost\$name"
+            $sharePath="\\$ipv4\$name"
             try {
                 $manager=Invoke-TestPrivate Open-ClcIis
                 try {
@@ -178,7 +182,7 @@ Describe 'Disposable IIS commissioning and deployment' {
                 { Invoke-ClcIisDeployment @second } | Should -Throw -ErrorId 'Clc.IisConflict*' -ExpectedMessage $expected
                 { Restore-ClcIisDeployment @inputs -AttemptId $failed.pending.attemptId -Reason 'native-fixture' } |
                     Should -Throw -ErrorId 'Clc.IisConflict*' -ExpectedMessage $expected
-                Write-Host 'Verified rejection of a local SMB content overlap during Preview, Validate, deployment and restore.'
+                Write-Host 'Verified rejection of an SMB content overlap via a local IPv4 address during Preview, Validate, deployment and restore.'
             } finally {
                 try {
                     $manager=Invoke-TestPrivate Open-ClcIis

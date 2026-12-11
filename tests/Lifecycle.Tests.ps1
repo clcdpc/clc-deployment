@@ -99,6 +99,7 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
         Should -Invoke Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -Times 0 -Exactly
         $dll=Join-Path $layout.application 'Probe.dll'
         [IO.File]::WriteAllText($dll,'administrator edit')
+        Set-Content -LiteralPath $dll -Stream 'fixture-note' -Value 'harmless metadata'
         $upgrade=New-LifecycleRelease 2
         $result=Invoke-ClcIisDeployment @upgrade
         [IO.File]::ReadAllText((Join-Path $result.backupPath 'Probe.dll')) | Should -BeExactly 'administrator edit'

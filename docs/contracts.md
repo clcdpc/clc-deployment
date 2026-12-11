@@ -44,6 +44,8 @@ New binaries inherit from the destination directory. Replacement preserves the e
 
 Application metadata and manifests use `schemaVersion: 4`. They describe the source, build, target, toolkit, entry-point DLL and file inventory. `validateConfiguration` is a Boolean in the package. Publication requires it to match the protected consumer setting, which defaults to false. [Metadata schema](../schemas/release-metadata.schema.json) · [Manifest schema](../schemas/release-manifest.schema.json)
 
+The manifest verifies ordinary application file contents by length and SHA-256. Backup and restore verify ordinary file contents and the expected directory structure. Named NTFS alternate data streams are outside the verified payload, and their preservation, removal, and restoration are unspecified. Store required state and persistent data in ordinary files or another application-managed data store outside `Application`.
+
 The optional validator and `/health/ready` use contract version 2. See the [application integration guide](aspnetcore-integration.md) for the command, response fields, and what belongs in startup. [Validator schema](../schemas/application-validation.schema.json) · [Readiness schema](../schemas/readiness.schema.json)
 
 The target's protected `Deployment\state.json` contains the latest successful receipt and any unresolved cutover. `host.json` records the selected site, pool, application and target. The deployment lock covers state reads and mutations. Backups live under `Deployment\attempt-<ID>\backup`. Follow the [recovery runbook](deployment.md) when a cutover is interrupted.
