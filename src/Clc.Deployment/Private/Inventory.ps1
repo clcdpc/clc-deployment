@@ -1,4 +1,4 @@
-$script:ClcLimits = @{ Json = 4194304L; Compressed = 1073741824L; Entries = 20000L; Expanded = 1073741824L; File = 268435456L; Ratio = 100L; Seconds = 300 }
+$script:ClcLimits = @{ Json = 4194304L; Compressed = 1073741824L; Entries = 20000L; Expanded = 1073741824L; File = 268435456L; Seconds = 300 }
 
 function Get-ClcBytesHash {
     param([byte[]] $Bytes)
@@ -64,55 +64,10 @@ function Assert-ClcPublishName {
         ($leaf -imatch '\.(ps1|psm1|psd1)$')) { Stop-ClcError Clc.UnsafeArchive }
 }
 
-function Get-ClcPublishInventory {
-    param($Root, [Collections.Generic.List[IDisposable]] $Handles, [Diagnostics.Stopwatch] $Clock,
-        [AllowNull()][object[]] $ExpectedFiles=$null)
-    $queue = [Collections.Generic.Queue[string]]::new()
-    $queue.Enqueue($Root.CanonicalPath)
-    $files = [Collections.Generic.List[object]]::new()
-    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $entries = 0
-    $total = 0L
-    while ($queue.Count -gt 0) {
-        Assert-ClcDeadline $Clock
-        $directory = $queue.Dequeue()
-        foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($directory)) {
-            Assert-ClcDeadline $Clock
-            $entries++
-            if ($entries -gt $script:ClcLimits.Entries) { Stop-ClcError Clc.UnsafeArchive }
-            $relative = $entry.Substring($Root.CanonicalPath.Length + 1).Replace('\', '/')
-            Assert-ClcPublishName $relative
-            if (-not $seen.Add($relative)) { Stop-ClcError Clc.UnsafePath }
-            $attributes = [IO.File]::GetAttributes($entry)
-            if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Stop-ClcError Clc.UnsafePath }
-            if (($attributes -band [IO.FileAttributes]::Directory) -ne 0) {
-                $null = Get-ClcPathObservation $entry $Handles -Directory
-                $queue.Enqueue($entry)
-            } else {
-                if ($files.Count + 1 -ge $script:ClcLimits.Entries) { Stop-ClcError Clc.UnsafeArchive }
-                $facts = Get-ClcPathObservation $entry $Handles
-                $stream = Open-ClcReadFile $entry $facts $Handles
-                $digest = Read-ClcStream $stream $script:ClcLimits.File $Clock
-                $stream.Position = 0
-                $total += $digest.length
-                if ($total -gt $script:ClcLimits.Expanded) { Stop-ClcError Clc.UnsafeArchive }
-                $files.Add(@{ path = 'application/' + $relative; length = $digest.length; sha256 = $digest.sha256; stream = $stream; facts = $facts })
-            }
-        }
-    }
-    $paths = [string[]] @($files | ForEach-Object { $_.path })
-    [Array]::Sort($paths, [StringComparer]::Ordinal)
-    $lookup = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-    foreach ($file in $files) { $lookup.Add($file.path, $file) }
-    $ordered = [Collections.Generic.List[object]]::new()
-    foreach ($path in $paths) { $ordered.Add($lookup[$path]) }
-    return ,$ordered.ToArray()
-}
-
 function ConvertTo-ClcManifestBytes {
     param($Metadata, [object[]] $Files)
     $manifest = [ordered]@{ contractFamily = 'clc-iis-release'; schemaVersion = $Metadata.schemaVersion; recordKind = 'release-manifest' }
-    foreach ($key in @('applicationId','targetId','releaseId','source','build','builder','runtime','changeKind','validation','readinessContractVersion')) {
+    foreach ($key in @('applicationId','targetId','releaseId','source','build','builder','runtime','changeKind','entryPoint','validateConfiguration','readinessContractVersion')) {
         $value = $Metadata[$key]
         # Normalize known nested property order, regardless of metadata input order.
         $nestedKeys = switch ($key) {
@@ -120,7 +75,6 @@ function ConvertTo-ClcManifestBytes {
             build { @('workflowPath','runId','runAttempt','job','sdkVersion','dependencyLockSha256') }
             builder { @('module','version','sourceCommit','distributionSha256') }
             runtime { @('framework','rid','architecture','hostingModel','workerLimit') }
-            validation { @('contractVersion','entryPoint') }
         }
         if ($null -ne $nestedKeys) {
             $nested = [ordered]@{}
@@ -148,8 +102,12 @@ function Assert-ClcWebConfig {
         $xml = [Xml.XmlDocument]::new()
         $xml.XmlResolver = $null
         $xml.Load($reader)
-        # Applications validate IIS semantics in their own CI. Shared checks only
-        # bound and parse the exact inventoried bytes without DTD/entity resolution.
+        $sections=$xml.SelectNodes("/configuration/system.webServer/aspNetCore | /configuration/location[@path='.' or @path='' or not(@path)]/system.webServer/aspNetCore")
+        foreach ($section in $sections) {
+            if ($section.GetAttribute('hostingModel').Trim() -ieq 'outofprocess') {
+                Stop-ClcError Clc.IisSettings 'Package web.config selects out-of-process hosting. Publish the application with in-process ASP.NET Core hosting.'
+            }
+        }
     } catch {
         if ($_.FullyQualifiedErrorId -like 'Clc.*') { throw }
         Stop-ClcError Clc.UnsafeArchive

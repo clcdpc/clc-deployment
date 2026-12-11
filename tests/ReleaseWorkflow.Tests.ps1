@@ -117,14 +117,14 @@ Describe 'Shared release workflow permissions and artifact identity' {
         $commissioning | Should -Not -Match 'CLC_RUNTIME_PASSWORD|secrets[.\[]|RuntimeCredential'
         $wrapper=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot 'tools/release/Invoke-ClcHostCommissioning.ps1') -Raw
         $wrapper | Should -Not -Match 'RuntimeCredential|SecureString|PSCredential'
-        foreach ($workflowName in @('application-build.yml','application-release.yml','application-deploy.yml')) {
+        foreach ($workflowName in @('application-build.yml','application-release.yml')) {
             Get-Content -LiteralPath (Join-Path $script:RepositoryRoot ".github/workflows/$workflowName") -Raw |
                 Should -Not -Match 'CLC_RUNTIME_PASSWORD'
         }
     }
 
     It 'queues commissioning and tagged deployment in the same serialized target group' {
-        $paths=@('.github/workflows/application-deploy.yml','docs/examples/shared-host-commissioning.yml')
+        $paths=@('.github/workflows/application-release.yml','docs/examples/shared-host-commissioning.yml')
         $sources=@('route','admit')
         for ($index=0; $index -lt $paths.Count; $index++) {
             $group='clc-application-${{ github.repository }}-${{ needs.'+$sources[$index]+'.outputs.target-id }}'
@@ -253,52 +253,24 @@ Describe 'Shared release workflow permissions and artifact identity' {
 }
 
 Describe 'Tag-authoritative consumer release chain' {
-    It 'runs all three stages from the tag and propagates build and publication failures' -ForEach @(
+    It 'qualifies the exact producer before invoking the shared release workflow in <Example>' -ForEach @(
         @{Example='shared-conventional-build.yml'},@{Example='shared-prequalified-build.yml'},@{Example='shared-application-deploy.yml'}
     ) {
         $text=Normalize-WorkflowLineEndings ([IO.File]::ReadAllText((Join-Path $script:RepositoryRoot ('docs/examples/'+$Example))))
         $text | Should -Match "(?m)^    tags: \['v\*'\]$"
         $text | Should -Not -Match '(?m)^  (workflow_run|workflow_dispatch):|^    branches:'
-        $publication=[regex]::Match($text,'(?ms)^  publication:\n(?<body>.*?)(?=^  deployment:)').Groups['body'].Value
-        $deployment=[regex]::Match($text,'(?ms)^  deployment:\n(?<body>.*)\z').Groups['body'].Value
+        $publication=[regex]::Match($text,'(?ms)^  publication:\n(?<body>.*)\z').Groups['body'].Value
         $publication | Should -Match '(?m)^    needs: package$'
-        $deployment | Should -Match '(?m)^    needs: publication$'
-        foreach ($job in @($publication,$deployment)) {
-            $job | Should -Not -Match '(?m)^    if:|continue-on-error:|always\('
-            $job | Should -Match 'reference: \$\{\{ github.ref_name \}\}'
-            $job | Should -Match 'source-commit: \$\{\{ github.sha \}\}'
-        }
-        foreach ($key in @('producer-run-id','producer-run-attempt','artifact-id')) {
-            $publication | Should -Match ([regex]::Escape($key+': ${{ fromJSON(needs.package.outputs.'+$key+') }}'))
-            $deployment | Should -Match ([regex]::Escape($key+': ${{ fromJSON(needs.publication.outputs.'+$key+') }}'))
-        }
+        $publication | Should -Match 'reference: \$\{\{ github.ref_name \}\}'
+        $publication | Should -Match 'source-commit: \$\{\{ github.sha \}\}'
+        $publication | Should -Match 'artifact-id: \$\{\{ fromJSON\(needs.package.outputs.artifact-id\) \}\}'
     }
-    It 'exports the producer and upload identities from both package routes and the verified publication' {
-        $build=Get-Content (Join-Path $script:RepositoryRoot '.github/workflows/application-build.yml') -Raw
-        $custom=Get-Content (Join-Path $script:RepositoryRoot 'docs/examples/shared-prequalified-build.yml') -Raw
-        $release=Get-Content (Join-Path $script:RepositoryRoot '.github/workflows/application-release.yml') -Raw
-        foreach ($key in @('producer-run-id','producer-run-attempt','artifact-id')) {
-            $stepKey=$key.Replace('-','_')
-            $origin=if ($key -ceq 'artifact-id') {'upload.outputs.artifact-id'} else {'package.outputs.'+$stepKey}
-            foreach ($text in @($build,$custom)) {
-                $text | Should -Match ([regex]::Escape($key+': ${{ steps.'+$origin+' }}'))
-                $text | Should -Match '(?m)^      - id: upload\r?\n        uses: actions/upload-artifact@'
-            }
-            $build | Should -Match ([regex]::Escape('value: ${{ jobs.build.outputs.'+$key+' }}'))
-            $release | Should -Match ([regex]::Escape('value: ${{ jobs.release.outputs.'+$key+' }}'))
-            $release | Should -Match ([regex]::Escape($key+': ${{ steps.publication.outputs.'+$stepKey+' }}'))
-        }
-    }
-    It 'keeps deployment labels-only and authenticates current-run identity in every bootstrap' {
-        foreach ($name in @('build','release','deploy')) {
-            $text=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot ('.github/workflows/application-'+$name+'.yml')) -Raw
-            $text | Should -Match "'run_id','run_attempt'"
-            $text | Should -Not -Match 'runner-group|runnerGroup|inputs.automatic'
-        }
-        $deployment=Get-Content -LiteralPath (Join-Path $script:RepositoryRoot '.github/workflows/application-deploy.yml') -Raw
-        $deployment | Should -Match 'runs-on: \$\{\{ fromJSON\(needs.route.outputs.runner-labels\) \}\}'
-        $deployment | Should -Match '(?m)^    environment: \$\{\{ needs\.route\.outputs\.environment \}\}\r?$'
-        $deployment | Should -Not -Match '(?m)^\s+deployment:\s*false'
-        $deployment | Should -Not -Match '(?m)^    runs-on:\r?\n      group:'
+    It 'passes the exact verified digest directly from publication to routing and deployment' {
+        $workflow=Normalize-WorkflowLineEndings (Get-Content (Join-Path $script:RepositoryRoot '.github/workflows/application-release.yml') -Raw)
+        $workflow | Should -Match '(?m)^      archive-sha256: \$\{\{ steps\.publication\.outputs\.archive_sha256 \}\}$'
+        $workflow | Should -Match '(?m)^  route:\n    needs: release$'
+        $workflow | Should -Match '(?m)^  deploy:\n    needs: \[release, route\]$'
+        $workflow | Should -Match 'runs-on: \$\{\{ fromJSON\(needs.route.outputs.runner-labels\) \}\}'
+        @([regex]::Matches($workflow,'needs\.release\.outputs\.archive-sha256')).Count | Should -Be 2
     }
 }

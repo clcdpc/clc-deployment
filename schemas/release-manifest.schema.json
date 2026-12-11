@@ -16,10 +16,11 @@
     "builder",
     "runtime",
     "changeKind",
-    "validation",
     "readinessContractVersion",
     "files",
-    "inventorySha256"
+    "inventorySha256",
+    "entryPoint",
+    "validateConfiguration"
   ],
   "properties": {
     "contractFamily": {
@@ -27,7 +28,7 @@
     },
     "schemaVersion": {
       "type": "integer",
-      "const": 3
+      "const": 4
     },
     "recordKind": {
       "const": "release-manifest"
@@ -53,12 +54,9 @@
     "changeKind": {
       "const": "files-only"
     },
-    "validation": {
-      "$ref": "#/$defs/validation"
-    },
     "readinessContractVersion": {
       "type": "integer",
-      "const": 1
+      "const": 2
     },
     "files": {
       "$ref": "#/$defs/files"
@@ -75,6 +73,12 @@
           "type": "null"
         }
       ]
+    },
+    "entryPoint": {
+      "$ref": "#/$defs/dll"
+    },
+    "validateConfiguration": {
+      "type": "boolean"
     }
   },
   "$defs": {
@@ -233,27 +237,10 @@
         }
       }
     },
-    "validation": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "contractVersion",
-        "entryPoint"
-      ],
-      "properties": {
-        "contractVersion": {
-          "type": "integer",
-          "const": 1
-        },
-        "entryPoint": {
-          "$ref": "#/$defs/dll"
-        }
-      }
-    },
     "dll": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 240,
+      "maxLength": 255,
       "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*\\.dll$",
       "not": {
         "pattern": "(?:^|/)(?:\\.{1,2}|\\.[cC][lL][cC]-[^/]*|(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9]|[lL][pP][tT][1-9])(?:\\.[^/]*)?)(?:/|$)|\\.(?:/|$)"
@@ -292,12 +279,7 @@
     },
     "payloadPath": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 240,
-      "pattern": "^application/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$",
-      "not": {
-        "pattern": "(?:^|/)(?:\\.{1,2}|\\.[cC][lL][cC]-[^/]*|(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9]|[lL][pP][tT][1-9])(?:\\.[^/]*)?)(?:/|$)|\\.(?:/|$)"
-      }
+      "pattern": "^application/[^/\\\\:]+(?:/[^/\\\\:]+)*$"
     }
   }
 }

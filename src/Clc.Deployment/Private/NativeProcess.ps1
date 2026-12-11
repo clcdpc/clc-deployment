@@ -1,222 +1,253 @@
-# Native boundaries contain no application launch or IIS mutation operation.
-if ($null -eq ('Clc.Host.Native' -as [type])) {
+# Windows account lookup distinguishes users from groups and aliases.
+if ($null -eq ('Clc.Host.Account' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
-using System.IO;
-using System.Diagnostics;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
-using System.Security.AccessControl;
 using System.Security.Principal;
-using System.Threading.Tasks;
-using Microsoft.Win32.SafeHandles;
+using System.Text;
+
 namespace Clc.Host {
-    public sealed class ProcessFacts {
-        public uint ProcessId;
-        public long CreationFileTime;
-        public bool Exited;
-        public uint ExitCode;
-    }
-    public static class Native {
-        [DllImport("kernel32.dll", SetLastError=true)]
-        private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
-        [DllImport("kernel32.dll", SetLastError=true)]
-        private static extern bool GetProcessTimes(SafeProcessHandle h, out long created, out long exited, out long kernel, out long user);
-        [DllImport("kernel32.dll", SetLastError=true)]
-        private static extern uint WaitForSingleObject(SafeProcessHandle h, uint milliseconds);
-        [DllImport("kernel32.dll", SetLastError=true)]
-        private static extern bool GetExitCodeProcess(SafeProcessHandle h, out uint code);
-        [DllImport("kernel32.dll", SetLastError=true)]
-        private static extern bool TerminateProcess(SafeProcessHandle h, uint code);
+    public static class Account {
         [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
         private static extern bool LookupAccountNameW(string system, string account, [Out] byte[] sid, ref uint sidLength,
-            System.Text.StringBuilder domain, ref uint domainLength, out int use);
-        private static Exception Failure() { return new IOException("Required Windows observation failed."); }
+            StringBuilder domain, ref uint domainLength, out int use);
+
         public static string ResolveUserSid(string account) {
-            if (String.IsNullOrWhiteSpace(account) || account.IndexOf('\0') >= 0) throw Failure();
             uint sidLength=0, domainLength=0;
             if (LookupAccountNameW(null,account,null,ref sidLength,null,ref domainLength,out _) ||
-                Marshal.GetLastWin32Error()!=122) throw Failure(); // ERROR_INSUFFICIENT_BUFFER
+                Marshal.GetLastWin32Error()!=122) throw new Win32Exception();
             var sid=new byte[sidLength];
-            var domain=new System.Text.StringBuilder((int)domainLength);
-            if (!LookupAccountNameW(null,account,sid,ref sidLength,domain,ref domainLength,out int use) ||
-                use!=1) throw Failure(); // SidTypeUser
+            if (!LookupAccountNameW(null,account,sid,ref sidLength,new StringBuilder((int)domainLength),ref domainLength,out int use))
+                throw new Win32Exception();
+            if (use!=1) throw new ArgumentException("A Windows user account is required.");
             return new SecurityIdentifier(sid,0).Value;
-        }
-        public static ProcessFacts Observe(SafeProcessHandle h, uint pid) {
-            long created, exited, kernel, user; uint code;
-            if (!GetProcessTimes(h,out created,out exited,out kernel,out user)) throw Failure();
-            uint wait = WaitForSingleObject(h,0);
-            if (wait != 0 && wait != 258) throw Failure();
-            if (!GetExitCodeProcess(h,out code)) throw Failure();
-            return new ProcessFacts { ProcessId=pid, CreationFileTime=created, Exited=wait==0, ExitCode=code };
-        }
-        public static ProcessFacts Lookup(uint pid) {
-            using (var h = OpenProcess(0x00101000,false,pid)) {
-                if (h.IsInvalid) {
-                    if (Marshal.GetLastWin32Error()==87) return null; // PID absent, not access denied.
-                    throw Failure();
-                }
-                return Observe(h,pid);
-            }
-        }
-        public static ProcessFacts Wait(Process p, long expected, uint milliseconds, bool terminate) {
-            return Wait(p,expected,milliseconds,terminate,30000);
-        }
-        public static ProcessFacts Wait(Process p, long expected, uint milliseconds, bool terminate, uint terminationMilliseconds) {
-            var before = Observe(p.SafeHandle,(uint)p.Id);
-            if (before.CreationFileTime != expected) throw Failure();
-            uint wait = WaitForSingleObject(p.SafeHandle,milliseconds);
-            if (wait==258 && terminate) {
-                if (!TerminateProcess(p.SafeHandle,0xE0000001) && WaitForSingleObject(p.SafeHandle,0)!=0) throw Failure();
-                wait = WaitForSingleObject(p.SafeHandle,terminationMilliseconds);
-            }
-            if (wait!=0) throw Failure();
-            return Observe(p.SafeHandle,(uint)p.Id);
-        }
-        [StructLayout(LayoutKind.Sequential)] private struct Luid { public uint Low; public int High; }
-        [StructLayout(LayoutKind.Sequential)] private struct Request { public uint Desired; public IntPtr Self, Types; public uint Count; public IntPtr Optional; }
-        [StructLayout(LayoutKind.Sequential)] private struct Reply { public uint Count; public IntPtr Granted, Sacl, Error; }
-        [DllImport("authz.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-        private static extern bool AuthzInitializeResourceManager(uint flags, IntPtr a, IntPtr b, IntPtr c, string name, out IntPtr rm);
-        [DllImport("authz.dll", SetLastError=true)]
-        private static extern bool AuthzInitializeContextFromToken(uint flags, IntPtr token, IntPtr rm, IntPtr expires, Luid id, IntPtr args, out IntPtr context);
-        [DllImport("authz.dll", SetLastError=true)]
-        private static extern bool AuthzAccessCheck(uint flags, IntPtr context, ref Request request, IntPtr audit, byte[] sd, IntPtr optional, uint count, ref Reply reply, IntPtr results);
-        [DllImport("authz.dll")] private static extern bool AuthzFreeContext(IntPtr context);
-        [DllImport("authz.dll")] private static extern bool AuthzFreeResourceManager(IntPtr rm);
-        [StructLayout(LayoutKind.Sequential)] private struct GenericMapping { public uint Read, Write, Execute, All; }
-        [DllImport("advapi32.dll", SetLastError=true)]
-        private static extern bool CreatePrivateObjectSecurityEx(byte[] parent, byte[] creator, out IntPtr child,
-            IntPtr type, bool container, uint flags, IntPtr token, ref GenericMapping mapping);
-        [DllImport("advapi32.dll")] private static extern bool DestroyPrivateObjectSecurity(ref IntPtr descriptor);
-        [DllImport("advapi32.dll")] private static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
-
-        public static byte[] InheritedDescriptor(byte[] parent, bool directory) {
-            // Use the deployment token's defaults and CREATOR OWNER/GROUP substitution as NTFS does.
-            using var runner=WindowsIdentity.GetCurrent();
-            var mapping=new GenericMapping { Read=0x120089, Write=0x120116, Execute=0x1200a0, All=0x1f01ff };
-            // SEF_DACL_AUTO_INHERIT | SEF_AVOID_PRIVILEGE_CHECK | SEF_AVOID_OWNER_CHECK (in-memory only).
-            if (!CreatePrivateObjectSecurityEx(parent,null,out var child,IntPtr.Zero,directory,0x19,runner.Token,ref mapping)) throw Failure();
-            try {
-                var descriptor=new byte[GetSecurityDescriptorLength(child)];
-                Marshal.Copy(child,descriptor,0,descriptor.Length);
-                return descriptor;
-            } finally { DestroyPrivateObjectSecurity(ref child); }
-        }
-
-        private static uint Access(byte[] sd, string sid) {
-            var descriptor=new RawSecurityDescriptor(sd,0);
-            bool mapped=false;
-            if (descriptor.DiscretionaryAcl!=null) {
-                foreach (var ace in descriptor.DiscretionaryAcl) {
-                    if (!(ace is KnownAce rule) || (rule.AccessMask & unchecked((int)0xf0000000))==0) continue;
-                    int rights=rule.AccessMask & 0x0fffffff;
-                    if ((rule.AccessMask & unchecked((int)0x80000000))!=0) rights|=0x120089;
-                    if ((rule.AccessMask & 0x40000000)!=0) rights|=0x120116;
-                    if ((rule.AccessMask & 0x20000000)!=0) rights|=0x1200a0;
-                    if ((rule.AccessMask & 0x10000000)!=0) rights|=0x1f01ff;
-                    rule.AccessMask=rights;
-                    mapped=true;
-                }
-            }
-            if (mapped) {
-                sd=new byte[descriptor.BinaryLength];
-                descriptor.GetBinaryForm(sd,0);
-            }
-            IntPtr rm=IntPtr.Zero, context=IntPtr.Zero, granted=IntPtr.Zero, error=IntPtr.Zero;
-            using (var identity=WindowsIdentity.GetCurrent()) {
-                try {
-                    if (!AuthzInitializeResourceManager(1,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,"CLC read-only access observation",out rm)) throw Failure();
-                    if (identity.User.Value!=sid || !AuthzInitializeContextFromToken(0,identity.Token,rm,IntPtr.Zero,new Luid(),IntPtr.Zero,out context)) throw Failure();
-                    granted=Marshal.AllocHGlobal(4); error=Marshal.AllocHGlobal(4);
-                    Marshal.WriteInt32(granted,0); Marshal.WriteInt32(error,0);
-                    var request=new Request { Desired=0x02000000 }; // MAXIMUM_ALLOWED
-                    var reply=new Reply { Count=1,Granted=granted,Error=error };
-                    if (!AuthzAccessCheck(0,context,ref request,IntPtr.Zero,sd,IntPtr.Zero,0,ref reply,IntPtr.Zero)) throw Failure();
-                    int result=Marshal.ReadInt32(error);
-                    if (result!=0 && result!=5) throw Failure();
-                    return unchecked((uint)Marshal.ReadInt32(granted));
-                } finally {
-                    if (context!=IntPtr.Zero) AuthzFreeContext(context);
-                    if (rm!=IntPtr.Zero) AuthzFreeResourceManager(rm);
-                    if (granted!=IntPtr.Zero) Marshal.FreeHGlobal(granted);
-                    if (error!=IntPtr.Zero) Marshal.FreeHGlobal(error);
-                }
-            }
-        }
-        public static uint AccessBounded(byte[] sd, string sid) {
-            var task=Task.Run(()=>Access(sd,sid));
-            if (!task.Wait(10000)) throw Failure();
-            return task.GetAwaiter().GetResult();
-        }
-        private static async Task<byte[]> ReadBounded(Stream stream) {
-            using (var memory=new MemoryStream()) {
-                byte[] buffer=new byte[4096]; int count;
-                while ((count=await stream.ReadAsync(buffer,0,buffer.Length))!=0) {
-                    if (memory.Length+count>65536) throw Failure();
-                    memory.Write(buffer,0,count);
-                }
-                return memory.ToArray();
-            }
-        }
-
-        public static byte[] ListRuntimes(string executable) {
-            if (!String.Equals(Path.GetFileName(executable),"dotnet.exe",StringComparison.OrdinalIgnoreCase)) throw Failure();
-            var info=new ProcessStartInfo(executable) { UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,WorkingDirectory=Path.GetDirectoryName(executable) };
-            info.Environment.Clear();
-            string windows=Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            info.Environment["SystemRoot"]=windows; info.Environment["WINDIR"]=windows;
-            info.ArgumentList.Add("--list-runtimes");
-            using (var p=new Process { StartInfo=info }) {
-                if (!p.Start()) throw Failure();
-                var identity=Observe(p.SafeHandle,(uint)p.Id);
-                var output=ReadBounded(p.StandardOutput.BaseStream);
-                var errors=ReadBounded(p.StandardError.BaseStream);
-                var all=Task.WhenAll(output,errors);
-                try {
-                    if (!all.Wait(30000) || !p.WaitForExit(1000) || p.ExitCode!=0) throw Failure();
-                    return output.GetAwaiter().GetResult();
-                } catch {
-                    Wait(p,identity.CreationFileTime,0,true);
-                    throw Failure();
-                }
-            }
         }
     }
 }
 '@
 }
 
-function Get-ClcProcessIdentity {
-    param([Parameter(Mandatory)][Diagnostics.Process] $Process)
-    try {
-        $facts = [Clc.Host.Native]::Observe($Process.SafeHandle, [uint32] $Process.Id)
-        return @{ processId=[long]$facts.ProcessId; creationUtc=[DateTime]::FromFileTimeUtc($facts.CreationFileTime).ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ', [Globalization.CultureInfo]::InvariantCulture) }
-    } catch { Stop-ClcError Clc.HelperQuiescenceUnknown }
-}
+if ($null -eq ('Clc.Lifecycle.V2.NativeProcess' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
-function Get-ClcNativeProcessObservation {
-    param([long] $ProcessId, [string] $CreationUtc)
-    Assert-ClcInteger $ProcessId 1 4294967295
-    Assert-ClcTimestamp $CreationUtc -Native
-    try {
-        $facts = [Clc.Host.Native]::Lookup([uint32]$ProcessId)
-        if ($null -eq $facts) { return 'Exited' }
-        $expected = [DateTime]::ParseExact($CreationUtc,'yyyy-MM-ddTHH:mm:ss.fffffffZ',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal).ToFileTimeUtc()
-        if ($facts.CreationFileTime -ne $expected) { return 'Exited' } # Reused PID: that exact old process is gone.
-        if ($facts.Exited) { return 'Exited' }
-        return 'Running'
-    } catch { return 'Unknown' }
-}
+namespace Clc.Lifecycle.V2 {
+    public sealed record ProcessOutput(byte[] Bytes, bool Overflow, int ExitCode);
 
-function Wait-ClcTrackedProcess {
-    param([Parameter(Mandatory)][Diagnostics.Process] $Process, [string] $CreationUtc,
-        [ValidateRange(0,30000)][int] $TimeoutMilliseconds = 30000,
-        [ValidateRange(0,30000)][int] $TerminationMilliseconds = 30000)
-    Assert-ClcTimestamp $CreationUtc -Native
-    try {
-        $expected = [DateTime]::ParseExact($CreationUtc,'yyyy-MM-ddTHH:mm:ss.fffffffZ',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal).ToFileTimeUtc()
-        $facts = [Clc.Host.Native]::Wait($Process,$expected,[uint32]$TimeoutMilliseconds,$true,[uint32]$TerminationMilliseconds)
-        return [long][BitConverter]::ToInt32([BitConverter]::GetBytes($facts.ExitCode),0)
-    } catch { Stop-ClcError Clc.HelperQuiescenceUnknown }
+    public static class NativeProcess {
+        private const int BasicAccounting = 1, ExtendedLimit = 9;
+        private const int HandleList = 0x20002, JobList = 0x2000D;
+        private const uint KillOnJobClose = 0x2000, UseStdHandles = 0x100;
+        private const uint NoWindow = 0x08000000, ExtendedStartup = 0x80000, UnicodeEnvironment = 0x400;
+        private const uint WaitObject = 0, WaitTimeout = 258;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BasicLimits {
+            private long processTime, jobTime;
+            public uint Flags;
+            private nuint minWorkingSet, maxWorkingSet;
+            private uint activeProcessLimit;
+            private nuint affinity;
+            private uint priorityClass, schedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ExtendedLimits {
+            public BasicLimits Basic;
+            private ulong readOps, writeOps, otherOps, readBytes, writeBytes, otherBytes;
+            private nuint processMemory, jobMemory, peakProcessMemory, peakJobMemory;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Accounting {
+            private long userTime, kernelTime, periodUserTime, periodKernelTime;
+            private uint pageFaults, totalProcesses;
+            public uint ActiveProcesses;
+            private uint terminatedProcesses;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupInfo {
+            public uint Size;
+            private IntPtr reserved, desktop, title;
+            private uint x, y, width, height, columns, rows, fill;
+            public uint Flags;
+            private ushort showWindow, reservedBytes;
+            private IntPtr reservedData;
+            public IntPtr Input, Output, Error;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupInfoEx {
+            public StartupInfo Info;
+            public IntPtr Attributes;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessInfo {
+            public IntPtr Process, Thread;
+            private uint processId, threadId;
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling=true, SetLastError=true)]
+        private static extern SafeFileHandle CreateJobObjectW(IntPtr attributes, IntPtr name);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern bool SetInformationJobObject(SafeFileHandle job, int kind, ref ExtendedLimits info, int size);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern bool QueryInformationJobObject(SafeFileHandle job, int kind, out Accounting info, int size, IntPtr returned);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref nuint size);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr key, IntPtr value, nuint size,
+            IntPtr previous, IntPtr returned);
+        [DllImport("kernel32.dll")]
+        private static extern void DeleteProcThreadAttributeList(IntPtr list);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+        private static extern bool CreateProcessW(string executable, StringBuilder command, IntPtr processAttributes, IntPtr threadAttributes,
+            bool inheritHandles, uint flags, IntPtr environment, string directory, ref StartupInfoEx startup, out ProcessInfo process);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern uint WaitForSingleObject(SafeFileHandle handle, uint milliseconds);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern bool GetExitCodeProcess(SafeFileHandle process, out int exitCode);
+
+        private static void StopJob(SafeFileHandle job) {
+            uint ActiveProcesses() {
+                if (!QueryInformationJobObject(job, BasicAccounting, out var counts, Marshal.SizeOf<Accounting>(), IntPtr.Zero))
+                    throw new Win32Exception();
+                return counts.ActiveProcesses;
+            }
+
+            if (ActiveProcesses()==0) return;
+            if (!TerminateJobObject(job, 1)) throw new Win32Exception();
+            var clock=Stopwatch.StartNew();
+            while (ActiveProcesses()!=0) {
+                if (clock.ElapsedMilliseconds>=5000) throw new TimeoutException("Could not confirm helper job shutdown.");
+                Thread.Sleep(10);
+            }
+        }
+
+        private static string Quote(string value) {
+            if (value.Contains('"') || value.Contains('\0')) throw new ArgumentException("Invalid helper argument.");
+            return "\"" + value + new string('\\', value.Length-value.TrimEnd('\\').Length) + "\"";
+        }
+
+        private static SafeFileHandle Start(string executable, string[] args, SafeFileHandle job, IntPtr input, IntPtr output, IntPtr error) {
+            var command=new StringBuilder(Quote(executable));
+            foreach (var arg in args) command.Append(' ').Append(Quote(arg));
+            string directory=Path.GetDirectoryName(Path.IsPathFullyQualified(args[0]) ? args[0] : executable);
+            string windows=Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            nuint size=0;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref size);
+            if (size==0) throw new Win32Exception();
+            IntPtr attributes=IntPtr.Zero, values=IntPtr.Zero, environment=IntPtr.Zero;
+            bool initialized=false;
+            try {
+                attributes=Marshal.AllocHGlobal(checked((int)size));
+                values=Marshal.AllocHGlobal(4*IntPtr.Size);
+                environment=Marshal.StringToHGlobalUni($"SystemRoot={windows}\0WINDIR={windows}\0\0");
+                if (!InitializeProcThreadAttributeList(attributes, 2, 0, ref size)) throw new Win32Exception();
+                initialized=true;
+                Marshal.WriteIntPtr(values, 0, input);
+                Marshal.WriteIntPtr(values, IntPtr.Size, output);
+                Marshal.WriteIntPtr(values, 2*IntPtr.Size, error);
+                IntPtr jobValue=IntPtr.Add(values, 3*IntPtr.Size);
+                Marshal.WriteIntPtr(jobValue, job.DangerousGetHandle());
+                // Windows assigns the job during creation, before any validator instructions can run.
+                if (!UpdateProcThreadAttribute(attributes, 0, (IntPtr)HandleList, values, (nuint)(3*IntPtr.Size), IntPtr.Zero, IntPtr.Zero) ||
+                    !UpdateProcThreadAttribute(attributes, 0, (IntPtr)JobList, jobValue, (nuint)IntPtr.Size, IntPtr.Zero, IntPtr.Zero))
+                    throw new Win32Exception();
+                var startup=new StartupInfoEx {
+                    Info=new StartupInfo { Size=(uint)Marshal.SizeOf<StartupInfoEx>(), Flags=UseStdHandles, Input=input, Output=output, Error=error },
+                    Attributes=attributes
+                };
+                if (!CreateProcessW(executable, command, IntPtr.Zero, IntPtr.Zero, true, NoWindow|ExtendedStartup|UnicodeEnvironment,
+                    environment, directory, ref startup, out var process)) throw new Win32Exception();
+                using var thread=new SafeFileHandle(process.Thread, true);
+                return new SafeFileHandle(process.Process, true);
+            } finally {
+                if (initialized) DeleteProcThreadAttributeList(attributes);
+                Marshal.FreeHGlobal(environment);
+                Marshal.FreeHGlobal(values);
+                Marshal.FreeHGlobal(attributes);
+            }
+        }
+
+        private static async Task<byte[]> Read(Stream source, int limit) {
+            using var buffer=new MemoryStream();
+            var chunk=new byte[4096];
+            int count;
+            while ((count=await source.ReadAsync(chunk, 0, chunk.Length).ConfigureAwait(false))>0) {
+                if (buffer.Length+count>limit) return null;
+                buffer.Write(chunk, 0, count);
+            }
+            return buffer.ToArray();
+        }
+
+        public static ProcessOutput Run(string executable, string[] args, int limit, int milliseconds, CancellationToken cancellation=default) {
+            cancellation.ThrowIfCancellationRequested();
+            var clock=Stopwatch.StartNew();
+            using var job=CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+            var limits=new ExtendedLimits { Basic=new BasicLimits { Flags=KillOnJobClose } };
+            if (job.IsInvalid || !SetInformationJobObject(job, ExtendedLimit, ref limits, Marshal.SizeOf<ExtendedLimits>()))
+                throw new Win32Exception();
+            using var input=new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
+            using var output=new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
+            using var errors=new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
+            using var process=Start(executable, args, job, input.ClientSafePipeHandle.DangerousGetHandle(),
+                output.ClientSafePipeHandle.DangerousGetHandle(), errors.ClientSafePipeHandle.DangerousGetHandle());
+            try {
+                input.DisposeLocalCopyOfClientHandle();
+                input.Dispose();
+                output.DisposeLocalCopyOfClientHandle();
+                errors.DisposeLocalCopyOfClientHandle();
+                var stdout=Read(output, limit);
+                var stderr=Read(errors, limit);
+                int? exitCode=null;
+                while (true) {
+                    cancellation.ThrowIfCancellationRequested();
+                    int wait=(int)Math.Min(25, milliseconds-clock.ElapsedMilliseconds);
+                    if (wait<=0) throw new TimeoutException("Helper exceeded its time limit.");
+                    if ((stdout.IsCompleted && stdout.GetAwaiter().GetResult()==null) ||
+                        (stderr.IsCompleted && stderr.GetAwaiter().GetResult()==null))
+                        return new ProcessOutput(Array.Empty<byte>(), true, -1);
+
+                    if (exitCode.HasValue) {
+                        if (stdout.IsCompleted && stderr.IsCompleted)
+                            return new ProcessOutput(stdout.GetAwaiter().GetResult(), false, exitCode.Value);
+                        cancellation.WaitHandle.WaitOne(wait);
+                    } else {
+                        uint result=WaitForSingleObject(process, (uint)wait);
+                        if (result==WaitObject) {
+                            if (!GetExitCodeProcess(process, out int code)) throw new Win32Exception();
+                            exitCode=code;
+                            process.Dispose();
+                            StopJob(job); // Descendants can keep the output pipes open after the parent exits.
+                        } else if (result!=WaitTimeout) {
+                            throw new Win32Exception();
+                        }
+                    }
+                }
+            } finally {
+                process.Dispose();
+                StopJob(job);
+            }
+        }
+
+        public static Task<ProcessOutput> RunAsync(string executable, string[] args, int limit, int milliseconds, CancellationToken cancellation) =>
+            Task.Run(() => Run(executable, args, limit, milliseconds, cancellation), cancellation);
+    }
+}
+'@
 }

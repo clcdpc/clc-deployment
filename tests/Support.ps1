@@ -79,20 +79,6 @@ function New-TestZip {
         } finally { $zip.Dispose() }
     } finally { $stream.Dispose() }
 }
-function Get-TestZipLayout {
-    param([byte[]] $Bytes)
-    $end = $Bytes.Length - 22
-    $central = [BitConverter]::ToUInt32($Bytes,$end + 16)
-    $positions = [Collections.Generic.List[int]]::new()
-    $position = [int] $central
-    for ($i = 0; $i -lt [BitConverter]::ToUInt16($Bytes,$end+10); $i++) {
-        $positions.Add($position)
-        $position += 46 + [BitConverter]::ToUInt16($Bytes,$position+28) + [BitConverter]::ToUInt16($Bytes,$position+30) + [BitConverter]::ToUInt16($Bytes,$position+32)
-    }
-    return @{ end=$end; central=[int]$central; positions=$positions.ToArray() }
-}
-function Set-TestUInt16 { param([byte[]] $Bytes,[int] $Offset,[uint16] $Value) [BitConverter]::GetBytes($Value).CopyTo($Bytes,$Offset) }
-function Set-TestUInt32 { param([byte[]] $Bytes,[int] $Offset,[uint32] $Value) [BitConverter]::GetBytes($Value).CopyTo($Bytes,$Offset) }
 function Test-TestRejection {
     param([scriptblock] $Action, [string] $Code = 'Clc.*')
     try { & $Action | Out-Null } catch { $_.FullyQualifiedErrorId | Should -BeLike $Code; return }

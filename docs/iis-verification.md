@@ -1,19 +1,15 @@
 # Windows Server 2022 and IIS acceptance
 
-Live target commissioning and SSRS Web integration and acceptance remain **NOT RUN**. The disposable hosted Windows Server 2022 foundation job exercises native commissioning separately. The server and application owners coordinate live checks on the approved isolated target. Capture operating system and Hosting Bundle versions, toolkit commit, expected release identities, safe result codes, site and pool state, worker counts, and attempt IDs. [Hosted qualification](testing.md)
+The disposable CI runner exercises native commissioning and the IIS lifecycle with a test application. Exercise the consumer and its dependencies separately on the approved target. Live DEVWEB and Production acceptance are **NOT RUN** until observed. [Automated qualification](testing.md)
 
-| Check | Required observation |
+| Check | Expected evidence |
 | --- | --- |
-| Initialization Preview | Exact canonical root and IIS settings, with no filesystem or IIS changes |
-| Initialize | One dedicated site with the requested bindings and `Stopped`, or an unbound site with the documented state allowance. The pool reports `Stopped`, zero workers and disabled automatic startup on both resources. Both deployment records exist. |
-| Commissioned settings | Verify the recommended fresh ACLs, the configured pool identity, required deployment access, HTTPS registrations and certificates, pool environment, site authentication, ANCM and lifecycle policy. Verify that Validate and matching Initialize preserve administrator-managed ACLs and ownership. |
-| Remaining provisioning | The administrator completes any deferred identity, bindings or configuration and configures external dependencies. |
-| Read-only validation | ReadyForFirstDeployment with the configured site and pool still stopped. Resolve clear environment findings at the scope they identify. Confirm the actual runtime environment, logon and access during startup and acceptance. |
-| First tagged release | Correct source/target, readiness matching release and configuration, Started site and pool, one worker, both auto-start flags enabled |
-| Routine upgrade | Verified prior inventory in the retained backup and intact external configuration, keys and logs |
-| Failed deployment | Test release passes validation and fails readiness. Check for an unresolved attempt, the previous release or an empty first-install state in the current release record, and the observed IIS state in the cleanup result |
-| Explicit recovery | Verified previous bytes and readiness, or an empty stopped first-install state. The failure and recovery reason remain recorded |
+| Preview | Correct directory, site and pool. IIS and disk unchanged. |
+| Initialize | Dedicated stopped site and pool with no workers or automatic startup, except the unbound-site state allowance. Fresh records and expected directory grants. |
+| Existing-host adoption | Matching site, pool, runtime account, bindings and access retained. Fresh deployment records. |
+| First release and upgrade | Exact local HTTPS readiness, successful receipt, one worker and automatic startup. Upgrade backup and persistent configuration, keys and logs retained. |
+| Preparation failure | Reported reason, intact prior application, and a normal retry after correction. |
+| Interrupted replacement | Unresolved attempt and verified backup. Explicit restore or qualified repair-forward. |
+| Client acceptance | Correct DNS and certificate, application authentication, external configuration, key use, logs and dependencies. |
 
-On an isolated qualification server, exercise two SNI names sharing port 443 and one nonstandard HTTPS port. Confirm the discovered addresses and certificate selections. With one valid alias temporarily unreachable, verify both readiness stages report it locally and deployment and prior-release recovery still verify the other endpoint. Test an untrusted chain, mismatched or expired certificate, missing private key, and a competing wildcard listener. Confirm read-only validation blocks each case. Change a binding during an attempt and verify drift prevents success. Add or remove a secondary hostname between attempts and compare the original host record bytes. Exercise schema 1 with its historical URL and schema 2. Record all outcomes as NOT RUN until observed.
-
-During a cutover, verify deployment and prior-release recovery against an explicit local IP and a wildcard while client DNS still points to the old server. With the old server healthy and the local application unhealthy, expect local activation to fail. Check client-facing routing separately after the DNS change. On the isolated qualification target, verify that a runtime-only denial leaves read-only Validate eligible. Exercise the real worker's configuration reads, logging and rotation, persistent key access, and other application dependencies during acceptance. Check any existing files the application reopens, appends to or rotates. Exercise interrupted replacement, path drift and corrupt backups within the agreed scope. Leave unsupported or unobserved scenarios marked NOT RUN. Preserve evidence with application secrets and raw validator output excluded. [Deployment and recovery runbook](deployment.md)
+Check the reported toolkit commit, tag, source SHA-256, runtime environment and the corresponding workflow run. Protect secrets and raw application logs when recording evidence. [Deployment guide](deployment.md)

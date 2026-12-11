@@ -1,6 +1,6 @@
 {
   "contractFamily": "clc-iis-release",
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "recordKind": "release-metadata",
   "applicationId": "probe",
   "releaseId": "v1-0-0-dev-1",
@@ -30,10 +30,8 @@
     "workerLimit": 1
   },
   "changeKind": "files-only",
-  "validation": {
-    "contractVersion": 1,
-    "entryPoint": "Probe.dll"
-  },
-  "readinessContractVersion": 1,
-  "targetId": "probe-dev"
+  "readinessContractVersion": 2,
+  "targetId": "probe-dev",
+  "entryPoint": "Probe.dll",
+  "validateConfiguration": false
 }

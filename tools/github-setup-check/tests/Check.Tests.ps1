@@ -304,6 +304,14 @@ Describe 'GitHub setup inspection' {
         }
         Row (Invoke-Check) 'Environment' | Should -Match '^\| NEEDS CONFIGURATION'
     }
+    It 'accepts the actual DEV master and version-tag allowlist' {
+        $environment=$api['/repos/example-org/example/environments?per_page=100&page=1'].environments[0]
+        $environment.deployment_branch_policy=@{protected_branches=$false;custom_branch_policies=$true}
+        $api['/repos/example-org/example/environments/example-dev/deployment-branch-policies?per_page=100&page=1']=@{
+            total_count=2;branch_policies=@(@{name='master';type='branch'},@{name='v*.*.*-dev.*';type='tag'})
+        }
+        Row (Invoke-Check) 'Environment' | Should -Match '^\| CONFIGURED'
+    }
     It 'checks the ordinary <Channel> environment even when a legacy commissioning environment is listed' -ForEach @(
         @{Channel='DEV';Target='example-dev'},@{Channel='Production';Target='example-production'}
     ) {

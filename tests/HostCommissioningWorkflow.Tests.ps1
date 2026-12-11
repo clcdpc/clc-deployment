@@ -29,8 +29,8 @@ Describe 'Commissioning workflow output' {
     BeforeEach {
         $configurationPath=Join-Path $TestDrive 'release.json'
         Write-TestJson $configurationPath @{
-            contractVersion=3;applicationId='example';repository='example-org/example';integrationBranch='master'
-            devRuntimeEnvironment='Staging';requiredToolkitContractVersion=3
+            contractVersion=4;applicationId='example';repository='example-org/example';integrationBranch='master'
+            devRuntimeEnvironment='Staging';requiredToolkitContractVersion=4
             producer=@{workflowPath='.github/workflows/build.yml';job='build'}
         }
         $summaryPath=Join-Path $TestDrive 'step-summary.md'

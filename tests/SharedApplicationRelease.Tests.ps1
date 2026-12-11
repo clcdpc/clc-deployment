@@ -2,7 +2,7 @@ BeforeAll {
     . "$PSScriptRoot/../tools/release/Workflow.Common.ps1"
     function New-ApplicationReleaseFixture {
         $script:sourceCommit='a'*40; $script:integrationCommit='b'*40
-        $script:configuration=@{contractVersion=3L;applicationId='ssrs-web';repository='clcdpc/ssrs-web';integrationBranch='master';devRuntimeEnvironment='Production';producer=@{workflowPath='.github/workflows/build.yml';job='build'};requiredToolkitContractVersion=3L}
+        $script:configuration=@{contractVersion=4L;applicationId='ssrs-web';repository='clcdpc/ssrs-web';integrationBranch='master';devRuntimeEnvironment='Production';producer=@{workflowPath='.github/workflows/build.yml';job='build'};requiredToolkitContractVersion=4L}
         $script:responses=@{}
         $base='/repos/clcdpc/ssrs-web'
         $script:responses[$base+'/branches/master']=@{protected=$true;commit=@{sha=$script:integrationCommit}}
@@ -25,8 +25,8 @@ BeforeAll {
         }
         $claims=@{iss='https://token.actions.githubusercontent.com';aud='clc-deployment';repository=$repository;event_name='push';
             workflow_sha=$script:sourceCommit;workflow_ref="$repository/.github/workflows/build.yml@refs/tags/$Tag";
-            job_workflow_sha=$sharedRevision;job_workflow_ref="clcdpc/clc-deployment/.github/workflows/application-deploy.yml@$sharedRevision"}
-        (Get-ClcProtectedWorkflowConfiguration $claims $repository deploy $TestDrive $script:api).configuration
+            job_workflow_sha=$sharedRevision;job_workflow_ref="clcdpc/clc-deployment/.github/workflows/application-release.yml@$sharedRevision"}
+        (Get-ClcProtectedWorkflowConfiguration $claims $repository release $TestDrive $script:api).configuration
     }
 }
 
@@ -122,6 +122,98 @@ Describe 'Authenticated consumer runtime configuration and deployment routing' {
         if ($Case -ceq 'missing') { $script:configuration.Remove('devRuntimeEnvironment') }
         { Get-TestProtectedDeploymentConfiguration 'v1.2.3-dev.1' } | Should -Throw -ErrorId 'Clc.InvalidContract*'
         ($script:requests -join ',') | Should -BeExactly ('/repos/clcdpc/ssrs-web/contents/.clc/release.json?ref='+$script:sourceCommit)
+    }
+}
+
+Describe 'Package verification at application publication' {
+    BeforeAll {
+        . "$PSScriptRoot/Support.ps1"
+        $inputs=New-TestPublish $TestDrive
+        $metadata=Get-TestMetadata
+        $metadata.source.commit='a'*40
+        $metadata.builder.sourceCommit='b'*40
+        $dll=Join-Path $inputs.PublishRoot 'Probe.dll'
+        [IO.File]::Delete($dll)
+        Add-Type -OutputAssembly $dll -TypeDefinition @"
+using System.Reflection;
+[assembly: AssemblyMetadata("Clc.ApplicationId", "$($metadata.applicationId)")]
+[assembly: AssemblyMetadata("Clc.ReleaseId", "$($metadata.releaseId)")]
+[assembly: AssemblyMetadata("Clc.SourceCommit", "$($metadata.source.commit)")]
+[assembly: AssemblyMetadata("Clc.IdentityKind", "Release")]
+public sealed class ClcPublicationValidatorFixture {}
+"@
+        $archives=@{}
+        foreach ($enabled in @($true,$false)) {
+            $metadata.validateConfiguration=$enabled
+            Write-TestJson $inputs.MetadataPath $metadata
+            $inputs.OutputPath=Join-Path $TestDrive "validator-$enabled.zip"
+            $archives[$enabled]=(New-ClcRelease @inputs).archivePath
+        }
+        $settings=@{contractVersion=4;requiredToolkitContractVersion=4;applicationId=$metadata.applicationId;
+            repository=$metadata.source.repository;integrationBranch='master';devRuntimeEnvironment='Production';
+            producer=@{workflowPath=$metadata.build.workflowPath;job=$metadata.build.job};
+            orchestration=@{sharedRevision=$metadata.builder.sourceCommit}}
+        $source=@{identity=@{channel='DEV';releaseId=$metadata.releaseId;
+            repository=$metadata.source.repository;sourceCommit=$metadata.source.commit}}
+        $producer=@{workflowPath=$metadata.build.workflowPath;runId=$metadata.build.runId;
+            runAttempt=$metadata.build.runAttempt;buildJob=$metadata.build.job}
+    }
+
+    It 'checks protected <Setting> against manifest <ManifestFlag> before publishing' -ForEach @(
+        @{Setting='true';ManifestFlag=$true;Expected=$true},
+        @{Setting='false';ManifestFlag=$false;Expected=$true},
+        @{Setting='omitted';ManifestFlag=$false;Expected=$true},
+        @{Setting='false';ManifestFlag=$true;Expected=$false},
+        @{Setting='true';ManifestFlag=$false;Expected=$false},
+        @{Setting='omitted';ManifestFlag=$true;Expected=$false}
+    ) {
+        $config=$settings.Clone()
+        if ($Setting -cne 'omitted') { $config.validateConfiguration=$Setting -ceq 'true' }
+        $configuration=Read-ClcConsumerConfiguration -Bytes ([Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json -Depth 4)))
+        if ($Expected) {
+            (Get-ClcVerifiedPackage $configuration $source $producer $archives[$ManifestFlag]).integrityVerified | Should -BeTrue
+        } else {
+            { Get-ClcVerifiedPackage $configuration $source $producer $archives[$ManifestFlag] } |
+                Should -Throw -ExpectedMessage '*validateConfiguration differs from the protected consumer configuration*'
+        }
+    }
+
+    It 'rejects a string validator setting without coercion' {
+        $config=$settings.Clone()
+        $config.validateConfiguration='false'
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json -Depth 4))
+        { Read-ClcConsumerConfiguration -Bytes $bytes } | Should -Throw -ErrorId 'Clc.InvalidContract*'
+    }
+
+    It 'checks Windows paths before publishing <Case>' -ForEach @(
+        @{Case='a child that sorts before its parent file';Names=@('Assets/icon.txt','assets');Code='Clc.InvalidContract*'},
+        @{Case='a parent file that sorts before its child';Names=@('Assets','assets/icon.txt');Code='Clc.InvalidContract*'},
+        @{Case='a nested parent file';Names=@('media/Assets/icons/icon.txt','media/assets');Code='Clc.InvalidContract*'},
+        @{Case='case-insensitive duplicate files';Names=@('Assets/icon.txt','assets/ICON.txt');Code='Clc.UnsafeArchive*'},
+        @{Case='inconsistent sibling directory spelling';Names=@('Assets/icon.txt','assets/label.txt');Code='Clc.InvalidContract*'},
+        @{Case='inconsistent nested directory spelling';Names=@('media/Assets/icons/icon.txt','media/assets/label.txt');Code='Clc.InvalidContract*'},
+        @{Case='ordinary sibling files';Names=@('assets/icon.txt','assets/label.txt');Code=$null},
+        @{Case='consistent nested directory spelling';Names=@('media/Assets/icons/icon.txt','media/Assets/label.txt');Code=$null}
+    ) {
+        $entries=@(Get-TestZipEntries $archives[$false])
+        $manifest=$entries | Where-Object name -ceq 'manifest.json'
+        $payload=@($entries | Where-Object name -cne 'manifest.json')
+        $payload+=@(foreach ($name in $Names) { @{name="application/$name";bytes=[byte[]]@(1);attributes=0} })
+        $paths=[string[]]$payload.name
+        [Array]::Sort($paths,[StringComparer]::Ordinal)
+        $files=@(foreach ($path in $paths) {
+            $entry=$payload | Where-Object name -ceq $path
+            @{path=$path;length=$entry.bytes.Length;sha256=(Invoke-TestPrivate Get-ClcBytesHash @(,$entry.bytes))}
+        })
+        $manifest.bytes=Invoke-TestPrivate ConvertTo-ClcManifestBytes @($metadata,$files)
+        $archive=Join-Path $TestDrive ('paths-'+[guid]::NewGuid().ToString('N')+'.zip')
+        New-TestZip $archive (@($manifest)+$payload)
+        if ($Code) {
+            { Test-ClcRelease -ArchivePath $archive } | Should -Throw -ErrorId $Code
+            { Get-ClcVerifiedPackage $settings $source $producer $archive } | Should -Throw -ErrorId $Code
+        } else {
+            (Get-ClcVerifiedPackage $settings $source $producer $archive).integrityVerified | Should -BeTrue
+        }
     }
 }
 
@@ -562,11 +654,11 @@ Describe 'Immutable publication digest used by the deployment workflow' {
         $source=@{identity=@{tag='v1.2.3-dev.1';repository='synthetic/probe';channel='DEV'}}
         $inspection=@{archiveSha256=('a'*64)}
         $response=@{tag_name=$source.identity.tag;draft=$false;immutable=$true;prerelease=$true;
-            assets=@(@{name='release.zip';state='uploaded';digest=('sha256:'+$inspection.archiveSha256)})}
+            assets=@(@{name='release.zip';id=987;size=123;state='uploaded';digest=('sha256:'+$inspection.archiveSha256)})}
         $releaseApi={param($method,$url,$body) $response}
     }
     It 'uses the exact SHA-256 returned by GitHub' {
-        Assert-ClcPublishedPackage $source $inspection $releaseApi | Should -BeExactly $inspection.archiveSha256
+        (Get-ClcPublishedAsset $source $inspection.archiveSha256 $releaseApi).digest | Should -BeExactly ('sha256:'+$inspection.archiveSha256)
     }
     It 'rejects <Case> before passing a digest to deployment' -ForEach @(
         @{Case='mutable release'},@{Case='draft'},@{Case='wrong digest'},@{Case='duplicate assets'},
@@ -580,6 +672,6 @@ Describe 'Immutable publication digest used by the deployment workflow' {
             'miscased name' { $response.assets[0].name='Release.zip' }
             'extra asset' { $response.assets+=@(@{name='Release.zip';state='uploaded';digest=$response.assets[0].digest}) }
         }
-        { Assert-ClcPublishedPackage $source $inspection $releaseApi } | Should -Throw
+        { (Get-ClcPublishedAsset $source $inspection.archiveSha256 $releaseApi).digest } | Should -Throw
     }
 }

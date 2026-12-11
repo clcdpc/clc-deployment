@@ -1,4 +1,4 @@
-name: Shared application release publication
+name: Shared application release and deployment
 on:
   workflow_call:
     inputs:
@@ -17,27 +17,24 @@ on:
       artifact-id:
         type: number
         required: true
-    outputs:
-      producer-run-id:
-        value: ${{ jobs.release.outputs.producer-run-id }}
-      producer-run-attempt:
-        value: ${{ jobs.release.outputs.producer-run-attempt }}
-      artifact-id:
-        value: ${{ jobs.release.outputs.artifact-id }}
+
 permissions:
-  contents: write
+  contents: read
   actions: read
   id-token: write
 jobs:
   release:
     runs-on: windows-2022
     timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
     outputs:
-      producer-run-id: ${{ steps.publication.outputs.producer_run_id }}
-      producer-run-attempt: ${{ steps.publication.outputs.producer_run_attempt }}
-      artifact-id: ${{ steps.publication.outputs.artifact_id }}
+      archive-sha256: ${{ steps.publication.outputs.archive_sha256 }}
     steps:
-      - name: Authenticate immutable shared workflow revision
+      - &bootstrap
+        name: Authenticate immutable shared workflow revision
         id: bootstrap
         shell: pwsh
         run: |
@@ -53,7 +50,8 @@ jobs:
             'sha=' + $claims.job_workflow_sha | Out-File -LiteralPath $env:GITHUB_OUTPUT -Append -Encoding utf8
             'claims=' + ($projection | ConvertTo-Json -Compress) | Out-File -LiteralPath $env:GITHUB_OUTPUT -Append -Encoding utf8
           } catch { throw 'Cannot authenticate immutable shared workflow through the GitHub job endpoint.' }
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - &checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: clcdpc/clc-deployment
           ref: ${{ steps.bootstrap.outputs.sha }}
@@ -74,3 +72,66 @@ jobs:
           . tools/HostedScratch.ps1
           $scratch = New-ClcHostedScratchDirectory
           & tools/release/Invoke-ClcApplicationWorkflow.ps1 -Action Release -ClaimsJson $env:CLC_CLAIMS -Repository $env:CLC_REPOSITORY -Reference $env:CLC_REFERENCE -SourceCommit $env:CLC_SOURCE -RunId ([long]$env:CLC_RUN) -RunAttempt ([long]$env:CLC_ATTEMPT) -ArtifactId ([long]$env:CLC_ARTIFACT) -OutputDirectory (Join-Path $scratch 'release')
+
+  route:
+    needs: release
+    runs-on: windows-2022
+    timeout-minutes: 10
+    outputs:
+      deploy: ${{ steps.routing.outputs.deploy }}
+      environment: ${{ steps.routing.outputs.environment }}
+      runner-labels: ${{ steps.routing.outputs.runner_labels }}
+      target-id: ${{ steps.routing.outputs.target_id }}
+      configuration-blob: ${{ steps.routing.outputs.configuration_blob }}
+    steps:
+      - *bootstrap
+      - *checkout
+      - name: Verify immutable release metadata and select target
+        shell: pwsh
+        id: routing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLC_CLAIMS: ${{ steps.bootstrap.outputs.claims }}
+          CLC_REPOSITORY: ${{ github.repository }}
+          CLC_REFERENCE: ${{ inputs.reference }}
+          CLC_SOURCE: ${{ inputs.source-commit }}
+          CLC_ARCHIVE_SHA256: ${{ needs.release.outputs.archive-sha256 }}
+        run: |
+          . tools/HostedScratch.ps1
+          $scratch = New-ClcHostedScratchDirectory
+          & tools/release/Invoke-ClcApplicationWorkflow.ps1 -Action Route -ClaimsJson $env:CLC_CLAIMS -Repository $env:CLC_REPOSITORY -Reference $env:CLC_REFERENCE -SourceCommit $env:CLC_SOURCE -ExpectedSha256 $env:CLC_ARCHIVE_SHA256 -OutputDirectory (Join-Path $scratch 'routing')
+
+  deploy:
+    needs: [release, route]
+    if: needs.route.outputs.deploy == 'true'
+    timeout-minutes: 45
+    environment: ${{ needs.route.outputs.environment }}
+    runs-on: ${{ fromJSON(needs.route.outputs.runner-labels) }}
+    concurrency:
+      group: clc-application-${{ github.repository }}-${{ needs.route.outputs.target-id }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - *bootstrap
+      - *checkout
+      - name: Download, verify and deploy the published release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLC_CLAIMS: ${{ steps.bootstrap.outputs.claims }}
+          CLC_REPOSITORY: ${{ github.repository }}
+          CLC_REFERENCE: ${{ inputs.reference }}
+          CLC_SOURCE: ${{ inputs.source-commit }}
+          CLC_ARCHIVE_SHA256: ${{ needs.release.outputs.archive-sha256 }}
+          CLC_CONFIG_BLOB: ${{ needs.route.outputs.configuration-blob }}
+          CLC_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT }}
+        run: |
+          & tools/release/Invoke-ClcApplicationWorkflow.ps1 -Action Deploy -ClaimsJson $env:CLC_CLAIMS -Repository $env:CLC_REPOSITORY -Reference $env:CLC_REFERENCE -SourceCommit $env:CLC_SOURCE -ExpectedSha256 $env:CLC_ARCHIVE_SHA256 -ExpectedRuntimeAccount $env:CLC_RUNTIME_ACCOUNT -ExpectedConfigurationBlob $env:CLC_CONFIG_BLOB -OutputDirectory (Join-Path $env:RUNNER_TEMP ('clc-application-deployment-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT))
+      - name: Retain safe deployment summary
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: clc-deployment-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/clc-application-deployment-${{ github.run_id }}-${{ github.run_attempt }}/deployment-summary.json
+          if-no-files-found: ignore
+          retention-days: 30

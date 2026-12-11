@@ -21,7 +21,7 @@ foreach ($project in @('App','Tests')) {
 }
 Copy-Item -LiteralPath (Join-Path $fixture 'NuGet.Config') -Destination $source
 $config = @{
-    contractVersion=3; requiredToolkitContractVersion=3; applicationId='probe'; repository='example/portal'
+    contractVersion=4; requiredToolkitContractVersion=4; applicationId='probe'; repository='example/portal'
     integrationBranch='master'; devRuntimeEnvironment='Production'; orchestration=@{sharedRevision=$revision}
     producer=@{workflowPath='.github/workflows/release.yml'; job='package'}
     project='App/Probe.csproj'; testProject='Tests/Probe.Tests.csproj'

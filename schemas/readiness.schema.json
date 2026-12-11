@@ -10,13 +10,12 @@
     "applicationId",
     "releaseId",
     "sourceCommit",
-    "runtimeEnvironment",
-    "configurationRevision"
+    "runtimeEnvironment"
   ],
   "properties": {
     "readinessContractVersion": {
       "type": "integer",
-      "const": 1
+      "const": 2
     },
     "status": {
       "const": "ready"
@@ -32,9 +31,6 @@
     },
     "runtimeEnvironment": {
       "$ref": "#/$defs/environment"
-    },
-    "configurationRevision": {
-      "$ref": "#/$defs/revision"
     }
   },
   "$defs": {

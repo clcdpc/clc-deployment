@@ -86,46 +86,6 @@ namespace Clc.Test {
         } finally { $client.Dispose() }
     }
 }
-Describe 'Readiness deadline' -Tag EnvironmentTiming {
-    It 'retries and records unsuccessful endpoints when exact readiness expires' {
-        $ready=Get-Content -Raw -LiteralPath (Join-Path $script:FixtureRoot 'readiness.json') | ConvertFrom-Json
-        $manifest=@{applicationId=$ready.applicationId;releaseId=$ready.releaseId;source=@{commit=$ready.sourceCommit}}
-        $config=@{revision=$ready.configurationRevision;runtimeEnvironment=$ready.runtimeEnvironment}
-        $ready.runtimeEnvironment='Staging'
-        $wrongEnvironment=[Text.Encoding]::UTF8.GetBytes(($ready | ConvertTo-Json))
-        $endpoints=[ordered]@{'https://alias.invalid/health/ready'=@([ipaddress]::Loopback)
-            'https://probe.invalid/health/ready'=@([ipaddress]::Loopback)}
-        $context=@{bindings=@{endpoints=$endpoints;configured=2;valid=2};readiness=$null}
-        $diagnosticPath=Join-Path $TestDrive 'readiness.json'
-
-        $testClock=[pscustomobject]@{ElapsedMilliseconds=112000L}
-        $testClock | Add-Member ScriptProperty Elapsed { [TimeSpan]::FromMilliseconds($this.ElapsedMilliseconds) }
-        Mock Start-ClcReadinessClock -ModuleName Clc.Deployment { $testClock }
-        Mock Start-Sleep -ModuleName Clc.Deployment { $testClock.ElapsedMilliseconds+=$Milliseconds }
-        Mock Invoke-ClcReadinessRequests -ModuleName Clc.Deployment {
-            if ($Round -gt 1) { throw 'Unexpected readiness probe after expiry.' }
-            if ($Round -eq 1) { $testClock.ElapsedMilliseconds=120000L }
-            @{Accepted=$false;Status='Timeout'}
-            @{Accepted=$true;Status='';Bytes=$wrongEnvironment}
-        }
-
-        { Invoke-TestPrivate Wait-ClcApplicationReady @($context,$manifest,$config,$diagnosticPath) } |
-            Should -Throw -ErrorId 'Clc.ReadinessFailed*'
-        Should -Invoke Invoke-ClcReadinessRequests -ModuleName Clc.Deployment -Times 2 -Exactly
-        Should -Invoke Invoke-ClcReadinessRequests -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter { $Round -eq 1 }
-        Should -Invoke Start-Sleep -ModuleName Clc.Deployment -Times 1 -Exactly -ParameterFilter { $Milliseconds -eq 2000 }
-        $testClock.ElapsedMilliseconds | Should -Be 120000
-
-        $report=Get-Content -Raw -LiteralPath $diagnosticPath | ConvertFrom-Json
-        $report.counts.verified | Should -Be 0
-        $report.counts.unsuccessful | Should -Be 2
-        $report.counts.failures.IdentityMismatch | Should -Be 1
-        $report.counts.failures.Timeout | Should -Be 1
-        $report.endpoints.'https://alias.invalid/health/ready' | Should -BeExactly 'Timeout'
-        $report.endpoints.'https://probe.invalid/health/ready' | Should -BeExactly 'IdentityMismatch'
-    }
-}
-
 Describe 'Production HTTPS client against bounded test-owned loopback peers without IIS or trust-store changes' {
     It 'rejects a self-signed loopback TLS certificate before sending application HTTP' {
         $peer=[Clc.Test.LocalHealthPeer]::new($true)
@@ -182,7 +142,7 @@ Describe 'Production HTTPS client against bounded test-owned loopback peers with
         $body=Get-Content -Raw -LiteralPath (Join-Path $script:FixtureRoot 'readiness.json')
         $ready=$body | ConvertFrom-Json
         $manifest=@{applicationId=$ready.applicationId;releaseId=$ready.releaseId;source=@{commit=$ready.sourceCommit}}
-        $config=@{revision=$ready.configurationRevision;runtimeEnvironment=$ready.runtimeEnvironment}
+        $config=$ready.runtimeEnvironment
         $ready.releaseId='older'
         $first=[Clc.Test.LocalHealthPeer]::new($true,[ipaddress]::Loopback,0,'wildcard.invalid',($ready | ConvertTo-Json))
         try {
@@ -195,7 +155,7 @@ Describe 'Production HTTPS client against bounded test-owned loopback peers with
                 $site=@{Name='fixture';Bindings=@($binding)}
                 $snapshot=Invoke-TestPrivate Get-ClcIisBindingSnapshot @(@{Sites=@($site)},$site)
                 $snapshot.valid | Should -Be 1
-                $context=@{bindings=$snapshot;readiness=$null}
+                $context=@{bindings=$snapshot;readiness=$null;environment=$config;target=@{siteName='fixture'}}
                 Mock Invoke-ClcReadinessRequests -ModuleName Clc.Deployment {
                     $uri=@($Endpoints.Keys)[0]
                     $handler=[Clc.Lifecycle.V2.Native]::ReadinessHandler($uri,$Endpoints[$uri],$Round)
@@ -204,8 +164,8 @@ Describe 'Production HTTPS client against bounded test-owned loopback peers with
                 Mock Get-ClcLiveIisState -ModuleName Clc.Deployment { @{siteState='Started';poolState='Started';workerCount=1} }
                 Mock Write-ClcLocalBytes -ModuleName Clc.Deployment {}
                 Mock Start-Sleep -ModuleName Clc.Deployment {}
-                $null=Invoke-TestPrivate Wait-ClcApplicationReady @($context,$manifest,$config,'fixture')
-                $context.readiness.verified | Should -Be 1
+                $null=Invoke-TestPrivate Wait-ClcApplicationReady @($context,$manifest)
+                @($context.readiness.Values) | Should -Contain 'Verified'
                 $first.Requests | Should -Be 1
                 $second.Requests | Should -Be 1
             } finally { $second.Dispose() }
@@ -228,7 +188,7 @@ Describe 'Production HTTPS client against bounded test-owned loopback peers with
         $body=Get-Content -Raw -LiteralPath (Join-Path $script:FixtureRoot 'readiness.json')
         $ready=$body | ConvertFrom-Json
         $manifest=@{applicationId=$ready.applicationId;releaseId=$ready.releaseId;source=@{commit=$ready.sourceCommit}}
-        $config=@{revision=$ready.configurationRevision;runtimeEnvironment=$ready.runtimeEnvironment}
+        $config=$ready.runtimeEnvironment
         # Two loopback addresses stand in for the old DNS destination and the new target.
         $old=[Clc.Test.LocalHealthPeer]::new($true,[ipaddress]::Loopback,0,'localhost',$body)
         try {
@@ -237,7 +197,7 @@ Describe 'Production HTTPS client against bounded test-owned loopback peers with
             $dns.UseProxy=$false
             $oldResult=Read-TestPeer $dns $old $uri
             Invoke-TestPrivate Test-ClcReadinessIdentity @($oldResult.Bytes,$manifest,$config) | Should -BeTrue
-            $ready.configurationRevision='previous'
+            $ready.releaseId='previous'
             $targetIp=[ipaddress]'127.0.0.2'
             [Net.Dns]::GetHostAddresses('localhost') | Should -Not -Contain $targetIp
             $target=[Clc.Test.LocalHealthPeer]::new($true,$targetIp,$old.Port,'localhost',($ready | ConvertTo-Json))

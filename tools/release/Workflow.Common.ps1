@@ -5,7 +5,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'Release.Common.ps1')
 function Assert-ClcWorkflowClaims {
-    param($Claims,[string] $Repository,[ValidateSet('build','release','deploy')][string] $Workflow)
+    param($Claims,[string] $Repository,[ValidateSet('build','release')][string] $Workflow)
     Assert-ClcRepository $Repository
     foreach ($key in @('workflow_sha','job_workflow_sha')) { Assert-ClcCommit $Claims[$key] }
     $expected='clcdpc/clc-deployment/.github/workflows/application-'+$Workflow+'.yml@'+$Claims.job_workflow_sha
@@ -28,19 +28,14 @@ function Read-ClcConfigurationAtRevision {
 }
 
 function Get-ClcProtectedWorkflowConfiguration {
-    param($Claims,[string] $Repository,[ValidateSet('build','release','deploy')][string] $Workflow,[string] $Directory,[scriptblock] $Api)
+    param($Claims,[string] $Repository,[ValidateSet('build','release')][string] $Workflow,[string] $Directory,[scriptblock] $Api)
     Assert-ClcWorkflowClaims $Claims $Repository $Workflow
     $candidate=Read-ClcConfigurationAtRevision $Repository $Claims.workflow_sha $Directory $Api
     $c=$candidate.configuration
     if ($c.repository -cne $Repository -or -not $c.Contains('orchestration')) { throw 'Consumer orchestration identity is required.' }
-    $branch=& $Api GET ('/repos/'+$Repository+'/branches/'+[Uri]::EscapeDataString($c.integrationBranch)) $null
-    if ($branch.protected -isnot [bool] -or -not $branch.protected) { throw 'Caller integration branch is not protected.' }
-    Assert-ClcCommit $branch.commit.sha
     if ($c.orchestration.sharedRevision -cne $Claims.job_workflow_sha) { throw 'Caller shared revision differs from tagged configuration.' }
     $prefix=$Repository+'/'+$c.producer.workflowPath+'@refs/tags/'
     if (-not $Claims.workflow_ref.StartsWith($prefix,[StringComparison]::Ordinal)) { throw 'Caller must execute the configured workflow at the release tag.' }
-    $tag=$Claims.workflow_ref.Substring($prefix.Length)
-    $null=Get-ClcVerifiedSource $c $tag $Claims.workflow_sha 1 $Api
     return $candidate
 }
 
@@ -63,27 +58,20 @@ function Get-ClcDeploymentRoute {
     return @{targetId=$id;environment=$id;runtimeEnvironment=$runtimeEnvironment;runnerLabels=@('self-hosted','Windows','X64',$id)}
 }
 
-function Get-ClcWorkflowRelease {
-    param($Configuration,[string] $Reference,[string] $SourceCommit,[long] $RunId,[long] $RunAttempt,[long] $ArtifactId,[scriptblock] $Api)
-    $source=Get-ClcVerifiedSource $Configuration $Reference $SourceCommit $RunId $Api
-    $producer=Get-ClcVerifiedProducer $Configuration $source $RunId $RunAttempt $ArtifactId $Api
-    return @{source=$source;producer=$producer}
-}
-
 function Get-ClcQualifiedPublishInputs {
-    param($Configuration,[string] $SourceRoot,[string] $PublishRoot,[string] $SdkVersion,[string] $ValidationEntryPoint)
+    param($Configuration,[string] $SourceRoot,[string] $PublishRoot,[string] $SdkVersion,[string] $ApplicationEntryPoint)
     Assert-ClcAbsolutePath $PublishRoot; Assert-ClcVersion $SdkVersion
-    if (-not $ValidationEntryPoint) {
-        if (-not $Configuration.Contains('project')) { throw 'Prequalified packages without a project require a fixed validation DLL name.' }
+    if (-not $ApplicationEntryPoint) {
+        if (-not $Configuration.Contains('project')) { throw 'Prequalified packages without a project require a application entry-point DLL name.' }
         $project=Join-Path $SourceRoot $Configuration.project
         $assembly=[IO.Path]::GetFileNameWithoutExtension($project)
         $xml=[xml][IO.File]::ReadAllText($project)
         $names=@($xml.SelectNodes('/Project/PropertyGroup/AssemblyName') | ForEach-Object {$_.InnerText} | Select-Object -Unique)
         if ($names.Count -eq 1) { $assembly=$names[0] }
-        $ValidationEntryPoint=$assembly+'.dll'
+        $ApplicationEntryPoint=$assembly+'.dll'
     }
     # Evaluated/custom AssemblyName values require the CI's explicit fixed DLL
     # selector. No script, inline command, argument list, or relative path runs.
-    Assert-ClcText $ValidationEntryPoint 240 '^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.dll$'
-    return @{publishRoot=$PublishRoot;entryPoint=$ValidationEntryPoint;sdkVersion=$SdkVersion}
+    Assert-ClcText $ApplicationEntryPoint 240 '^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.dll$'
+    return @{publishRoot=$PublishRoot;entryPoint=$ApplicationEntryPoint;sdkVersion=$SdkVersion}
 }

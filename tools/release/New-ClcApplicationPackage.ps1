@@ -9,7 +9,7 @@ param(
     [Parameter(Mandatory)][ValidateRange(1,1000)][long] $RunAttempt,
     [Parameter(Mandatory,ParameterSetName='Prequalified')][string] $QualifiedPublishRoot,
     [Parameter(Mandatory,ParameterSetName='Prequalified')][string] $SdkVersion,
-    [Parameter(ParameterSetName='Prequalified')][string] $ValidationEntryPoint,
+    [Parameter(ParameterSetName='Prequalified')][string] $ApplicationEntryPoint,
     [Parameter(ParameterSetName='Prequalified')][string] $DependencyLockSha256,
     [Parameter(Mandatory)][string] $OutputDirectory
 )
@@ -24,8 +24,7 @@ $null=[IO.Directory]::CreateDirectory($OutputDirectory)
 $api={param($method,$path,$body) Invoke-ClcReleaseApi -Repository $c.repository -Method $method -Path $path -Body $body}
 $source=Get-ClcVerifiedSource $c $Reference $SourceCommit $RunId $api
 if ($PSCmdlet.ParameterSetName -ceq 'Prequalified') {
-    . (Join-Path $PSScriptRoot '../../src/Clc.Deployment/Private/Paths.ps1')
-    $qualified=Get-ClcQualifiedPublishInputs $c $SourceRoot $QualifiedPublishRoot $SdkVersion $ValidationEntryPoint
+    $qualified=Get-ClcQualifiedPublishInputs $c $SourceRoot $QualifiedPublishRoot $SdkVersion $ApplicationEntryPoint
     $publish=$qualified.publishRoot; $sdk=@{sdkVersion=$qualified.sdkVersion}
     $assembly=[IO.Path]::GetFileNameWithoutExtension($qualified.entryPoint)
     $lockHash=if ($PSBoundParameters.ContainsKey('DependencyLockSha256')) {
@@ -85,10 +84,10 @@ $sharedRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $distribution=& (Join-Path $sharedRoot 'tools/New-ToolkitDistribution.ps1') -RepositoryRoot $sharedRoot -SourceCommit $SharedSourceCommit -OutputPath (Join-Path $OutputDirectory 'toolkit.zip')
 Import-Module (Join-Path $sharedRoot 'src/Clc.Deployment/Clc.Deployment.psd1') -Force
 $route=Get-ClcDeploymentRoute $c $source
-$metadata=[ordered]@{contractFamily='clc-iis-release';schemaVersion=3L;recordKind='release-metadata';applicationId=$c.applicationId;targetId=$route.targetId;releaseId=$source.identity.releaseId;
+$metadata=[ordered]@{contractFamily='clc-iis-release';schemaVersion=4L;recordKind='release-metadata';applicationId=$c.applicationId;targetId=$route.targetId;releaseId=$source.identity.releaseId;
     source=@{repository=$c.repository;commit=$SourceCommit};build=@{workflowPath=$c.producer.workflowPath;runId=$RunId;runAttempt=$RunAttempt;job=$c.producer.job;sdkVersion=$sdk.sdkVersion;dependencyLockSha256=$lockHash};
     builder=@{module='Clc.Deployment';version=$distribution.moduleVersion;sourceCommit=$SharedSourceCommit;distributionSha256=$distribution.distributionSha256};
-    runtime=@{framework='net10.0';rid='win-x64';architecture='x64';hostingModel='inprocess';workerLimit=1L};changeKind='files-only';validation=@{contractVersion=1L;entryPoint=$assembly+'.dll'};readinessContractVersion=1L}
+    runtime=@{framework='net10.0';rid='win-x64';architecture='x64';hostingModel='inprocess';workerLimit=1L};changeKind='files-only';entryPoint=$assembly+'.dll';validateConfiguration=[bool]$c['validateConfiguration'];readinessContractVersion=2L}
 $parameters=@{PublishRoot=$publish;MetadataPath=(Join-Path $OutputDirectory 'metadata.json')}
 [IO.File]::WriteAllText($parameters.MetadataPath,($metadata | ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
 $bundle=Join-Path $OutputDirectory 'qualified'; $null=[IO.Directory]::CreateDirectory($bundle)

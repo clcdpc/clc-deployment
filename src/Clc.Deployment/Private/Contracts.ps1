@@ -141,8 +141,8 @@ function Assert-ClcWorkflow {
 }
 function Assert-ClcAbsolutePath {
     param($Value)
-    Assert-ClcText $Value 240 '^[A-Za-z]:\\[^\x00-\x1f\x7f/:*?"<>|]+$'
-    if ($Value.Contains('~') -or $Value.EndsWith('\')) { Stop-ClcError Clc.InvalidContract }
+    Assert-ClcText $Value 32767 '^[A-Za-z]:\\[^\x00-\x1f\x7f/:*?"<>|]+$'
+    if ($Value.EndsWith('\')) { Stop-ClcError Clc.InvalidContract }
     foreach ($part in $Value.Substring(3).Split('\')) { Assert-ClcPathComponent $part Clc.InvalidContract }
 }
 function Assert-ClcSid {
@@ -155,7 +155,7 @@ function Assert-ClcSid {
 }
 function Assert-ClcPackage {
     param($Value, [switch] $Manifest)
-    $keys = @('contractFamily','schemaVersion','recordKind','applicationId','targetId','releaseId','source','build','builder','runtime','changeKind','validation','readinessContractVersion')
+    $keys = @('contractFamily','schemaVersion','recordKind','applicationId','targetId','releaseId','source','build','builder','runtime','changeKind','entryPoint','validateConfiguration','readinessContractVersion')
     if ($Manifest) { $keys += 'files','inventorySha256' }
     Assert-ClcObject $Value $keys
     Assert-ClcId $Value.applicationId
@@ -182,16 +182,15 @@ function Assert-ClcPackage {
     Assert-ClcEnum $Value.runtime.hostingModel @('inprocess')
     Assert-ClcInteger $Value.runtime.workerLimit 1 1
     Assert-ClcEnum $Value.changeKind @('files-only')
-    Assert-ClcObject $Value.validation @('contractVersion','entryPoint')
-    Assert-ClcInteger $Value.validation.contractVersion 1 1
-    Assert-ClcText $Value.validation.entryPoint 240 '^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.dll$'
-    Assert-ClcPathComponent $Value.validation.entryPoint Clc.InvalidContract
-    Assert-ClcInteger $Value.readinessContractVersion 1 1
+    Assert-ClcText $Value.entryPoint 255 '^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.dll$'
+    Assert-ClcPathComponent $Value.entryPoint Clc.InvalidContract
+    Assert-ClcBoolean $Value.validateConfiguration
+    Assert-ClcInteger $Value.readinessContractVersion 2 2
     if ($Manifest) {
         Assert-ClcFiles $Value.files
         Assert-ClcHash $Value.inventorySha256
         if ($Value.inventorySha256 -cne (Get-ClcInventoryHash $Value.files)) { Stop-ClcError Clc.HashMismatch }
-        if (@($Value.files.path) -cnotcontains ('application/' + $Value.validation.entryPoint)) { Stop-ClcError Clc.InvalidContract }
+        if (@($Value.files.path) -cnotcontains ('application/' + $Value.entryPoint)) { Stop-ClcError Clc.InvalidContract }
     }
 }
 
@@ -205,44 +204,49 @@ function Assert-ClcFiles {
         Assert-ClcObject $file @('path','length','sha256')
         Assert-ClcArchiveName $file.path -PayloadOnly
         if (-not $seen.Add($file.path) -or ($null -ne $prior -and [StringComparer]::Ordinal.Compare($prior, $file.path) -ge 0)) { Stop-ClcError Clc.InvalidContract }
-        foreach ($prefix in (Get-ClcNamePrefixes $file.path)) { if ($seen.Contains($prefix)) { Stop-ClcError Clc.InvalidContract } }
         Assert-ClcInteger $file.length 0 268435456
         Assert-ClcHash $file.sha256
         $total += $file.length
         if ($total -gt 1073741824) { Stop-ClcError Clc.InvalidContract }
         $prior = $file.path
     }
+    $directories = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in $seen) {
+        foreach ($prefix in (Get-ClcNamePrefixes $path)) {
+            if ($seen.Contains($prefix)) { Stop-ClcError Clc.InvalidContract }
+            if (-not $directories.TryAdd($prefix,$prefix) -and -not [StringComparer]::Ordinal.Equals($directories[$prefix],$prefix)) {
+                Stop-ClcError Clc.InvalidContract 'Package paths use inconsistent capitalization for the same directory.'
+            }
+        }
+    }
 }
 
 function Assert-ClcRecord {
     param($Value, [string] $Kind)
-    if ($Kind -cin @('application-validation','readiness')) {
-        $keys = @('applicationId','releaseId','sourceCommit','runtimeEnvironment','configurationRevision')
-        if ($Kind -ceq 'readiness') { $keys += 'readinessContractVersion','status' }
-        else { $keys += 'validationContractVersion','valid','keyStoreCompatibilityId','errorCodes' }
-        Assert-ClcObject $Value $keys
+    if ($Kind -ceq 'readiness') {
+        Assert-ClcObject $Value @('readinessContractVersion','status','applicationId','releaseId','sourceCommit','runtimeEnvironment')
+        Assert-ClcInteger $Value.readinessContractVersion 2 2
+        Assert-ClcEnum $Value.status @('ready')
         Assert-ClcId $Value.applicationId
         Assert-ClcId $Value.releaseId
         Assert-ClcCommit $Value.sourceCommit
         Assert-ClcEnum $Value.runtimeEnvironment @('Production','Staging')
-        Assert-ClcCode $Value.configurationRevision 64
-        if ($Kind -ceq 'readiness') {
-            Assert-ClcInteger $Value.readinessContractVersion 1 1
-            Assert-ClcEnum $Value.status @('ready')
-        } else {
-            Assert-ClcInteger $Value.validationContractVersion 1 1
-            Assert-ClcBoolean $Value.valid
-            Assert-ClcCode $Value.keyStoreCompatibilityId 128
-            if ($Value.errorCodes -isnot [object[]] -or $Value.errorCodes.Count -gt 128) { Stop-ClcError Clc.InvalidContract }
-            foreach ($code in $Value.errorCodes) { Assert-ClcCode $code }
-        }
+        return
+    }
+    if ($Kind -ceq 'application-validation') {
+        Assert-ClcObject $Value @('validationContractVersion','valid','diagnostic')
+        Assert-ClcInteger $Value.validationContractVersion 2 2
+        Assert-ClcBoolean $Value.valid
+        if ($Value.valid) {
+            if ($null -ne $Value.diagnostic) { Stop-ClcError Clc.InvalidContract }
+        } else { Assert-ClcCode $Value.diagnostic }
         return
     }
     if ($Kind -cin @('release-metadata','release-manifest')) {
         if ($Value -isnot [Collections.IDictionary] -or -not $Value.Contains('contractFamily') -or
             -not $Value.Contains('schemaVersion') -or -not $Value.Contains('recordKind') -or
             $Value.contractFamily -cne 'clc-iis-release' -or $Value.schemaVersion -isnot [long] -or
-            $Value.schemaVersion -ne 3 -or $Value.recordKind -cne $Kind) { Stop-ClcError Clc.UnsupportedContract }
+            $Value.schemaVersion -ne 4 -or $Value.recordKind -cne $Kind) { Stop-ClcError Clc.UnsupportedContract }
         Assert-ClcPackage $Value -Manifest:($Kind -ceq 'release-manifest')
         return
     }

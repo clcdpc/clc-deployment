@@ -292,11 +292,11 @@ Add-Category 'Restrict actors' '1-restrict-github-actions' "$repoUrl/settings/ac
     Observation -Manual 'Read-only APIs do not reliably expose this repository-wide policy. Review Restrict actors in GitHub; do not create a second application allowlist.'
 }
 
-Add-Category 'Workflow trigger' '6-configure-the-release-workflow' "$repoUrl/tree/$IntegrationBranch/.github/workflows" 'Repository > Code > .github/workflows > application release workflow' 'Version-tag push only; package then publication then deployment using needs; caller runs at the tag, including unmerged DEV commits.' {
+Add-Category 'Workflow trigger' '6-configure-the-release-workflow' "$repoUrl/tree/$IntegrationBranch/.github/workflows" 'Repository > Code > .github/workflows > application release workflow' 'Version-tag push only; qualify and package before calling the pinned publication and deployment workflow; caller runs at the tag, including unmerged DEV commits.' {
     Observation -Manual 'Review the tagged consumer workflow and immutable shared pins. No workflow_run or manual release trigger; ordinary build/test jobs use hosted runners. This diagnostic does not analyze workflow code.'
 }
 
-Add-Category 'Environment' '4-create-deployment-environments' "$repoUrl/settings/environments" "Repository Settings > Environments > $EnvironmentName > Deployment branches and tags / Deployment protection rules" 'No restriction for deployment branches and tags; no required reviewers, wait timers or additional deployment approval rules.' {
+Add-Category 'Environment' '4-create-deployment-environments' "$repoUrl/settings/environments" "Repository Settings > Environments > $EnvironmentName > Deployment branches and tags / Deployment protection rules" 'Allow commissioning from master and authorized release tags for this target.' {
     $environments = Read-List "$repoPath/environments" 'environments'
     foreach ($item in $environments) { Require-Strings $item @('name') }
     $found = @($environments | Where-Object { $_.name -ieq $EnvironmentName })
@@ -306,7 +306,24 @@ Add-Category 'Environment' '4-create-deployment-environments' "$repoUrl/settings
     Require-Fields $environment @('protection_rules')
     if ($environment.protection_rules -isnot [array] -or -not $environment.Contains('deployment_branch_policy')) { Uncertain 'Environment protection settings unavailable.' }
     $missing = @(); $manual = @()
-    if ($null -ne $environment.deployment_branch_policy) { $missing += 'Select No restriction for deployment branches and tags so unmerged DEV tags can deploy.' }
+    $policy=$environment.deployment_branch_policy
+    if ($null -ne $policy) {
+        Require-Fields $policy @('protected_branches','custom_branch_policies')
+        if ($policy.custom_branch_policies -eq $true) {
+            $environmentPath="$repoPath/environments/$([Uri]::EscapeDataString($EnvironmentName))"
+            $policies=Read-List "$environmentPath/deployment-branch-policies" 'branch_policies' 100
+            foreach ($entry in $policies) { Require-Strings $entry @('name','type') }
+            $names=if ($Channel -ieq 'DEV') { @('*','v*','v*.*.*-dev.*') } else { @('*','v*','v*.*.*') }
+            if (-not @($policies | Where-Object { $_.type -ceq 'branch' -and $_.name -cin @('master','*') }).Count -or
+                -not @($policies | Where-Object { $_.type -ceq 'tag' -and $_.name -cin $names }).Count) {
+                $manual += 'Verify that the custom policy admits commissioning from master and the authorized tags for this target.'
+            }
+        } elseif ($policy.protected_branches -eq $true) {
+            $missing += 'Permit both master and release tags in the target environment policy.'
+        } else {
+            $manual += 'Verify that the environment allows master and the authorized release tags.'
+        }
+    }
     foreach ($rule in $environment.protection_rules) {
         Require-Strings $rule @('type')
         switch ($rule.type) {

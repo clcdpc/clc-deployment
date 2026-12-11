@@ -7,47 +7,21 @@
   "required": [
     "validationContractVersion",
     "valid",
-    "applicationId",
-    "releaseId",
-    "sourceCommit",
-    "runtimeEnvironment",
-    "configurationRevision",
-    "keyStoreCompatibilityId",
-    "errorCodes"
+    "diagnostic"
   ],
   "properties": {
     "validationContractVersion": {
-      "type": "integer",
-      "const": 1
+      "const": 2
     },
     "valid": {
       "type": "boolean"
     },
-    "applicationId": {
-      "$ref": "#/$defs/id"
-    },
-    "releaseId": {
-      "$ref": "#/$defs/id"
-    },
-    "sourceCommit": {
-      "$ref": "#/$defs/commit"
-    },
-    "runtimeEnvironment": {
-      "$ref": "#/$defs/environment"
-    },
-    "configurationRevision": {
-      "$ref": "#/$defs/revision"
-    },
-    "keyStoreCompatibilityId": {
-      "$ref": "#/$defs/code"
-    },
-    "errorCodes": {
-      "type": "array",
-      "minItems": 0,
-      "maxItems": 128,
-      "items": {
-        "$ref": "#/$defs/code"
-      }
+    "diagnostic": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
     }
   },
   "$defs": {
@@ -80,6 +54,27 @@
       "minLength": 1,
       "maxLength": 128,
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    }
+  },
+  "if": {
+    "properties": {
+      "valid": {
+        "const": true
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "diagnostic": {
+        "type": "null"
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "diagnostic": {
+        "type": "string"
+      }
     }
   }
 }

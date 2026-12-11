@@ -1,38 +1,41 @@
-# Clc.Deployment.AspNetCore
+# ASP.NET Core companion
 
-`Clc.Deployment.AspNetCore` contains the application-side version-1 validator and readiness protocol used by the PowerShell deployment module. It reads release identity from the assembly supplied by the consuming app, parses `--validate-deployment --configuration-path <file> --data-protection-root <keys> --environment Production|Staging`, writes the bounded version-1 JSON response, and provides an anonymous readiness middleware for `GET /health/ready`. Current repository source, toolkit and companion package metadata use `MIT`, stated in the root `LICENSE` and package metadata. Previously published `0.1.0-beta.2` artifacts remain under AGPL-3.0-only.
+Use the published `Clc.Deployment.AspNetCore` package version that matches the toolkit pin. Applications supply compiled release identity and an anonymous local HTTPS readiness response. Application-specific predeployment configuration validation is optional.
 
-The consuming application still owns external configuration loading and semantics, configuration revisions, key-store compatibility and validation, database compatibility, required startup checks, and all business services. The package does not load application configuration, create or protect keys, probe remote services, or alter the PowerShell module's IIS, backup, or recovery behavior.
+## Compiled identity and readiness
 
-The deployment runner executes the validator elevated. Treat the worker-writable key ring as untrusted application data. Limit elevated validation of key files to bounded, read-only checks that avoid activating types or loading executable content from those files.
+Set these assembly metadata values during the qualified build.
 
-## Application integration
+| Metadata | Value |
+| --- | --- |
+| `Clc.ApplicationId` | The configured application ID |
+| `Clc.ReleaseId` | The toolkit's canonical release ID derived from the tag |
+| `Clc.SourceCommit` | The exact Git commit |
+| `Clc.IdentityKind` | `Release` for qualified release builds |
 
-Supply exactly one value for each of the four `Clc.*` release identity fields. Unrelated assembly metadata keys may repeat. Use the consuming assembly explicitly in both early validation and normal startup:
+Register the readiness middleware before authentication and redirection. Mark the gate ready after the application's required startup checks succeed.
 
 ```csharp
-const string applicationId = "example-app";
-const string keyStoreCompatibilityId = "example-keyring-v1";
+var identity = ClcApplicationIdentity.ReadFromAssembly(typeof(Program).Assembly, "example");
+var readiness = new DeploymentReadinessGate();
+app.UseClcDeploymentReadiness(identity, app.Environment.EnvironmentName, readiness);
+// Complete the application's required startup checks before marking it ready.
+readiness.MarkReady();
+```
 
-var validationOptions = new DeploymentValidationOptions(
-    typeof(Program).Assembly,
-    applicationId,
-    keyStoreCompatibilityId,
-    request => ValidateExternalConfigurationAndKeys(request));
+`GET /health/ready` uses `Cache-Control: no-store` and returns the exact application ID, release ID, source commit and runtime environment with `readinessContractVersion: 2`. The companion returns HTTP 200 only for a valid release after the host starts and the gate is ready. It returns 503 while unavailable. Follow the [response schema](../schemas/readiness.schema.json) when implementing the endpoint independently.
 
-if (ClcDeploymentValidator.TryRun(args, validationOptions, Console.Out, out var exitCode))
+## Optional read-only validator
+
+Opt in with `"validateConfiguration": true` in `.clc/release.json`. Before constructing the application host, handle the deployment command and return its exit code.
+
+```csharp
+if (ClcDeploymentValidator.TryRun(args, ValidateDeployment, Console.Out, out var exitCode))
 {
-    Environment.ExitCode = exitCode;
-    return;
+    return exitCode;
 }
 ```
 
-Place this block before `WebApplication.CreateBuilder`, logging setup, and hosted-service registration. Both path arguments must contain a non-whitespace character and fit within 4096 characters. The callback receives only the three parsed values and returns the application's validated configuration revision (1–64 characters). The application-supplied `keyStoreCompatibilityId` keeps its existing version-1 grammar and 1–128-character bound. Use `DeploymentValidationException` with a version-1 error code for known safe failures; unexpected exception messages are discarded by the package.
+The callback receives the conventional external configuration path and the requested runtime environment. Return `null` on success or a fixed, nonsecret diagnostic code naming the failed setting or prerequisite, such as `Portal.Diagnostics.ShowDetailsInBrowser.MustBeFalse`. The contract is one small JSON response and a successful exit for valid configuration. The runner bounds execution and captured output. [Validator response schema](../schemas/application-validation.schema.json)
 
-For readiness, create a `DeploymentReadinessGate`, register `UseClcDeploymentReadiness` before HTTPS redirection and authentication, and call `MarkReady()` only after the app's required startup checks complete. ASP.NET Core host-start and host-stopping state also gate the response. The middleware emits the seven-field version-1 JSON response with `application/json`, `Cache-Control: no-store`, and status 200 or 503. It short-circuits before later authentication, redirect, and cookie middleware.
-
-## Package availability
-
-The package and toolkit share each release version published from this repository. Release tags determine their version; root [`VERSION`](../VERSION) is only the untagged development fallback. Package verification restores the actual nupkg from an isolated local feed and package cache, checks its exact ID/version/license/source identity and bytes, creates a throwaway lock for its content hash, then repeats the restore in locked mode. The consuming application's committed lock remains the immutable package verification boundary. Pin an exact package version and verify its matching source revision as part of application-owned acceptance. [Shared releases](releasing.md)
-
-The deployment runner executes the fixed validator DLL under its elevated identity with a bounded result and execution time. A validator must be read-only and must complete its work before exiting. Retain configuration revision and key-store compatibility identities across compatible releases.
+The validator runs elevated from the verified staged DLL. The runner uses a Windows job object to end the helper and its ordinary descendants before deployment continues. Keep the validator read-only and independent of normal application startup. Read and validate the settings needed to report actionable errors. Application startup and the runtime identity own persistent keys, logging, and access to external dependencies.

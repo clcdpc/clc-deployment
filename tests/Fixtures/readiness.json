@@ -1,9 +1,8 @@
 {
-  "readinessContractVersion": 1,
+  "readinessContractVersion": 2,
   "status": "ready",
   "applicationId": "probe",
   "releaseId": "probe-example-001",
   "sourceCommit": "0000000000000000000000000000000000000000",
-  "runtimeEnvironment": "Production",
-  "configurationRevision": "example-001"
+  "runtimeEnvironment": "Production"
 }
