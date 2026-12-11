@@ -14,10 +14,13 @@ Describe 'Deployment filesystem boundaries' {
         Set-Content -LiteralPath $installed -Stream Zone.Identifier -Value 'test'
         $file=[IO.FileInfo]::new($installed)
         $acl=[IO.FileSystemAclExtensions]::GetAccessControl($file)
+        $sidType=[Security.Principal.SecurityIdentifier]
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            [Security.Principal.SecurityIdentifier]::new('S-1-5-11'),'ReadAttributes','Allow'))
+            $sidType::new('S-1-5-11'),'ReadAttributes','Allow'))
         [IO.FileSystemAclExtensions]::SetAccessControl($file,$acl)
-        $expectedAccess=$acl.GetSecurityDescriptorSddlForm('Access')
+        $accessProperties=@(@{Name='Sid';Expression={$_.IdentityReference.Value}},
+            'AccessControlType','FileSystemRights','IsInherited','InheritanceFlags','PropagationFlags')
+        $expectedAccess=$acl.GetAccessRules($true,$true,$sidType) | Select-Object $accessProperties | ConvertTo-Json -Compress
 
         [IO.File]::WriteAllText((Join-Path $stage 'file.txt'),'new')
         $tree=Invoke-TestPrivate Get-ClcTreeInventory @($stage)
@@ -25,8 +28,11 @@ Describe 'Deployment filesystem boundaries' {
         [IO.File]::ReadAllText($external) | Should -BeExactly $Original
         [IO.File]::WriteAllText($external,'later external edit')
         [IO.File]::ReadAllText($installed) | Should -BeExactly 'new'
-        [IO.FileSystemAclExtensions]::GetAccessControl($file).GetSecurityDescriptorSddlForm('Access') |
-            Should -BeExactly $expectedAccess
+        $installedAcl=[IO.FileSystemAclExtensions]::GetAccessControl($file)
+        # NTFS can normalize automatic inheritance flags while retaining the access rules.
+        $installedAccess=$installedAcl.GetAccessRules($true,$true,$sidType) | Select-Object $accessProperties | ConvertTo-Json -Compress
+        $installedAccess | Should -BeExactly $expectedAccess
+        $installedAcl.AreAccessRulesProtected | Should -Be $acl.AreAccessRulesProtected
     }
 
     It 'refuses a directory junction before deleting application files' {
