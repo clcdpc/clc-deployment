@@ -1070,6 +1070,9 @@ Describe 'Deployment admission by release tag and runtime' {
 }
 
 Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
+    BeforeAll {
+        $childLocation='<location path="assets"><system.webServer><httpProtocol><customHeaders><add name="X-Fixture" value="assets" /></customHeaders></httpProtocol></system.webServer></location>'
+    }
     BeforeEach {
         $fixture=New-LifecycleFixture
         Set-LifecycleMocks
@@ -1122,7 +1125,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         @{Configuration='installed site startup arguments'},
         @{Configuration='an omitted unlocked ANCM section'},
         @{Configuration='a location without a path'},
-        @{Configuration='a location with an empty path'}
+        @{Configuration='a location with an empty path'},
+        @{Configuration='an unrelated child URL location'}
     ) {
         Set-LifecycleEnvironmentMocks $fixture
         $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Production'
@@ -1144,6 +1148,9 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             }
             'a location with an empty path' {
                 $candidateWebConfig=$candidateWebConfig.Replace(' path="."',' path=""')
+            }
+            'an unrelated child URL location' {
+                $candidateWebConfig=$candidateWebConfig.Replace('</configuration>',"$childLocation</configuration>")
             }
         }
         $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
@@ -3198,7 +3205,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
         @{Configuration='a backup that overrides site startup arguments';Locked=$false;AddUnrelatedVariable=$false},
         @{Configuration='an omitted unlocked ANCM section';Locked=$false;AddUnrelatedVariable=$false},
         @{Configuration='a location without a path';Locked=$false;AddUnrelatedVariable=$false},
-        @{Configuration='a location with an empty path';Locked=$false;AddUnrelatedVariable=$false}
+        @{Configuration='a location with an empty path';Locked=$false;AddUnrelatedVariable=$false},
+        @{Configuration='an unrelated child URL location';Locked=$false;AddUnrelatedVariable=$false}
     ) {
         Set-LifecycleEnvironmentMocks $fixture
         $fixture.machineEnvironment['DOTNET_ENVIRONMENT']='Staging'
@@ -3218,6 +3226,8 @@ Describe 'Deployment and recovery with native NTFS and synthetic IIS' {
             $webConfig=$webConfig.Replace(' path="."','')
         } elseif ($Configuration -ceq 'a location with an empty path') {
             $webConfig=$webConfig.Replace(' path="."',' path=""')
+        } elseif ($Configuration -ceq 'an unrelated child URL location') {
+            $webConfig=$webConfig.Replace('</configuration>',"$childLocation</configuration>")
         }
         $first=New-LifecycleRelease $fixture 1 -WebConfig $webConfig
         $installed=Invoke-ClcIisDeployment @first

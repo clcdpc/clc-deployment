@@ -516,6 +516,8 @@ function Assert-ClcAncmAttributeLocks {
         try {
             # shortcut: observe inheritance for ordinary inline ANCM or an omitted section, defer other shapes to startup.
             $inheritsEnvironment=[bool]$ObserveInheritedEnvironment
+            $currentLocation=$false
+            $rootAncmDepth=-1
             $environmentCollectionDepth=-1
             $inlineSections=0
             $processPath=$null
@@ -526,27 +528,13 @@ function Assert-ClcAncmAttributeLocks {
                 Assert-ClcDeadline $clock 30
                 if ($reader.NodeType -ne 'Element') { continue }
                 $depth=$reader.Depth
-                if ($inheritsEnvironment) {
-                    if ($depth -le $environmentCollectionDepth) { $environmentCollectionDepth=-1 }
-                    if ($reader.NamespaceURI -or $null -ne $reader.GetAttribute('configSource') -or
-                        $null -ne $reader.GetAttribute('configProtectionProvider') -or
-                        ($reader.LocalName -ieq 'location' -and $reader.GetAttribute('path') -cnotin @($null, '', '.'))) {
-                        $inheritsEnvironment=$false
-                    } elseif ($environmentCollectionDepth -ge 0) {
-                        $variableName=$reader.GetAttribute('name')
-                        $inheritsEnvironment=$depth -eq ($environmentCollectionDepth+1) -and $reader.LocalName -ceq 'environmentVariable' -and
-                            -not [string]::IsNullOrWhiteSpace($variableName) -and
-                            -not [string]::Equals($variableName,'ASPNETCORE_ENVIRONMENT',[StringComparison]::OrdinalIgnoreCase) -and
-                            -not [string]::Equals($variableName,'DOTNET_ENVIRONMENT',[StringComparison]::OrdinalIgnoreCase)
-                    } elseif ($reader.LocalName -ieq 'environmentVariables') {
-                        $environmentCollectionDepth=$depth
-                    }
+                if ($depth -eq 1) {
+                    $currentLocation=$reader.LocalName -ceq 'location' -and $reader.GetAttribute('path') -cin @($null, '', '.')
                 }
-                if ($depth -gt 3) { continue }
-                $elements[$depth]=$reader.Name
-                if ($reader.Name -ceq 'aspNetCore' -and $depth -ge 2 -and $elements[0] -ceq 'configuration' -and
-                    $elements[$depth-1] -ceq 'system.webServer' -and ($depth -eq 2 -or $elements[1] -ceq 'location')) {
-                    $inlineSections++
+                if ($depth -le 3) { $elements[$depth]=$reader.Name }
+                $ancmSection=$depth -in 2,3 -and $reader.LocalName -ceq 'aspNetCore' -and $elements[0] -ceq 'configuration' -and
+                    $elements[$depth-1] -ceq 'system.webServer' -and ($depth -eq 2 -or $elements[1] -ceq 'location')
+                if ($ancmSection -and $reader.Name -ceq 'aspNetCore') {
                     if ($sectionLocked) {
                         Stop-ClcError Clc.IisSettings 'IIS locks the entire ANCM section for this site. Remove the aspNetCore declaration from the release web.config to inherit the IIS settings.'
                     }
@@ -558,10 +546,31 @@ function Assert-ClcAncmAttributeLocks {
                             Stop-ClcError Clc.IisSettings "The release web.config sets the site-locked ANCM attribute '$name'. Remove the attribute to inherit the IIS setting."
                         }
                     }
-                    if ($inheritsEnvironment) {
-                        $processPath=$reader.GetAttribute('processPath')
-                        $arguments=$reader.GetAttribute('arguments')
-                    }
+                }
+
+                if (-not $inheritsEnvironment) { continue }
+                if ($depth -le $rootAncmDepth) { $rootAncmDepth=-1 }
+                if ($depth -le $environmentCollectionDepth) { $environmentCollectionDepth=-1 }
+                if ($ancmSection -and ($depth -eq 2 -or $currentLocation)) { $rootAncmDepth=$depth }
+                $rootWebServer=$reader.LocalName -ceq 'system.webServer' -and ($depth -eq 1 -or ($depth -eq 2 -and $currentLocation))
+                if ($rootAncmDepth -lt 0 -and $depth -ne 0 -and -not $rootWebServer -and
+                    -not ($depth -eq 1 -and $currentLocation)) { continue }
+
+                if ($reader.NamespaceURI -or $null -ne $reader.GetAttribute('configSource') -or
+                    $null -ne $reader.GetAttribute('configProtectionProvider')) {
+                    $inheritsEnvironment=$false
+                } elseif ($depth -eq $rootAncmDepth) {
+                    $inlineSections++
+                    $processPath=$reader.GetAttribute('processPath')
+                    $arguments=$reader.GetAttribute('arguments')
+                } elseif ($environmentCollectionDepth -ge 0) {
+                    $variableName=$reader.GetAttribute('name')
+                    $inheritsEnvironment=$depth -eq ($environmentCollectionDepth+1) -and $reader.LocalName -ceq 'environmentVariable' -and
+                        -not [string]::IsNullOrWhiteSpace($variableName) -and
+                        -not [string]::Equals($variableName,'ASPNETCORE_ENVIRONMENT',[StringComparison]::OrdinalIgnoreCase) -and
+                        -not [string]::Equals($variableName,'DOTNET_ENVIRONMENT',[StringComparison]::OrdinalIgnoreCase)
+                } elseif ($reader.LocalName -ieq 'environmentVariables') {
+                    $environmentCollectionDepth=$depth
                 }
             }
             Assert-ClcDeadline $clock 30

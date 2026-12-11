@@ -203,9 +203,13 @@ function Test-ClcReadinessIdentity {
 }
 
 
+function Start-ClcReadinessClock {
+    [Diagnostics.Stopwatch]::StartNew()
+}
+
 function Wait-ClcApplicationReady {
     param($Context,$Manifest,$Configuration,[string] $DiagnosticPath)
-    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $clock=Start-ClcReadinessClock
     $endpoints=$Context.bindings.endpoints
     $statuses=[ordered]@{}
     $ready=$false
