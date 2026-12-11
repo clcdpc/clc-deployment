@@ -3,16 +3,16 @@ Describe 'Strict readiness protocol and actual HTTP response processing' {
     BeforeEach {
         $ready=Get-Content -LiteralPath (Join-Path $script:FixtureRoot 'readiness.json') -Raw | ConvertFrom-Json -AsHashtable -DateKind String
         $manifest=@{applicationId=$ready.applicationId;releaseId=$ready.releaseId;source=@{commit=$ready.sourceCommit}}
-        $configuration=@{runtimeEnvironment=$ready.runtimeEnvironment;revision=$ready.configurationRevision}
+        $configuration=$ready.runtimeEnvironment
     }
-    It 'accepts only the exact expected release, source, environment and configuration identity' {
+    It 'accepts only the exact expected release, source and environment identity' {
         $bytes=[Text.Encoding]::UTF8.GetBytes(($ready | ConvertTo-Json -Compress))
         Invoke-TestPrivate Test-ClcReadinessIdentity @($bytes,$manifest,$configuration) | Should -BeTrue
     }
     It 'rejects incorrect <Field> in a generic HTTP 200 body' -ForEach @(
         @{Field='applicationId';Value='wrong'},@{Field='releaseId';Value='wrong'},@{Field='sourceCommit';Value=('f'*40)},
-        @{Field='runtimeEnvironment';Value='Staging'},@{Field='configurationRevision';Value='wrong'},@{Field='status';Value='starting'},
-        @{Field='readinessContractVersion';Value=2L}
+        @{Field='runtimeEnvironment';Value='Staging'},@{Field='status';Value='starting'},
+        @{Field='readinessContractVersion';Value=1L}
     ) {
         $ready[$Field]=$Value
         Invoke-TestPrivate Test-ClcReadinessIdentity @([Text.Encoding]::UTF8.GetBytes(($ready | ConvertTo-Json -Compress)),$manifest,$configuration) | Should -BeFalse

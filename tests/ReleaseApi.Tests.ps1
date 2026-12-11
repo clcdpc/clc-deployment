@@ -320,33 +320,7 @@ Describe 'Application release GitHub REST responses' {
             @(Get-ChildItem $script:root -Force).Count | Should -Be 0
         }
 
-        It 'deletes the partial output and closes the download when buffered writes fail on flush and disposal' {
-            $script:handler.Enqueue(200,$null,$script:transport)
-            $script:downloadStream=$null
-            $script:outputOwner=$null
-            $download={
-                param($m,$p,$b,$ArtifactStream,$ExpectedSize)
-                $script:downloadStream=$ArtifactStream
-                & $script:download $m $p $b $ArtifactStream $ExpectedSize
-            }
-            Mock New-ClcArtifactOutputStream {
-                # The real handle permits deletion. The FileStream buffers the payload until its first write to disk is denied.
-                [IO.File]::WriteAllText($Path,'partial')
-                $script:outputOwner=[IO.FileSystemAclExtensions]::Create([IO.FileInfo]$Path,'Open',
-                    [Security.AccessControl.FileSystemRights]'Read, Delete','None',1,'None',$null)
-                return [IO.FileStream]::new($script:outputOwner.SafeFileHandle,'Write',$script:payload.Length+1)
-            }
-            try {
-                $failure={ Save-ClcVerifiedArtifact $script:repository $script:provenance $script:destination $download } | Should -Throw -PassThru
-                [IO.File]::Exists((Join-Path $script:destination 'release.zip')) | Should -BeFalse
-                $script:downloadStream.CanRead | Should -BeFalse
-                @(Get-ChildItem $script:root -File -Force).Count | Should -Be 0
-                $failure.Exception.Message | Should -Match '"Flush"'
-            } finally {
-                if ($null -ne $script:outputOwner) { $script:outputOwner.Dispose() }
-                if ($null -ne $script:downloadStream) { $script:downloadStream.Dispose() }
-            }
-        }
+
     }
 
     It 'refuses to send without a GitHub token' {

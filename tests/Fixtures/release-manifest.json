@@ -1,6 +1,6 @@
 {
   "contractFamily": "clc-iis-release",
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "recordKind": "release-manifest",
   "applicationId": "probe",
   "releaseId": "v1-0-0-dev-1",
@@ -30,11 +30,7 @@
     "workerLimit": 1
   },
   "changeKind": "files-only",
-  "validation": {
-    "contractVersion": 1,
-    "entryPoint": "Probe.dll"
-  },
-  "readinessContractVersion": 1,
+  "readinessContractVersion": 2,
   "files": [
     {
       "path": "application/Probe.dll",
@@ -58,5 +54,7 @@
     }
   ],
   "inventorySha256": "39f72586e370b11b1e648a076a93a1f140c44ba60ee7ffb6cc1fb13af09eda89",
-  "targetId": "probe-dev"
+  "targetId": "probe-dev",
+  "entryPoint": "Probe.dll",
+  "validateConfiguration": false
 }

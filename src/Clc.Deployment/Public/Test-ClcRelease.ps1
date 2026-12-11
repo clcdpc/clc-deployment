@@ -4,14 +4,13 @@ function Test-ClcRelease {
         [Parameter(Mandatory,ParameterSetName='Archive',Position=0)][ValidateNotNullOrEmpty()][string] $ArchivePath,
         [Parameter(Mandatory,ParameterSetName='Tag')][ValidateNotNullOrEmpty()][string] $ReleaseTag
     )
-    $handles = [Collections.Generic.List[IDisposable]]::new()
+    $stream=$null
     try {
         if ($PSCmdlet.ParameterSetName -ceq 'Tag') {
             $tag=Get-ClcDeploymentTag $ReleaseTag
             return [pscustomobject][ordered]@{tag=$tag.tag;releaseId=$tag.releaseId;channel=$tag.channel;releaseSequence=$tag.releaseSequence}
         }
-        $facts = Get-ClcPathObservation $ArchivePath $handles
-        $stream = Open-ClcReadFile $ArchivePath $facts $handles
+        $stream=Open-ClcReadFile $ArchivePath
         Test-ClcArchiveStream $stream ([Diagnostics.Stopwatch]::StartNew())
     } catch {
         $code = 'Clc.UnsafeArchive'
@@ -19,5 +18,5 @@ function Test-ClcRelease {
         $PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new(
             [IO.InvalidDataException]::new('Release inspection failed.'), $code,
             [Management.Automation.ErrorCategory]::InvalidData, $null))
-    } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+    } finally { if ($null -ne $stream) { $stream.Dispose() } }
 }

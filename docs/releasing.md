@@ -2,30 +2,9 @@
 
 The repository uses one version for the PowerShell toolkit and `Clc.Deployment.AspNetCore`. See [Releases](https://github.com/clcdpc/clc-deployment/releases) for versions actually published from this clean-history repository. The release tag is authoritative: for example, `v0.1.0-beta.3` builds both artifacts as `0.1.0-beta.3`, and `v0.1.0` builds both as `0.1.0`. Do not edit `VERSION` or the source module manifest to release; they retain the untagged development fallback.
 
-## Planned v0.1.0-beta.18
+## Planned v0.1.0-beta.20
 
-Limits IIS environment preflight to clear mismatches in ASP.NET Core environment selection. Accepts single selectors, inherited settings and pool overrides, and uses exact readiness to verify the running environment. Fresh commissioning supplies the preferred `ASPNETCORE_ENVIRONMENT` when requested. Existing pools retain their selectors, CLR and profile choices and the dedicated, one-worker in-process hosting contract. An existing beta.17 host can use read-only Validate with the reviewed pin after publication. The consumer and toolkit interfaces and record formats are compatible. [IIS hosting checks](contracts.md#iis-hosting-checks)
-
-## v0.1.0-beta.17
-
-Removes proactive IIS runtime effective-access checks and the modeled authorization context, including its Kerberos S4U requirement. Fresh initialization retains the recommended default ACLs. Preflight checks the deployment token and the configured pool identity. Startup and exact readiness exercise the actual worker. Existing supported initialized hosts can proceed directly to read-only Validate with their existing ACLs and records. Public commands, workflow inputs, distribution format 4, package contract 3 and companion validator and readiness contract 1 retain their existing interfaces. Release requires successful hosted qualification and separate authorization for merge and publication. [Runtime access contract](contracts.md#runtime-access-policy) · [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
-
-## v0.1.0-beta.16
-
-Accepted administrator-managed ACLs and ownership based on minimum effective access checks for deployment and IIS, and expanded deployment publication and backup checks.
-
-## v0.1.0-beta.15
-
-GitHub commissioning shares the ordinary DEV or Production deployment environment. Administrators enter the pool credentials locally. Direct PowerShell initialization supports optional `RuntimeCredential`. [Beta.14 migration](github-setup.md#migrate-beta14-commissioning)
-
-## v0.1.0-beta.14
-
-- Introduced automatic runtime ACL provisioning by SID and effective access checks.
-- Configure the dedicated pool's runtime environment and optionally set its SpecificUser identity through IIS encrypted credential storage.
-- Configure site authentication, in-process hosting and optional ANCM shutdown, pool lifecycle and preload settings.
-- Optionally assign explicitly selected local certificates to one or more verified HTTPS bindings and provision a reviewed local external configuration file.
-- Report planned settings and remaining actions. Matching repeats preserve existing managed hosts. The unbound-site state exception remains scoped to fresh initialization.
-- Require native Windows Server 2022 Preview and Initialize with both the unbound regression probe and a fully commissioned HTTPS probe. Verify native configuration, both records, idempotence and scoped cleanup.
+Package contract 4 and companion contracts version 2 introduce optional predeployment validation with application-owned diagnostics and exact readiness based on the running release. The deployment engine records cutover when it can first affect IIS and verifies application backups for file recovery. Existing sites and pools can adopt fresh deployment records after the old records are archived. The reusable workflow publishes first and passes the verified digest directly to metadata routing and the dedicated deployment job. [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
 
 ## Version identity
 

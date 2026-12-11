@@ -18,23 +18,11 @@ Create `<application-id>-dev` and `<application-id>-production` for both commiss
 
 Remove every repository and organization definition of both variables, including empty definitions. The hosted admission job rejects a dispatch if either variable resolves to a nonempty value in its GitHub `vars` context, including a value made up of whitespace. GitHub applies scope precedence, so an empty repository definition can mask an organization definition. A successful admission confirms only that the job saw no nonempty value for either variable. Check both broader scopes in GitHub settings to confirm removal. [GitHub variable precedence](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#configuration-variable-precedence)
 
-Keep **Deployment branches and tags** set to **No restriction** without deployment approval gates so authorized tags can deploy unattended. Protected tags, release admission, and actor restrictions govern release jobs. The commissioning workflow independently admits dispatches only from protected `master`. [GitHub deployment branches and tags](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags)
+Ensure **Deployment branches and tags** permits commissioning from protected master and the target's authorized release tags. The SSRS Web DEV environment uses branch master and tag pattern v*.*.*-dev.*. Protected tags, release admission, and actor restrictions govern release jobs. The commissioning workflow independently admits dispatches only from protected `master`. [GitHub deployment branches and tags](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags)
 
 Preview, Initialize, and Validate use `deployment: false` to read target variables while keeping GitHub deployment history for application releases. Find commissioning evidence in the workflow run, its summary, and the protected local host records. [GitHub environments without deployments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/control-deployments#using-environments-without-deployments)
 
-### Migrate beta.14 commissioning
-
-Previously released beta.14 workflow revisions retain their original routing and password behavior. For consumers that created `<application-id>-dev-commissioning` or `<application-id>-production-commissioning`, migrate each target as follows.
-
-1. Remove `CLC_RUNTIME_PASSWORD` from GitHub environment secrets and any repository or organization secret locations used for commissioning.
-2. Rotate the runtime account password if it may have been exposed through an unrestricted environment.
-3. Set `CLC_RUNTIME_ACCOUNT` in the ordinary target environment and move any optional `CLC_HTTPS_BINDINGS` there.
-4. Remove repository and organization definitions of both variables, including empty definitions.
-5. Update the consumer commissioning workflow and its immutable toolkit pins to the simplified released version. Use `deployment: false` for the commissioning host job.
-6. Verify **Preview** for a fresh host or **Validate** for an existing managed host. Confirm the ordinary target in the workflow run and check that deployment history continues to show tagged releases.
-7. Remove the obsolete environments after every retained workflow that references them has migrated or been retired.
-
-## 5. Register deployment runners
+### 5. Register deployment runners
 
 Use separate dedicated Windows servers and runner labels for DEV and Production. Restrict each privileged runner to its owning application repository and eligible workflows. Labels route jobs. Runner access settings control which workflows may reach the runner. Configure the expected IIS host according to the [setup guide](setup-guide.md).
 

@@ -81,15 +81,3 @@ public sealed class ClcApplicationIdentity
         }
     }
 }
-
-internal static class DeploymentContract
-{
-    private static readonly Regex ApplicationIdPattern = new(@"\A[a-z0-9][a-z0-9-]{0,63}\z", RegexOptions.CultureInvariant);
-    private static readonly Regex RevisionPattern = new(@"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z", RegexOptions.CultureInvariant);
-    private static readonly Regex KeyStoreCompatibilityIdPattern = new(@"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\z", RegexOptions.CultureInvariant);
-
-    internal static bool IsValidApplicationId(string value) => value is not null && ApplicationIdPattern.IsMatch(value);
-    internal static bool IsValidRevision(string value) => value is not null && RevisionPattern.IsMatch(value);
-    internal static bool IsValidKeyStoreCompatibilityId(string value) => value is not null && KeyStoreCompatibilityIdPattern.IsMatch(value);
-    internal static bool IsSupportedEnvironment(string value) => value is "Production" or "Staging";
-}

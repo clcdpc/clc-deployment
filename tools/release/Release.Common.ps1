@@ -4,6 +4,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot '../../src/Clc.Deployment/Private/Contracts.ps1')
 . (Join-Path $PSScriptRoot '../../src/Clc.Deployment/Private/ReleaseTag.ps1')
+. (Join-Path $PSScriptRoot '../../src/Clc.Deployment/Private/Paths.ps1')
 . (Join-Path $PSScriptRoot '../SharedReleasePublisher.Common.ps1')
 . (Join-Path $PSScriptRoot '../Application.Metadata.ps1')
 
@@ -31,9 +32,9 @@ function Read-ClcConsumerConfiguration {
     try { $c=ConvertFrom-ClcJsonElement $document.RootElement } finally { $document.Dispose() }
     $keys=@('contractVersion','applicationId','repository','integrationBranch','devRuntimeEnvironment','producer','requiredToolkitContractVersion')
     if ($c.Contains('project')) { $keys+='project' }
-    foreach ($optional in @('testProject','orchestration','commissioning')) { if ($c.Contains($optional)) { $keys+=$optional } }
+    foreach ($optional in @('testProject','orchestration','commissioning','validateConfiguration')) { if ($c.Contains($optional)) { $keys+=$optional } }
     Assert-ClcObject $c $keys
-    Assert-ClcInteger $c.contractVersion 3 3
+    Assert-ClcInteger $c.contractVersion 4 4
     Assert-ClcId $c.applicationId; Assert-ClcRepository $c.repository
     Assert-ClcEnum $c.integrationBranch @('master')
     Assert-ClcEnum $c.devRuntimeEnvironment @('Production','Staging')
@@ -43,7 +44,8 @@ function Read-ClcConsumerConfiguration {
     Assert-ClcObject $c.producer $producerKeys
     Assert-ClcWorkflow $c.producer.workflowPath; Assert-ClcCode $c.producer.job
     if ($c.producer.Contains('jobName')) { Assert-ClcText $c.producer.jobName 128 '^[A-Za-z0-9][A-Za-z0-9 /_,.-]*$' }
-    Assert-ClcInteger $c.requiredToolkitContractVersion 3 3
+    Assert-ClcInteger $c.requiredToolkitContractVersion 4 4
+    if ($c.Contains('validateConfiguration')) { Assert-ClcBoolean $c.validateConfiguration }
     foreach ($projectKey in @('project','testProject')) {
         if ($c.Contains($projectKey)) {
             Assert-ClcText $c[$projectKey] 240 '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*\.csproj$'
@@ -161,21 +163,23 @@ function Invoke-ClcReleaseApi {
         [Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None,[hashtable] $PageInfo)
     if (-not $Path.StartsWith('/repos/'+$Repository+'/',[StringComparison]::Ordinal)) { throw 'API path is outside the selected repository.' }
     $actionsDownload=$Path -cmatch ('\A/repos/'+[regex]::Escape($Repository)+'/actions/artifacts/[1-9][0-9]*/zip\z')
-    if ($actionsDownload -ne ($null -ne $ArtifactStream)) { throw 'Actions artifact download requires a file stream and its exact API endpoint.' }
+    $releaseDownload=$Path -cmatch ('\A/repos/'+[regex]::Escape($Repository)+'/releases/assets/[1-9][0-9]*\z') -and $null -ne $ArtifactStream
+    $download=$actionsDownload -or $releaseDownload
+    if ($download -ne ($null -ne $ArtifactStream)) { throw 'Binary download requires a stream and the exact GitHub asset endpoint.' }
     $client=New-SharedReleaseHttpClient
     $client.Timeout=[TimeSpan]::FromSeconds(60); $client.DefaultRequestHeaders.UserAgent.ParseAdd('clc-application-release/1')
     $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method),'https://api.github.com'+$Path)
-    $request.Headers.Accept.ParseAdd('application/vnd.github+json')
+    $request.Headers.Accept.ParseAdd($(if ($releaseDownload) { 'application/octet-stream' } else { 'application/vnd.github+json' }))
     $request.Headers.Add('X-GitHub-Api-Version','2022-11-28')
     try {
         if ($null -ne $Body) { $request.Content=[Net.Http.StringContent]::new(($Body | ConvertTo-Json -Depth 20 -Compress),[Text.Encoding]::UTF8,'application/json') }
         $response=Send-SharedReleaseHttpRequest -Client $client -Request $request -Repository $Repository -GitHubToken $env:GH_TOKEN -GitHubAuthorization -AllowActionsStorageRedirect:$actionsDownload -AllowedRedirectHosts @('api.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com','results-receiver.actions.githubusercontent.com') -CancellationToken $CancellationToken
         try {
             if ([int]$response.StatusCode -eq 404) { return $null }
-            if (-not $response.IsSuccessStatusCode -or ($Method -ceq 'GET' -and -not $actionsDownload -and [int]$response.StatusCode -ne 200)) {
+            if (-not $response.IsSuccessStatusCode -or ($Method -ceq 'GET' -and -not $download -and [int]$response.StatusCode -ne 200)) {
                 throw "GitHub request refused: $Method $($request.RequestUri.AbsolutePath); status $([int]$response.StatusCode)."
             }
-            if ($actionsDownload) { return Copy-SharedReleaseArtifactResponse $response.Content $ArtifactStream $ExpectedSize }
+            if ($download) { return Copy-SharedReleaseArtifactResponse $response.Content $ArtifactStream $ExpectedSize }
             if ($null -ne $PageInfo -and $response.Headers.Contains('Link')) { $PageInfo.link=$response.Headers.GetValues('Link') -join ', ' }
             $responseBytes=Read-SharedReleaseBoundedResponseBytes $response.Content 4194304 $CancellationToken
             $json=[Text.UTF8Encoding]::new($false,$true).GetString($responseBytes) | ConvertFrom-Json -AsHashtable -DateKind String -NoEnumerate
@@ -187,61 +191,36 @@ function Invoke-ClcReleaseApi {
     } finally { $request.Dispose(); $client.Dispose() }
 }
 
-function New-ClcArtifactOutputStream {
-    param([string] $Path)
-    return [Clc.Foundation.NativePaths]::CreateOutput($Path)
-}
-
 function Save-ClcVerifiedArtifact {
     param([string] $Repository,$Provenance,[string] $DestinationDirectory,[scriptblock] $Api)
-    if ([IO.Directory]::Exists($DestinationDirectory) -or [IO.File]::Exists($DestinationDirectory)) { throw 'Artifact destination must be new.' }
-    . (Join-Path $PSScriptRoot '../../src/Clc.Deployment/Private/Paths.ps1')
-    $handles=[Collections.Generic.List[IDisposable]]::new()
-    $failure=$null
+    Assert-ClcStoragePath ([IO.Path]::GetDirectoryName($DestinationDirectory)) -Directory
+    if (Test-ClcStorageEntry $DestinationDirectory) { throw 'Artifact destination must be new.' }
+    $transport=Join-Path ([IO.Path]::GetDirectoryName($DestinationDirectory)) ([IO.Path]::GetRandomFileName())
+    $stream=[IO.FileStream]::new($transport,'CreateNew','ReadWrite','None',65536,[IO.FileOptions]::DeleteOnClose)
+    $path=Join-Path $DestinationDirectory 'release.zip'
     try {
-        Assert-ClcPathSpelling $DestinationDirectory
-        $parent=Get-ClcPathObservation ([IO.Path]::GetDirectoryName($DestinationDirectory)) $handles -Directory -PinnedDirectory
-        $tempPath=Join-Path $parent.CanonicalPath ([IO.Path]::GetRandomFileName())
-        $stream=[IO.FileStream]::new($tempPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None,65536,[IO.FileOptions]::DeleteOnClose)
-        $handles.Add($stream)
         $digest=& $Api GET ('/repos/'+$Repository+'/actions/artifacts/'+$Provenance.artifactId+'/zip') $null -ArtifactStream $stream -ExpectedSize $Provenance.transportSize
-        if ($null -eq $digest -or $digest -cne $Provenance.transportSha256) { throw 'Downloaded Actions artifact digest differs from GitHub provenance.' }
+        if ($digest -cne $Provenance.transportSha256) { throw 'Downloaded Actions artifact digest differs from GitHub provenance.' }
         $stream.Position=0
-        $zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Read,$true)
-        $handles.Add($zip)
-        if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].FullName -cne 'release.zip' -or $zip.Entries[0].Length -le 0 -or $zip.Entries[0].Length -gt 1073741824 -or
-            $zip.Entries[0].ExternalAttributes -band 0x410 -or $zip.Entries[0].Length -gt ([Math]::Max(1L,$zip.Entries[0].CompressedLength)*100L)) { throw 'Qualified artifact must contain only a bounded release.zip.' }
-        [Clc.Foundation.NativePaths]::CreateNewDirectory($DestinationDirectory)
-        $null=Get-ClcChildPathObservation $DestinationDirectory $parent $handles -Directory -PinnedDirectory
-        $path=Join-Path $DestinationDirectory 'release.zip'
-        $input=$zip.Entries[0].Open()
-        $handles.Add($input)
-        $output=New-ClcArtifactOutputStream $path
-        $handles.Add($output)
-        # Reading SafeFileHandle after a failed write would flush the same buffer again.
-        $outputHandle=$output.SafeFileHandle
+        $zip=[IO.Compression.ZipArchive]::new($stream,'Read',$true)
         try {
-            $buffer=[byte[]]::new(65536); $total=0L; $watch=[Diagnostics.Stopwatch]::StartNew()
-            while (($count=$input.Read($buffer,0,$buffer.Length)) -gt 0) {
-                $total+=$count
-                if ($total -gt $zip.Entries[0].Length -or $watch.Elapsed.TotalSeconds -gt 300) { throw 'Artifact extraction exceeded its bound.' }
-                $output.Write($buffer,0,$count)
-            }
-            if ($total -ne $zip.Entries[0].Length) { throw 'Artifact entry length is inconsistent.' }
-            $output.Flush($true)
-        } catch {
-            [Clc.Foundation.NativePaths]::DeleteOutput($outputHandle)
-            throw
-        }
+            if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].FullName -cne 'release.zip' -or
+                $zip.Entries[0].Length -le 0 -or $zip.Entries[0].Length -gt 1073741824 -or
+                $zip.Entries[0].ExternalAttributes -band 0x410) { throw 'Qualified artifact must contain only a bounded release.zip.' }
+            $entry=$zip.Entries[0]
+            $null=[IO.Directory]::CreateDirectory($DestinationDirectory)
+            $input=[Net.Http.StreamContent]::new($entry.Open())
+            try {
+                $output=[IO.File]::Open($path,'CreateNew','Write','None')
+                try {
+                    $null=Copy-SharedReleaseArtifactResponse $input $output $entry.Length
+                } finally { $output.Dispose() }
+            } finally { $input.Dispose() }
+        } finally { $zip.Dispose() }
     } catch {
-        $failure=$_
-    } finally {
-        for ($i=$handles.Count-1; $i -ge 0; $i--) {
-            try { $handles[$i].Dispose() }
-            catch { if ($null -eq $failure) { $failure=$_ } }
-        }
-    }
-    if ($null -ne $failure) { throw $failure }
+        try { [IO.File]::Delete($path) } catch { }
+        throw
+    } finally { $stream.Dispose() }
     return $path
 }
 
@@ -251,11 +230,11 @@ function Get-ClcVerifiedPackage {
     $zip=$null
     try {
         $inspection=Test-ClcRelease -ArchivePath $ArchivePath
-        if ($inspection.packageContractVersion -ne 3) { throw 'Shared releases require package contract version 3.' }
+        if ($inspection.packageContractVersion -ne 4) { throw 'Shared releases require package contract version 4.' }
         $zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Read,$true)
         $input=$zip.GetEntry('manifest.json').Open(); $reader=[IO.StreamReader]::new($input,[Text.UTF8Encoding]::new($false,$true))
         try { $manifest=$reader.ReadToEnd() | ConvertFrom-Json -AsHashtable -DateKind String } finally { $reader.Dispose() }
-        $entry=$zip.GetEntry('application/'+$manifest.validation.entryPoint)
+        $entry=$zip.GetEntry('application/'+$manifest.entryPoint)
         if ($null -eq $entry -or $entry.Length -gt 268435456) { throw 'Compiled application identity is unavailable or exceeds its bound.' }
         $input=$entry.Open(); $assembly=[IO.MemoryStream]::new()
         try {
@@ -272,8 +251,8 @@ function Get-ClcVerifiedPackage {
     return $inspection
 }
 
-function Assert-ClcPublishedPackage {
-    param($Source,$Inspection,[scriptblock] $Api)
+function Get-ClcPublishedAsset {
+    param($Source,[string] $ExpectedSha256,[scriptblock] $Api)
     $tag=$Source.identity.tag
     $release=& $Api GET ('/repos/'+$Source.identity.repository+'/releases/tags/'+[Uri]::EscapeDataString($tag)) $null
     if ($null -eq $release -or -not [string]::Equals($release.tag_name,$tag,[StringComparison]::Ordinal) -or $release.draft -isnot [bool] -or $release.draft -or
@@ -285,10 +264,21 @@ function Assert-ClcPublishedPackage {
     if ($assets -isnot [array] -or $assets.Count -ne 1 -or -not [string]::Equals($assets[0].name,'release.zip',[StringComparison]::Ordinal)) {
         throw 'The immutable release must contain exactly one asset named release.zip. Inspect the published release.'
     }
-    if ($assets[0].state -cne 'uploaded' -or $assets[0].digest -cne ('sha256:'+$Inspection.archiveSha256)) {
-        throw 'The published release asset digest differs from the qualified Actions artifact.'
+    $asset=$assets[0]
+    if ($asset.state -cne 'uploaded' -or $asset.digest -cne ('sha256:'+$ExpectedSha256) -or
+        $asset.id -lt 1 -or $asset.size -lt 1 -or $asset.size -gt 1073741824) {
+        throw 'The immutable release asset does not match the size or digest verified by the publication job.'
     }
-    return $assets[0].digest.Substring(7)
+    return $asset
+}
+
+function Save-ClcPublishedPackage {
+    param([string] $Repository,$Asset,[string] $ExpectedSha256,[string] $Path,[scriptblock] $Api)
+    $output=[IO.File]::Open($Path,'CreateNew','Write','None')
+    try {
+        $digest=& $Api GET ('/repos/'+$Repository+'/releases/assets/'+$Asset.id) $null -ArtifactStream $output -ExpectedSize $Asset.size
+        if ($digest -cne $ExpectedSha256) { throw 'Downloaded release.zip does not match the qualified SHA-256.' }
+    } finally { $output.Dispose() }
 }
 
 function Invoke-ClcApplicationPublication {

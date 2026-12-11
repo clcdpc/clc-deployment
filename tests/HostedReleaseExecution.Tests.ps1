@@ -17,7 +17,7 @@ Describe 'Hosted NTFS scratch selection' {
     }
 
     It 'falls back to the Windows known folder when RUNNER_TEMP fails the NTFS check' {
-        Mock Get-ClcPathObservation -ParameterFilter { $Path -ceq $TestDrive } {
+        Mock Assert-ClcStoragePath -ParameterFilter { $Path -ceq $TestDrive } {
             throw [IO.IOException]::new('Simulated ReFS volume.')
         }
         $knownFolder = [Environment]::GetFolderPath('LocalApplicationData')
@@ -25,7 +25,7 @@ Describe 'Hosted NTFS scratch selection' {
         try {
             [IO.Path]::GetDirectoryName($path) | Should -BeExactly $knownFolder
             (Get-DistPathFacts $path -Directory).CanonicalPath | Should -BeExactly $path
-            Should -Invoke Get-ClcPathObservation -Exactly -Times 1 -ParameterFilter { $Path -ceq $TestDrive }
+            Should -Invoke Assert-ClcStoragePath -Exactly -Times 1 -ParameterFilter { $Path -ceq $TestDrive }
         } finally {
             [IO.Directory]::Delete($path)
         }
@@ -53,10 +53,10 @@ Describe 'Hosted NTFS scratch selection' {
     }
 
     It 'fails before creating storage when no candidate can be verified as NTFS' {
-        Mock Get-ClcPathObservation { throw [IO.IOException]::new('Simulated unsupported filesystem.') }
+        Mock Assert-ClcStoragePath { throw [IO.IOException]::new('Simulated unsupported filesystem.') }
         $candidate = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'unsupported-filesystem'))
         { New-ClcHostedScratchDirectory -RunnerTemp $candidate.FullName } | Should -Throw '*requires writable NTFS*'
-        Should -Invoke Get-ClcPathObservation -Exactly -Times 2
+        Should -Invoke Assert-ClcStoragePath -Exactly -Times 2
         $candidate.GetFileSystemInfos().Count | Should -Be 0
     }
 }

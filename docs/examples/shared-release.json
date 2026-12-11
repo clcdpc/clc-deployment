@@ -1,5 +1,5 @@
 {
-  "contractVersion": 3,
+  "contractVersion": 4,
   "applicationId": "example",
   "repository": "example-org/example",
   "integrationBranch": "master",
@@ -13,7 +13,7 @@
     "job": "build",
     "jobName": "package / build"
   },
-  "requiredToolkitContractVersion": 3,
+  "requiredToolkitContractVersion": 4,
   "project": "src/Example/Example.csproj",
   "testProject": "tests/Example.Tests/Example.Tests.csproj",
   "orchestration": {

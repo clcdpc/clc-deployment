@@ -2,7 +2,7 @@ BeforeAll {
     . "$PSScriptRoot/../tools/release/Workflow.Common.ps1"
     function New-ApplicationReleaseFixture {
         $script:sourceCommit='a'*40; $script:integrationCommit='b'*40
-        $script:configuration=@{contractVersion=3L;applicationId='ssrs-web';repository='clcdpc/ssrs-web';integrationBranch='master';devRuntimeEnvironment='Production';producer=@{workflowPath='.github/workflows/build.yml';job='build'};requiredToolkitContractVersion=3L}
+        $script:configuration=@{contractVersion=4L;applicationId='ssrs-web';repository='clcdpc/ssrs-web';integrationBranch='master';devRuntimeEnvironment='Production';producer=@{workflowPath='.github/workflows/build.yml';job='build'};requiredToolkitContractVersion=4L}
         $script:responses=@{}
         $base='/repos/clcdpc/ssrs-web'
         $script:responses[$base+'/branches/master']=@{protected=$true;commit=@{sha=$script:integrationCommit}}
@@ -25,8 +25,8 @@ BeforeAll {
         }
         $claims=@{iss='https://token.actions.githubusercontent.com';aud='clc-deployment';repository=$repository;event_name='push';
             workflow_sha=$script:sourceCommit;workflow_ref="$repository/.github/workflows/build.yml@refs/tags/$Tag";
-            job_workflow_sha=$sharedRevision;job_workflow_ref="clcdpc/clc-deployment/.github/workflows/application-deploy.yml@$sharedRevision"}
-        (Get-ClcProtectedWorkflowConfiguration $claims $repository deploy $TestDrive $script:api).configuration
+            job_workflow_sha=$sharedRevision;job_workflow_ref="clcdpc/clc-deployment/.github/workflows/application-release.yml@$sharedRevision"}
+        (Get-ClcProtectedWorkflowConfiguration $claims $repository release $TestDrive $script:api).configuration
     }
 }
 
@@ -562,11 +562,11 @@ Describe 'Immutable publication digest used by the deployment workflow' {
         $source=@{identity=@{tag='v1.2.3-dev.1';repository='synthetic/probe';channel='DEV'}}
         $inspection=@{archiveSha256=('a'*64)}
         $response=@{tag_name=$source.identity.tag;draft=$false;immutable=$true;prerelease=$true;
-            assets=@(@{name='release.zip';state='uploaded';digest=('sha256:'+$inspection.archiveSha256)})}
+            assets=@(@{name='release.zip';id=987;size=123;state='uploaded';digest=('sha256:'+$inspection.archiveSha256)})}
         $releaseApi={param($method,$url,$body) $response}
     }
     It 'uses the exact SHA-256 returned by GitHub' {
-        Assert-ClcPublishedPackage $source $inspection $releaseApi | Should -BeExactly $inspection.archiveSha256
+        (Get-ClcPublishedAsset $source $inspection.archiveSha256 $releaseApi).digest | Should -BeExactly ('sha256:'+$inspection.archiveSha256)
     }
     It 'rejects <Case> before passing a digest to deployment' -ForEach @(
         @{Case='mutable release'},@{Case='draft'},@{Case='wrong digest'},@{Case='duplicate assets'},
@@ -580,6 +580,6 @@ Describe 'Immutable publication digest used by the deployment workflow' {
             'miscased name' { $response.assets[0].name='Release.zip' }
             'extra asset' { $response.assets+=@(@{name='Release.zip';state='uploaded';digest=$response.assets[0].digest}) }
         }
-        { Assert-ClcPublishedPackage $source $inspection $releaseApi } | Should -Throw
+        { (Get-ClcPublishedAsset $source $inspection.archiveSha256 $releaseApi).digest } | Should -Throw
     }
 }

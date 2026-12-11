@@ -260,9 +260,10 @@ function Set-ClcIisSpecificIdentity {
 
 function Read-ClcCommissioningConfiguration {
     param([string] $Path)
-    $handles=[Collections.Generic.List[IDisposable]]::new()
+    $stream=$null
     try {
-        $file=Read-ClcHeldFile $Path $handles 4194304 -Seconds 30
+        $stream=Open-ClcReadFile $Path
+        $file=Read-ClcStream $stream 4194304 ([Diagnostics.Stopwatch]::StartNew()) -Capture -Seconds 30
         $options=[Text.Json.JsonDocumentOptions]::new()
         $options.MaxDepth=64
         $options.CommentHandling='Skip'
@@ -274,5 +275,5 @@ function Read-ClcCommissioningConfiguration {
         finally { $document.Dispose() }
         return @{bytes=$file.bytes;sha256=$file.sha256}
     } catch { Stop-ClcError Clc.ConfigurationInvalid 'Supply a reviewed, readable local NTFS configuration file with a UTF-8 JSON object of at most 4 MiB.' }
-    finally { foreach ($handle in $handles) { $handle.Dispose() } }
+    finally { if ($null -ne $stream) { $stream.Dispose() } }
 }

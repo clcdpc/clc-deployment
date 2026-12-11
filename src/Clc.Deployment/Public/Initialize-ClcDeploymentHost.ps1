@@ -19,6 +19,7 @@ function Initialize-ClcDeploymentHost {
         [bool] $PreloadEnabled = $false,
         [Nullable[bool]] $ApplicationInitializationEnabled,
         [object[]] $HttpsBindings = @(),
+        [switch] $AdoptExisting,
         [string] $ApplicationConfigurationPath
     )
     Assert-ClcId $TargetId
@@ -26,6 +27,10 @@ function Initialize-ClcDeploymentHost {
     Assert-ClcCode $ApplicationPoolName 64
     Assert-ClcId $ApplicationId
     if ($RuntimeEnvironment) { $RuntimeEnvironment=if ($RuntimeEnvironment -ieq 'Staging') { 'Staging' } else { 'Production' } }
+    if ($AdoptExisting -and (@('AnonymousAuthentication','AncmShutdownSeconds','LockAncmShutdown','PoolShutdownSeconds',
+        'PoolIdleSeconds','PoolStartMode','PreloadEnabled','ApplicationInitializationEnabled') | Where-Object { $PSBoundParameters.ContainsKey($_) })) {
+        Stop-ClcError Clc.InvalidContract 'Set IIS tuning separately from existing-host adoption.'
+    }
     $PoolStartMode=if ($PoolStartMode -ieq 'AlwaysRunning') { 'AlwaysRunning' } else { 'OnDemand' }
     $manager=$null; $mutex=$null; $held=$false; $mutating=$false
     $result=[ordered]@{status='Preview';applicationId=$ApplicationId;targetId=$TargetId;root=$null;site=$SiteName;applicationPool=$ApplicationPoolName;
@@ -34,7 +39,7 @@ function Initialize-ClcDeploymentHost {
         Assert-ClcPlatform
         $layout=Get-ClcHostLayout $ApplicationId
         $result.root=$layout.root
-        $target=[ordered]@{schemaVersion=2;recordKind='host';applicationId=$ApplicationId;targetId=$TargetId;
+        $target=[ordered]@{schemaVersion=3;recordKind='host';applicationId=$ApplicationId;targetId=$TargetId;
             siteName=$SiteName;applicationPoolName=$ApplicationPoolName;applicationRoot=$layout.application;siteId=0}
         if ($Operation -eq 'Initialize') {
             $mutex=[Threading.Mutex]::new($false,'Global\Clc.Deployment.Initialize')
@@ -42,8 +47,6 @@ function Initialize-ClcDeploymentHost {
             if (-not $held) { Stop-ClcError Clc.DeploymentLocked 'Another initialization is running on this server.' }
         }
         $rootExists=Test-ClcStorageEntry $layout.root
-        if ($rootExists) { Assert-ClcIisStorage }
-        else { Assert-ClcInitializationAccess $layout }
         $manager=Open-ClcIis
         $null=Get-ClcHostingRuntime $manager
         if ($rootExists) {
@@ -78,6 +81,43 @@ function Initialize-ClcDeploymentHost {
             $result.status='AlreadyInitialized'
             $result.present+=@($layout.hostRecord,$layout.state)
             $result.administratorActions=@('Run Test-ClcDeploymentHost to inspect the current configuration and deployment state.')
+            return [pscustomobject]$result
+        }
+        if ($AdoptExisting) {
+            if (-not $rootExists -or $null -eq $resources.site -or $null -eq $resources.pool) {
+                Stop-ClcError Clc.ExistingResources 'Adoption requires the existing application namespace, dedicated site and pool.'
+            }
+            if ($HttpsBindings.Count -or $null -ne $RuntimeCredential -or $ApplicationConfigurationPath) {
+                Stop-ClcError Clc.InvalidContract 'Supply only existing host identity and environment when adopting an existing host.'
+            }
+            Assert-ClcIisOwnership $manager $target $resources
+            Assert-ClcIisPhysicalIsolation $manager $target
+            if (-not (Test-ClcIisPoolSettings $resources.pool) -or -not $ExpectedRuntimeAccount -or
+                $resources.pool.ProcessModel.IdentityType.ToString() -cne 'SpecificUser' -or
+                (Resolve-ClcRuntimeSid $resources.pool.ProcessModel.UserName) -cne (Resolve-ClcRuntimeSid $ExpectedRuntimeAccount)) {
+                Stop-ClcError Clc.RuntimeIdentity 'Verify the existing dedicated x64 pool, one-worker configuration and expected SpecificUser account.'
+            }
+            foreach ($name in $script:ClcHostDirectories | Where-Object { $_ -cne 'Deployment' }) {
+                Assert-ClcStoragePath (Join-Path $layout.root $name) -Directory
+            }
+            $deploymentExists=Test-ClcStorageEntry $layout.deployment
+            if ($deploymentExists) {
+                Assert-ClcStoragePath $layout.deployment -Directory
+                if ([IO.Directory]::EnumerateFileSystemEntries($layout.deployment) | Select-Object -First 1) {
+                    Stop-ClcError Clc.ExistingResources 'Preserve and archive the existing Deployment directory before adoption. Adoption requires empty deployment storage.'
+                }
+            }
+            $result.planned=@($layout.state,$layout.hostRecord)
+            if (-not $deploymentExists) { $result.planned=@($layout.deployment)+$result.planned }
+            $result.administratorActions=@('Run Test-ClcDeploymentHost and check the existing application settings before deploying.')
+            if ($Operation -eq 'Preview') { return [pscustomobject]$result }
+            $mutating=$true
+            if (-not $deploymentExists) { New-ClcHostDirectory $layout.deployment }
+            $target.siteId=[long]$resources.site.Id
+            Write-ClcInitializationRecords $layout $target
+            $result.status='Adopted'
+            $result.created=$result.planned
+            $result.planned=@()
             return [pscustomobject]$result
         }
         if ($rootExists -or $null -ne $resources.site -or $null -ne $resources.pool) {
@@ -167,19 +207,18 @@ function Initialize-ClcDeploymentHost {
                 New-ClcHostDirectory (Join-Path $layout.root $name) $sid $rights -InheritRuntimeRights
             }
         } catch { Stop-ClcError Clc.IisInitializationFailed 'Could not create the protected host directories and their runtime grants.' }
-        Assert-ClcPersistentStorage $layout
         if ($null -ne $configuration) {
             try {
                 Write-ClcLocalBytes $layout.config $configuration.bytes
-                $handles=[Collections.Generic.List[IDisposable]]::new()
+                $stream=Open-ClcReadFile $layout.config
                 try {
-                    $file=Read-ClcHeldFile $layout.config $handles 4194304 -NoCapture -Seconds 30
-                    if ($file.sha256 -cne $configuration.sha256) { throw 'Configuration copy could not be verified.' }
-                } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+                    if ((Read-ClcStream $stream 4194304 ([Diagnostics.Stopwatch]::StartNew())).sha256 -cne $configuration.sha256) {
+                        throw 'Configuration copy could not be verified.'
+                    }
+                } finally { $stream.Dispose() }
             } catch { Stop-ClcError Clc.ConfigurationInvalid 'Could not provision and verify the protected Config\application.json. Check the destination and its inherited permissions.' }
             $result.configurationProvisioned=$true
         }
-        Assert-ClcRecordPublication $layout.state
         try {
             foreach ($binding in $bindings) {
                 Assert-ClcTlsRegistrationAvailable $binding
@@ -202,7 +241,7 @@ function Initialize-ClcDeploymentHost {
         $unbound=$bindings.Count -eq 0
         if (-not $unbound) {
             $observed=Get-ClcIisBindingSnapshot $manager $resources.site
-            if ($observed.findings.Count -or $observed.signature -cne $plannedBindingSnapshot.signature) {
+            if ($observed.findings.Count -or $observed.valid -ne $plannedBindingSnapshot.valid) {
                 Stop-ClcError Clc.HttpsBinding 'Could not verify the IIS bindings and selected certificates after commit.'
             }
         }
@@ -230,17 +269,10 @@ function Initialize-ClcDeploymentHost {
                 Stop-ClcError Clc.RuntimeCredential 'The committed IIS pool logon type differs from the one used to verify the credential.'
             }
         }
-        Assert-ClcPersistentStorage $layout
         $result.iis.siteState=$iis.siteState
         $result.iis.poolState=$iis.poolState
         $target.siteId=[long]$resources.site.Id
-        $state=[ordered]@{schemaVersion=1;recordKind='state';applicationId=$ApplicationId;targetId=$TargetId;current=$null;highWater=$null;pending=$null}
-        try {
-            Write-ClcLocalRecord $layout.state $state
-            Write-ClcLocalRecord $layout.hostRecord $target
-        } catch {
-            Stop-ClcError Clc.IisInitializationFailed 'Could not write the required initialization records. Check Deployment\state.json, Deployment\host.json and local storage access.'
-        }
+        Write-ClcInitializationRecords $layout $target
         $result.status='InitializedNeedsConfiguration'
         $result.created=$result.planned
         $result.planned=@()
@@ -264,4 +296,13 @@ function Initialize-ClcDeploymentHost {
         if ($held) { $mutex.ReleaseMutex() }
         if ($null -ne $mutex) { $mutex.Dispose() }
     }
+}
+
+
+function Write-ClcInitializationRecords {
+    param($Layout,$Target)
+    $state=@{schemaVersion=2;recordKind='state';applicationId=$Target.applicationId;targetId=$Target.targetId;current=$null;pending=$null}
+    Write-ClcLocalRecord $Layout.state $state
+    Write-ClcLocalRecord $Layout.hostRecord $Target
+    Sync-ClcLocalRecordVolume $Layout.state
 }
