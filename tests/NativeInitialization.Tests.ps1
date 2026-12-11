@@ -7,7 +7,7 @@ BeforeAll {
         finally { $listener.Stop() }
     }
 
-    function New-NativeTestPackage($InputValues,[int] $Number,[string] $Commit) {
+    function New-NativeTestPackage($InputValues,[int] $Number,[string] $Commit,[string] $Hosting='Explicit') {
         $releaseId="v1-0-0-dev-$Number"
         $workspace=[IO.Directory]::CreateDirectory((Join-Path $TestDrive $releaseId)).FullName
         $publish=Join-Path $workspace 'publish'
@@ -15,6 +15,17 @@ BeforeAll {
         $properties=@("-p:ClcApplicationId=$($InputValues.ApplicationId)","-p:ClcReleaseId=$releaseId","-p:ClcSourceCommit=$Commit")
         & $env:CLC_PINNED_DOTNET publish $project -c Release -r win-x64 --no-self-contained -o $publish -p:RestoreLockedMode=true @properties | Out-Host
         if ($LASTEXITCODE -ne 0) { throw 'Could not publish the disposable IIS test application.' }
+        if ($Hosting -cne 'Explicit') {
+            $configPath=Join-Path $publish 'web.config'
+            $config=[xml][IO.File]::ReadAllText($configPath)
+            $section=$config.SelectSingleNode('//aspNetCore')
+            $section.RemoveAttribute('hostingModel')
+            if ($Hosting -ceq 'Incomplete') {
+                $section.RemoveAll()
+                $section.SetAttribute('configSource','missing-aspnetcore.config')
+            }
+            $config.Save($configPath)
+        }
         $metadata=Get-TestMetadata
         $metadata.releaseId=$releaseId
         $metadata.applicationId=$InputValues.ApplicationId
@@ -55,7 +66,7 @@ BeforeAll {
 }
 
 Describe 'Disposable IIS commissioning and deployment' {
-    It 'initializes and adopts an existing HTTPS site, then verifies first install, retry and upgrade in IIS' {
+    It 'initializes and adopts a dedicated HTTPS site, then deploys, retries and restores in IIS' {
         if ($env:CLC_REQUIRE_NATIVE_INITIALIZE -ne '1') {
             Write-Host 'Disposable Windows Server 2022 IIS lifecycle: NOT RUN locally.'
             return
@@ -109,7 +120,7 @@ Describe 'Disposable IIS commissioning and deployment' {
             (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisBefore
             (Test-ClcDeploymentHost @inputs).status | Should -Be 'ReadyForFirstDeployment'
 
-            $first=New-NativeTestPackage $inputs 1 ('a'*40)
+            $first=New-NativeTestPackage $inputs 1 ('a'*40) Inherited
             $second=New-NativeTestPackage $inputs 2 ('b'*40)
             $installed=Invoke-ClcIisDeployment @first
             $installed.status | Should -Be 'Deployed'
@@ -130,6 +141,17 @@ Describe 'Disposable IIS commissioning and deployment' {
             (Get-Content -LiteralPath $layout.state -Raw | ConvertFrom-Json).current.release.sourceCommit | Should -BeExactly ('b'*40)
             [IO.File]::ReadAllText((Join-Path $layout.keys 'existing.xml')) | Should -BeExactly 'persistent-data'
             [IO.File]::ReadAllText((Join-Path $layout.logs 'existing.log')) | Should -BeExactly 'existing-log'
+
+            $incomplete=New-NativeTestPackage $inputs 3 ('c'*40) Incomplete
+            { Invoke-ClcIisDeployment @incomplete } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*in-process ASP.NET Core hosting*'
+            $failed=Get-Content -LiteralPath $layout.state -Raw | ConvertFrom-Json
+            $restored=Restore-ClcIisDeployment @inputs -AttemptId $failed.pending.attemptId -Reason 'native-fixture'
+            $restored.status | Should -BeExactly 'RestoredPrevious'
+            $restored.workerCount | Should -Be 1
+            $restored.releaseId | Should -BeExactly 'v1-0-0-dev-2'
+            $state=Get-Content -LiteralPath $layout.state -Raw | ConvertFrom-Json
+            $state.pending | Should -BeNullOrEmpty
+            $state.current.release.sourceCommit | Should -BeExactly ('b'*40)
         } finally {
             try { if ($created) { Remove-NativeTestTarget $inputs $layout } }
             finally {

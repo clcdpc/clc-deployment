@@ -16,7 +16,7 @@ The workflow logs staging, optional application validation, shutdown, backup, in
 | Download, verification, staging, or optional validation failed | Correct the reported issue and rerun the failed deployment job. Preparation leaves the installed application intact. |
 | IIS shutdown or backup failed before replacement | Check IIS state and the reported path. The toolkit tries to restore the prior site and pool state. An interrupted shutdown with intact files can be reconciled during a normal retry. |
 | Replacement or readiness failed | Preserve `Deployment\state.json`, the attempt directory and its verified backup. Confirm the site and pool are stopped. Restore the previous application or explicitly repair forward. |
-| Final record could not be confirmed | Inspect the stored receipt, pending cutover, IIS status, and exact readiness. Preserve the records while resolving the storage error. |
+| Final record could not be confirmed | The toolkit attempts to disable automatic startup, stop the site and pool, and confirm worker exit. Inspect the stored receipt, pending cutover, and IIS status. Preserve the records and backup while resolving the storage error. |
 
 For HTTPS failures, `TlsFailure` warrants checking the hostname, certificate chain, private key and HTTP.sys listener. `LocalConnectionFailure` warrants checking the binding and active addresses. `IdentityMismatch` means the response differed from the expected application, tag, commit or environment. Check IIS and application startup logs for HTTP 500 or 503. To test local routing while DNS still points at the previous server, use `curl.exe --noproxy "*" --resolve portal.example.org:8443:192.0.2.10 https://portal.example.org:8443/health/ready` with the real binding. Keep TLS verification enabled.
 
@@ -28,7 +28,7 @@ Use elevated PowerShell on the affected server with the pinned toolkit and the i
 Restore-ClcIisDeployment @hostInputs -AttemptId '<attempt-id>' -Reason 'INC-123'
 ```
 
-The toolkit verifies the backup before replacing application files and requires exact readiness before clearing a previous release's pending cutover. On a first install with no successful receipt, restore returns the original files and leaves IIS stopped. A failed restore can be retried after correcting the cause. Beyond the application files, follow the application's recovery procedures for databases and other persistent resources.
+The toolkit verifies the backup, keeps files that already match it, and verifies the full restored tree before activation. It requires in-process hosting and exact readiness before clearing a previous release's pending cutover. If the hosting model of a running application cannot be confirmed, stop the site and pool and independently verify the application process has exited before retrying. On a first install with no successful receipt, restore returns the original files and leaves IIS stopped. Beyond the application files, follow the application's recovery procedures for databases and other persistent resources.
 
 ### Repair forward
 

@@ -102,8 +102,12 @@ function Assert-ClcWebConfig {
         $xml = [Xml.XmlDocument]::new()
         $xml.XmlResolver = $null
         $xml.Load($reader)
-        # Applications validate IIS semantics in their own CI. Shared checks only
-        # bound and parse the exact inventoried bytes without DTD/entity resolution.
+        $sections=$xml.SelectNodes("/configuration/system.webServer/aspNetCore | /configuration/location[@path='.' or @path='' or not(@path)]/system.webServer/aspNetCore")
+        foreach ($section in $sections) {
+            if ($section.GetAttribute('hostingModel').Trim() -ieq 'outofprocess') {
+                Stop-ClcError Clc.IisSettings 'Package web.config selects out-of-process hosting. Publish the application with in-process ASP.NET Core hosting.'
+            }
+        }
     } catch {
         if ($_.FullyQualifiedErrorId -like 'Clc.*') { throw }
         Stop-ClcError Clc.UnsafeArchive

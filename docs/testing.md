@@ -10,12 +10,12 @@ Run the foundation under the exact pinned version of PowerShell and supply a ver
 & tools/Test-Foundation.ps1 -PesterManifestPath $verifiedPesterManifest
 ```
 
-The lifecycle suite uses real NTFS and simulated IIS. It covers validation and staging retries, target locking, external configuration updates, verified backups, replacement, prior-release restore, repair-forward, and release ordering. Archive tests cover exact payload hashes, traversal, stream-qualified paths, links, file sharing and conflicting entries. TLS tests use local test-owned peers and exercise certificate rejection, local address selection, and the expected readiness response.
+The lifecycle suite uses real NTFS and simulated IIS. It covers validation and staging retries, target locking, external configuration updates, verified backups, replacement, shutdown when state is unreadable, prior-release restore, repair-forward, and release ordering. Archive tests also check the in-process hosting declaration. Windows process tests verify helper and child cleanup on exit, timeout, output overflow, and cancellation, including from inside a containing job. TLS tests use local test-owned peers and exercise certificate rejection, local address selection, and the expected readiness response.
 
 Release fixtures exercise source and producer checks, transport media types and exact artifact digests, immutable publication, metadata-only routing, and retries from the published release. Run `tools/Test-ClcDeploymentAspNetCore.ps1` to validate the candidate package through an isolated NuGet restore and exact lock. Run `tools/Test-Candidate.ps1` from committed source to confirm distribution reproducibility and the exported API.
 
 ## Disposable IIS
 
-The hosted Windows Server 2022 job installs the verified x64 .NET 10 Hosting Bundle. Only the disposable GitHub-hosted runner is authorized to run native Preview, create and adopt a dedicated HTTPS site, and deploy the fixture. It verifies original IIS settings during adoption, first readiness, a correctable application error, a successful upgrade and persistent-file preservation. The test verifies and cleans up its own site, pool, account and certificate. Local runs report this coverage as **NOT RUN**.
+The hosted Windows Server 2022 job installs the verified x64 .NET 10 Hosting Bundle. Only the disposable GitHub-hosted runner is authorized to run native Preview, create and adopt a dedicated HTTPS site, and deploy the fixture. It verifies IIS settings during adoption, first readiness with inherited in-process hosting, a correctable application error, a successful upgrade, and restore after an incomplete IIS configuration. The test verifies persistent-file preservation and cleans up its own site, pool, account and certificate. Local runs report this coverage as **NOT RUN**.
 
 Use the [live IIS acceptance checklist](iis-verification.md) for the real worker, dependencies and client-facing route.

@@ -15,7 +15,7 @@ function Restore-ClcIisDeployment {
     $layout=Get-ClcHostLayout $ApplicationId
     $null=Read-ClcTarget $layout $ApplicationId $TargetId
     $lock=Enter-ClcDeploymentLock $layout
-    $cutover=$false
+    $cutover=$null
     try {
         $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment
         Assert-ClcRunnableContext $context
@@ -29,16 +29,18 @@ function Restore-ClcIisDeployment {
             Stop-ClcError Clc.TargetMismatch 'Supply the runtime environment recorded for the prior successful release.'
         }
         $recovery=@{attemptId=$AttemptId;reason=$Reason;utc=(Get-ClcUtc)}
+        Assert-ClcInProcessHosting $context -BeforeShutdown
         Write-ClcLocalBytes (Join-Path $paths.root ('restore-'+[guid]::NewGuid().ToString('N')+'.json')) (
             [Text.Encoding]::UTF8.GetBytes(($recovery | ConvertTo-Json -Compress)))
         if ($null -eq $pending.backupSha256) {
+            $cutover=@{attemptId=$pending.attemptId;backupSha256=$pending.backupSha256}
             $iis=Restore-ClcBeforeReplacement $context
             $releaseId=if ($null -ne $current) { (Get-ClcDeploymentTag $current.release.tag).releaseId }
             return New-ClcDeploymentResult 'RestoredIis' $context $AttemptId $iis $releaseId
         }
 
         $tree=Get-ClcVerifiedBackup $paths.backup $pending.backupSha256
-        $cutover=$true
+        $cutover=@{attemptId=$pending.attemptId;backupSha256=$pending.backupSha256}
         Stop-ClcApplication $context
         Assert-ClcReplacementSafe $context
         Write-Host "Restoring application files from '$($paths.backup)'."
@@ -58,7 +60,7 @@ function Restore-ClcIisDeployment {
         Save-ClcDeploymentState $context
         return New-ClcDeploymentResult $status $context $AttemptId $iis $releaseId $paths.backup
     } catch {
-        if ($cutover) { Stop-ClcFailedCutover $context (Get-ClcSafeFinding $_) 'Recovery' }
+        if ($null -ne $cutover) { Stop-ClcFailedCutover $context $cutover (Get-ClcSafeFinding $_) 'Recovery' }
         throw
     } finally { $lock.Dispose() }
 }

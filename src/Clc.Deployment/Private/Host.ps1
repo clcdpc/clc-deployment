@@ -35,7 +35,7 @@ function Get-ClcHostingRuntime {
         if ($null -eq $module -or -not [IO.File]::Exists([Environment]::ExpandEnvironmentVariables($module['image']))) {
             throw 'Missing ANCM registration.'
         }
-        $runtime=[Clc.Lifecycle.V2.Native]::Run($dotnet,[string[]]@('--list-runtimes'),65536,10000)
+        $runtime=[Clc.Lifecycle.V2.NativeProcess]::Run($dotnet,[string[]]@('--list-runtimes'),65536,10000)
         if ($runtime.ExitCode -ne 0 -or $runtime.Overflow) { throw 'Cannot list runtimes.' }
         $list=[Text.Encoding]::UTF8.GetString($runtime.Bytes)
     } catch {

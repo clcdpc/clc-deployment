@@ -134,6 +134,15 @@ function Set-ClcApplicationFiles {
         foreach ($name in $SourceTree.files.Keys) {
             $relative=$name.Substring(12)
             $path=Join-Path $Application $relative
+            $retainedFile=$live.files.ContainsKey($name)
+            if ($retainedFile) {
+                $expected=$SourceTree.files[$name]
+                $existing=[IO.File]::Open($path,'Open','Read','Read')
+                try {
+                    if ($existing.Length -eq $expected.length -and
+                        [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($existing)) -ceq $expected.sha256) { continue }
+                } finally { $existing.Dispose() }
+            }
             $temporary=Join-Path ([IO.Path]::GetDirectoryName($path)) ('.clc-'+[guid]::NewGuid().ToString('N')+'.tmp')
             try {
                 # Create in the destination directory for its ACL. Replace preserves an existing DACL
@@ -144,7 +153,7 @@ function Set-ClcApplicationFiles {
                     try { $input.CopyTo($output); $output.Flush($true) }
                     finally { $output.Dispose() }
                 } finally { $input.Dispose() }
-                if ($live.files.ContainsKey($name)) { [IO.File]::Replace($temporary,$path,[NullString]::Value) }
+                if ($retainedFile) { [IO.File]::Replace($temporary,$path,[NullString]::Value) }
                 else { [IO.File]::Move($temporary,$path) }
             } finally {
                 try { [IO.File]::Delete($temporary) } catch { }

@@ -102,6 +102,31 @@ function Assert-ClcIisOwnership {
     }
 }
 
+function Assert-ClcInProcessHosting {
+    param($Context,[switch] $BeforeShutdown)
+    $manager=Open-ClcIis
+    try {
+        $target=$Context.target
+        $resources=Get-ClcIisResources $manager $target
+        Assert-ClcIisOwnership $manager $target $resources
+        if ($resources.site.Id -ne $Context.siteId) { Stop-ClcError Clc.IisConflict 'The recorded IIS site ID changed.' }
+        if ($BeforeShutdown) {
+            $iis=Get-ClcIisState $manager $resources
+            # A stopped target can have no web.config yet, or a failed config that recovery will replace.
+            if ($iis.siteState -ceq 'Stopped' -and $iis.poolState -ceq 'Stopped' -and $iis.workerCount -eq 0) { return }
+        }
+        try {
+            $ancm=$manager.GetWebConfiguration($target.siteName).GetSection('system.webServer/aspNetCore')
+            $model=[string]$ancm['hostingModel']
+        } catch { $model='' }
+        if ($model -ine 'inprocess') {
+            $message="Could not confirm in-process ASP.NET Core hosting for site '$($target.siteName)'. Check the effective hostingModel in IIS and web.config."
+            if ($BeforeShutdown) { $message+=' Stop the site and pool and confirm the application process has exited before retrying.' }
+            Stop-ClcError Clc.IisSettings $message
+        }
+    } finally { $manager.Dispose() }
+}
+
 function Test-ClcIisPoolSettings {
     param($Pool)
     return $Pool.ManagedPipelineMode.ToString() -ceq 'Integrated' -and

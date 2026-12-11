@@ -26,7 +26,7 @@ function Invoke-ClcIisDeployment {
 
     $archive=$null
     $lock=$null
-    $cutover=$false
+    $cutover=$null
     $stage='Package verification'
     try {
         $archive=Open-ClcReadFile $ArchivePath
@@ -77,11 +77,13 @@ function Invoke-ClcIisDeployment {
             $sourceTree=Assert-ClcPayloadTree $paths.stage $manifest
         }
 
+        $stage='Installed IIS hosting'
+        Assert-ClcInProcessHosting $context -BeforeShutdown
         if ($null -ne $pending -and $null -eq $pending.backupSha256) {
             $stage='Interrupted shutdown'
-            $cutover=$true
+            $cutover=@{attemptId=$pending.attemptId;backupSha256=$pending.backupSha256}
             $null=Restore-ClcBeforeReplacement $context
-            $cutover=$false
+            $cutover=$null
         }
         $stage='Cutover intent'
         $toolkit=if ($ToolkitRevision) { 'git-'+$ToolkitRevision } else { Get-ClcToolkitVersion }
@@ -97,8 +99,8 @@ function Invoke-ClcIisDeployment {
         }
         $pending.release=$release
         $context.state.pending=$pending
-        $cutover=$true
         Save-ClcDeploymentState $context
+        $cutover=@{attemptId=$pending.attemptId;backupSha256=$pending.backupSha256}
         $stage='IIS shutdown'
         Stop-ClcApplication $context
         Assert-ClcReplacementSafe $context
@@ -107,6 +109,7 @@ function Invoke-ClcIisDeployment {
             Write-Host "Backing up the existing application to '$($baseline.backup)'."
             $pending.backupSha256=New-ClcBackup $layout.application $baseline.backup
             Save-ClcDeploymentState $context
+            $cutover.backupSha256=$pending.backupSha256
         }
 
         $stage='Application replacement'
@@ -125,7 +128,7 @@ function Invoke-ClcIisDeployment {
         return New-ClcDeploymentResult 'Deployed' $context $attemptId $iis $manifest.releaseId $baseline.backup
     } catch {
         $finding=Get-ClcSafeFinding $_
-        if ($cutover) { Stop-ClcFailedCutover $context $finding $stage }
+        if ($null -ne $cutover) { Stop-ClcFailedCutover $context $cutover $finding $stage }
         Stop-ClcError $finding.code "$stage failed. $($finding.message) This run left live files and IIS state unchanged."
     } finally {
         if ($null -ne $archive) { $archive.Dispose() }

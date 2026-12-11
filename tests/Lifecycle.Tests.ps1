@@ -36,9 +36,18 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
         [IO.File]::WriteAllText((Join-Path $layout.keys 'key.xml'),'key evidence')
         [IO.File]::WriteAllText((Join-Path $layout.logs 'app.log'),'application evidence')
         $global:ClcLifecycle.iis=@{siteState='Stopped';poolState='Stopped';workerCount=0;workerIds=@();siteAutoStart=$false;poolAutoStart=$false}
+        $global:ClcLifecycle.hostingModel='InProcess'
+        $global:ClcLifecycle.operations=[Collections.Generic.List[string]]::new()
         Mock Assert-ClcPlatform -ModuleName Clc.Deployment {}
         Mock Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment {}
-        Mock Open-ClcIis -ModuleName Clc.Deployment { [pscustomobject]@{} | Add-Member ScriptMethod Dispose {} -PassThru }
+        Mock Open-ClcIis -ModuleName Clc.Deployment {
+            [pscustomobject]@{} | Add-Member ScriptMethod Dispose {} -PassThru | Add-Member ScriptMethod GetWebConfiguration {
+                if ($global:ClcLifecycle.hostingModel -ceq 'Unreadable') { throw [IO.InvalidDataException]::new() }
+                [pscustomobject]@{} | Add-Member ScriptMethod GetSection {
+                    @{hostingModel=$global:ClcLifecycle.hostingModel}
+                } -PassThru
+            } -PassThru
+        }
         Mock Get-ClcIisResources -ModuleName Clc.Deployment {
             @{site=@{Id=1};pool=@{ProcessModel=@{IdentityType='SpecificUser';UserName='test-worker';ShutdownTimeLimit=[TimeSpan]::FromSeconds(30)}}}
         }
@@ -49,9 +58,16 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
         Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment { 'test-sid' }
         Mock Get-ClcIisBindingSnapshot -ModuleName Clc.Deployment { @{findings=@();configured=1;valid=1} }
         Mock Get-ClcIisState -ModuleName Clc.Deployment { $global:ClcLifecycle.iis.Clone() }
-        Mock Wait-ClcIisState -ModuleName Clc.Deployment { $global:ClcLifecycle.iis.Clone() }
+        Mock Wait-ClcIisState -ModuleName Clc.Deployment {
+            $global:ClcLifecycle.operations.Add("Confirm$State")
+            $global:ClcLifecycle.iis.Clone()
+        }
         Mock Invoke-ClcIisChange -ModuleName Clc.Deployment {
             $iis=$global:ClcLifecycle.iis
+            $global:ClcLifecycle.operations.Add($Operation)
+            if ($Operation -ceq $global:ClcLifecycle['failOperation']) {
+                Invoke-TestPrivate Stop-ClcError @('Clc.IisOperationFailed',"Fixture $Operation failed.")
+            }
             switch ($Operation) {
                 DisableStartup { $iis.siteAutoStart=$false; $iis.poolAutoStart=$false }
                 EnableStartup { $iis.siteAutoStart=$true; $iis.poolAutoStart=$true }
@@ -184,5 +200,207 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
         try { { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.DeploymentLocked*' }
         finally { $locked.Dispose() }
         (Get-LifecycleState).pending | Should -BeNullOrEmpty
+    }
+
+    It 'attempts all shutdown operations after readiness fails with <Fault> state' -ForEach @(
+        @{Fault='unreadable'},@{Fault='missing'},@{Fault='invalid'},@{Fault='ambiguous'}
+    ) {
+        $candidate=New-LifecycleRelease 1
+        $global:ClcLifecycle.fault=$Fault
+        Mock Wait-ClcApplicationReady -ModuleName Clc.Deployment {
+            $statePath=$Context.layout.state
+            $state=Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json -AsHashtable
+            $global:ClcLifecycle.attempt=$state.pending.attemptId
+            switch ($global:ClcLifecycle.fault) {
+                'unreadable' {
+                    $global:ClcLifecycle.reader=[IO.File]::Open($statePath,'Open','Read','None')
+                    $global:ClcLifecycle.failOperation='DisableStartup'
+                }
+                'missing' { [IO.File]::Move($statePath,$statePath+'.fixture-original') }
+                'invalid' { [IO.File]::WriteAllText($statePath,'incomplete') }
+                'ambiguous' {
+                    $state.pending.backupSha256=$null
+                    [IO.File]::WriteAllText($statePath,($state | ConvertTo-Json -Depth 8))
+                }
+            }
+            Invoke-TestPrivate Stop-ClcError @('Clc.ReadinessFailed','Fixture candidate failed readiness.')
+        }
+        try {
+            $message='*candidate failed readiness*Could not confirm the cutover record*'
+            if ($Fault -eq 'unreadable') { $message+='DisableStartup failed*' }
+            { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.ReadinessFailed*' -ExpectedMessage $message
+        } finally {
+            if ($global:ClcLifecycle['reader']) { $global:ClcLifecycle.reader.Dispose() }
+        }
+        ($global:ClcLifecycle.operations[-4..-1] -join ',') | Should -BeExactly 'DisableStartup,StopSite,StopPool,ConfirmStopped'
+        $global:ClcLifecycle.iis.workerCount | Should -Be 0
+        Join-Path $layout.deployment ('attempt-'+$global:ClcLifecycle.attempt+'\backup') | Should -Exist
+        switch ($Fault) {
+            'unreadable' { (Get-LifecycleState).pending.attemptId | Should -BeExactly $global:ClcLifecycle.attempt }
+            'missing' { $layout.state | Should -Not -Exist }
+            'invalid' { [IO.File]::ReadAllText($layout.state) | Should -BeExactly 'incomplete' }
+            'ambiguous' { (Get-LifecycleState).pending.backupSha256 | Should -BeNullOrEmpty }
+        }
+    }
+
+    It 'stops IIS and preserves a final receipt whose durability could not be confirmed' {
+        $candidate=New-LifecycleRelease 1
+        Mock Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment {
+            $state=Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+            if ($null -ne $state.current -and $null -eq $state.pending) {
+                $global:ClcLifecycle.startupAtFailure=$global:ClcLifecycle.iis.siteAutoStart -and $global:ClcLifecycle.iis.poolAutoStart
+                $global:ClcLifecycle.receiptHash=(Get-FileHash -LiteralPath $Path).Hash
+                throw [IO.IOException]::new('Fixture failed to flush the final receipt.')
+            }
+        }
+        { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.RecordWriteFailed*' -ExpectedMessage '*Could not confirm the cutover record*'
+        $global:ClcLifecycle.startupAtFailure | Should -BeTrue
+        $global:ClcLifecycle.iis.siteAutoStart | Should -BeFalse
+        $global:ClcLifecycle.iis.poolAutoStart | Should -BeFalse
+        $global:ClcLifecycle.iis.workerCount | Should -Be 0
+        (Get-FileHash -LiteralPath $layout.state).Hash | Should -BeExactly $global:ClcLifecycle.receiptHash
+    }
+
+    It 'stops IIS after a restore readiness failure even when state cannot be read' {
+        $first=New-LifecycleRelease 1
+        $null=Invoke-ClcIisDeployment @first
+        $candidate=New-LifecycleRelease 2
+        $global:ClcLifecycle.reject='v1-0-0-dev-2'
+        { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $attempt=(Get-LifecycleState).pending.attemptId
+        $recordHash=(Get-FileHash -LiteralPath $layout.state).Hash
+        Mock Wait-ClcApplicationReady -ModuleName Clc.Deployment {
+            $global:ClcLifecycle.reader=[IO.File]::Open($Context.layout.state,'Open','Read','None')
+            Invoke-TestPrivate Stop-ClcError @('Clc.ReadinessFailed','Fixture restore failed readiness.')
+        }
+        try {
+            { Restore-ClcIisDeployment @hostInput -AttemptId $attempt -Reason test } |
+                Should -Throw -ErrorId 'Clc.ReadinessFailed*' -ExpectedMessage '*restore failed readiness*Could not confirm the cutover record*'
+        } finally {
+            if ($global:ClcLifecycle['reader']) { $global:ClcLifecycle.reader.Dispose() }
+        }
+        $global:ClcLifecycle.iis.workerCount | Should -Be 0
+        $global:ClcLifecycle.iis.siteState | Should -BeExactly 'Stopped'
+        (Get-FileHash -LiteralPath $layout.state).Hash | Should -BeExactly $recordHash
+    }
+
+    It 'leaves an installed release running when preparation or the initial intent fails' -ForEach @(
+        @{Failure='validation';Code='Clc.ConfigurationInvalid*'},@{Failure='intent';Code='Clc.RecordWriteFailed*'}
+    ) {
+        $first=New-LifecycleRelease 1
+        $null=Invoke-ClcIisDeployment @first
+        $global:ClcLifecycle.operations.Clear()
+        $candidate=New-LifecycleRelease 2 -Validate
+        if ($Failure -eq 'validation') {
+            [IO.File]::WriteAllText($layout.config,'{"allowed":false}')
+        } else {
+            Mock Sync-ClcLocalRecordVolume -ModuleName Clc.Deployment { throw [IO.IOException]::new('Fixture could not flush intent.') }
+        }
+        { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId $Code
+        $global:ClcLifecycle.operations.Count | Should -Be 0
+        $global:ClcLifecycle.iis.siteAutoStart | Should -BeTrue
+        $global:ClcLifecycle.iis.siteState | Should -BeExactly 'Started'
+        [IO.File]::ReadAllText((Join-Path $layout.application 'Probe.dll')) | Should -BeExactly 'release-1'
+    }
+
+    It 'refuses to use worker shutdown for a running site with <Model> hosting' -ForEach @(
+        @{Model='OutOfProcess'},@{Model='Unreadable'}
+    ) {
+        $first=New-LifecycleRelease 1
+        $null=Invoke-ClcIisDeployment @first
+        $global:ClcLifecycle.operations.Clear()
+        $global:ClcLifecycle.hostingModel=$Model
+        $candidate=New-LifecycleRelease 2
+        { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*confirm the application process has exited*'
+        $global:ClcLifecycle.operations.Count | Should -Be 0
+        (Get-LifecycleState).pending | Should -BeNullOrEmpty
+    }
+
+    It 'rejects out-of-process activation after installing on an empty stopped target' {
+        $global:ClcLifecycle.hostingModel='OutOfProcess'
+        $first=New-LifecycleRelease 1
+        { Invoke-ClcIisDeployment @first } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*in-process ASP.NET Core hosting*'
+        $global:ClcLifecycle.operations | Should -Not -Contain 'StartPool'
+        (Get-LifecycleState).pending.backupSha256 | Should -Not -BeNullOrEmpty
+    }
+
+    It 'restores changed and missing files while leaving an identical file open and untouched' {
+        $first=New-LifecycleRelease 1
+        $null=Invoke-ClcIisDeployment @first
+        $candidate=New-LifecycleRelease 2
+        $global:ClcLifecycle.reject='v1-0-0-dev-2'
+        { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $attempt=(Get-LifecycleState).pending.attemptId
+        $config=Join-Path $layout.application 'web.config'
+        $stamp=[DateTime]::new(2001,1,1,0,0,0,[DateTimeKind]::Utc)
+        [IO.File]::SetLastWriteTimeUtc($config,$stamp)
+        $missing=Join-Path $layout.application 'empty.txt'
+        $extra=Join-Path $layout.application 'extra.txt'
+        [IO.File]::Delete($missing)
+        [IO.File]::WriteAllText($extra,'extra file')
+        $reader=[IO.File]::Open($config,'Open','Read','Read')
+        try { (Restore-ClcIisDeployment @hostInput -AttemptId $attempt -Reason test).status | Should -BeExactly 'RestoredPrevious' }
+        finally { $reader.Dispose() }
+        [IO.File]::GetLastWriteTimeUtc($config) | Should -Be $stamp
+        [IO.File]::ReadAllText((Join-Path $layout.application 'Probe.dll')) | Should -BeExactly 'release-1'
+        $missing | Should -Exist
+        $extra | Should -Not -Exist
+        (Get-LifecycleState).pending | Should -BeNullOrEmpty
+    }
+
+    It 'leaves recovery pending when a changed file cannot be replaced' {
+        $first=New-LifecycleRelease 1
+        $null=Invoke-ClcIisDeployment @first
+        $candidate=New-LifecycleRelease 2
+        $global:ClcLifecycle.reject='v1-0-0-dev-2'
+        { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $attempt=(Get-LifecycleState).pending.attemptId
+        $reader=[IO.File]::Open((Join-Path $layout.application 'Probe.dll'),'Open','Read','Read')
+        try {
+            { Restore-ClcIisDeployment @hostInput -AttemptId $attempt -Reason test } |
+                Should -Throw -ErrorId 'Clc.ReplacementFailed*' -ExpectedMessage '*Probe.dll*'
+        } finally { $reader.Dispose() }
+        (Get-LifecycleState).pending.attemptId | Should -BeExactly $attempt
+        $global:ClcLifecycle.iis.siteState | Should -BeExactly 'Stopped'
+    }
+
+    It 'requires both the restored inventory and the effective in-process hosting model before activation' {
+        $first=New-LifecycleRelease 1
+        $null=Invoke-ClcIisDeployment @first
+        $candidate=New-LifecycleRelease 2
+        $global:ClcLifecycle.reject='v1-0-0-dev-2'
+        { Invoke-ClcIisDeployment @candidate } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $attempt=(Get-LifecycleState).pending.attemptId
+        $global:ClcLifecycle.operations.Clear()
+        Mock Set-ClcApplicationFiles -ModuleName Clc.Deployment {} -ParameterFilter { $global:ClcLifecycle['skipCopy'] }
+        $global:ClcLifecycle.skipCopy=$true
+        { Restore-ClcIisDeployment @hostInput -AttemptId $attempt -Reason test } | Should -Throw -ErrorId 'Clc.BackupInvalid*'
+        $global:ClcLifecycle.skipCopy=$false
+        $global:ClcLifecycle.hostingModel='OutOfProcess'
+        { Restore-ClcIisDeployment @hostInput -AttemptId $attempt -Reason test } |
+            Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*in-process ASP.NET Core hosting*'
+        $global:ClcLifecycle.operations | Should -Not -Contain 'StartPool'
+        (Get-LifecycleState).pending.attemptId | Should -BeExactly $attempt
+        $global:ClcLifecycle.hostingModel='InProcess'
+        (Restore-ClcIisDeployment @hostInput -AttemptId $attempt -Reason test).status | Should -BeExactly 'RestoredPrevious'
+    }
+
+    It 'checks a read-only lock during Validate without creating or changing it' {
+        (Test-ClcDeploymentHost @hostInput).ready | Should -BeTrue
+        $layout.lock | Should -Not -Exist
+        [IO.File]::WriteAllBytes($layout.lock,[byte[]]::new(0))
+        (Test-ClcDeploymentHost @hostInput).ready | Should -BeTrue
+        $attributes=[IO.File]::GetAttributes($layout.lock)
+        try {
+            [IO.File]::SetAttributes($layout.lock,($attributes -bor [IO.FileAttributes]::ReadOnly))
+            $result=Test-ClcDeploymentHost @hostInput
+            $result.ready | Should -BeFalse
+            $result.findings.code | Should -Contain 'Clc.InsufficientAccess'
+            $result.findings.message | Should -BeLike ("*Read-only*"+$layout.lock+"*")
+            [IO.File]::GetAttributes($layout.lock) -band [IO.FileAttributes]::ReadOnly | Should -Be ([IO.FileAttributes]::ReadOnly)
+        } finally { [IO.File]::SetAttributes($layout.lock,$attributes) }
+        (Test-ClcDeploymentHost @hostInput).ready | Should -BeTrue
+        $candidate=New-LifecycleRelease 1
+        (Invoke-ClcIisDeployment @candidate).status | Should -BeExactly 'Deployed'
     }
 }

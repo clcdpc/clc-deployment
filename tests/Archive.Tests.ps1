@@ -38,4 +38,16 @@ Describe 'Release archive trust boundary' {
         New-TestZip $testZip $entries Optimal
         (Test-ClcRelease -ArchivePath $testZip).inventorySha256 | Should -BeExactly $release.inventorySha256
     }
+
+    It 'rejects a verified inventory whose web.config disagrees with the manifest hosting model' {
+        $config=$entries | Where-Object name -ceq 'application/web.config'
+        $config.bytes=[Text.Encoding]::UTF8.GetBytes((Get-TestWebConfig).Replace('inprocess','outofprocess'))
+        $manifest=$entries | Where-Object name -ceq 'manifest.json'
+        $files=foreach ($entry in ($entries | Where-Object name -cne 'manifest.json')) {
+            @{path=$entry.name;length=$entry.bytes.Length;sha256=(Invoke-TestPrivate Get-ClcBytesHash @(,$entry.bytes))}
+        }
+        $manifest.bytes=Invoke-TestPrivate ConvertTo-ClcManifestBytes @((Get-TestMetadata),$files)
+        New-TestZip $testZip $entries
+        { Test-ClcRelease -ArchivePath $testZip } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*in-process ASP.NET Core hosting*'
+    }
 }

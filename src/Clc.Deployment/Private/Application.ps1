@@ -3,7 +3,6 @@ if ($null -eq ('Clc.Lifecycle.V2.Native' -as [type])) {
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Diagnostics;
 using System.Threading.Tasks;
 using System.Net;
 using System.Net.Http;
@@ -11,47 +10,8 @@ using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 namespace Clc.Lifecycle.V2 {
-    public sealed record Captured(byte[] Bytes, bool Overflow);
-    public sealed record ProcessOutput(byte[] Bytes, bool Overflow, int ExitCode);
     public sealed class HealthOutput { public byte[] Bytes=Array.Empty<byte>(); public bool Accepted; public string Status="InvalidResponse"; }
     public static class Native {
-        private static async Task<Captured> Read(Stream source, int limit) {
-            using var buffer = new MemoryStream();
-            var chunk=new byte[4096];
-            int count;
-            while ((count=await source.ReadAsync(chunk,0,chunk.Length))>0) {
-                if (buffer.Length+count>limit) return new Captured(Array.Empty<byte>(),true);
-                buffer.Write(chunk,0,count);
-            }
-            return new Captured(buffer.ToArray(),false);
-        }
-
-        public static ProcessOutput Run(string executable, string[] args, int limit, int milliseconds) {
-            var info=new ProcessStartInfo(executable) { UseShellExecute=false, CreateNoWindow=true,
-                RedirectStandardOutput=true, RedirectStandardError=true,
-                WorkingDirectory=Path.GetDirectoryName(Path.IsPathFullyQualified(args[0]) ? args[0] : executable) };
-            info.Environment.Clear();
-            var windows=Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            info.Environment["SystemRoot"]=windows;
-            info.Environment["WINDIR"]=windows;
-            foreach (var arg in args) info.ArgumentList.Add(arg);
-            using var process=Process.Start(info) ?? throw new IOException("Could not start the helper.");
-            var clock=Stopwatch.StartNew();
-            try {
-                var stdout=Read(process.StandardOutput.BaseStream,limit);
-                var stderr=Read(process.StandardError.BaseStream,limit);
-                if (!Task.WhenAll(stdout,stderr).Wait(milliseconds) ||
-                    !process.WaitForExit(Math.Max(0,milliseconds-(int)clock.ElapsedMilliseconds)))
-                    throw new TimeoutException("Helper exceeded its time limit.");
-                return new ProcessOutput(stdout.Result.Bytes,stdout.Result.Overflow || stderr.Result.Overflow,process.ExitCode);
-            } finally {
-                if (!process.HasExited) {
-                    process.Kill(entireProcessTree:true);
-                    if (!process.WaitForExit(5000)) throw new TimeoutException("Helper did not exit after termination.");
-                }
-            }
-        }
-
         public static SocketsHttpHandler ReadinessHandler(Uri uri, IPAddress[] addresses, int round=0) {
             if (uri.Scheme!="https" || uri.HostNameType!=UriHostNameType.Dns || uri.AbsolutePath!="/health/ready" ||
                 uri.UserInfo!="" || uri.Query!="" || uri.Fragment!="" || addresses.Length==0) throw new IOException("Invalid readiness endpoint.");
@@ -131,14 +91,26 @@ namespace Clc.Lifecycle.V2 {
 function Invoke-ClcApplicationValidation {
     param($Context,$Manifest,[string] $Stage)
     if (-not $Manifest.validateConfiguration) { return }
+    $cancel=[Threading.CancellationTokenSource]::new()
+    $run=$null
     try {
         $dll=Join-Path $Stage $Manifest.entryPoint
         $arguments=[string[]]@($dll,'--validate-deployment','--configuration-path',$Context.layout.config,'--environment',$Context.environment)
-        $output=[Clc.Lifecycle.V2.Native]::Run($Context.dotnet,$arguments,8192,30000)
+        $run=[Clc.Lifecycle.V2.NativeProcess]::RunAsync($Context.dotnet,$arguments,8192,30000,$cancel.Token)
+        while (-not $run.IsCompleted) { Start-Sleep -Milliseconds 50 }
+        $output=$run.GetAwaiter().GetResult()
         if ($output.Overflow) { throw 'Validator output exceeded its limit.' }
         $validation=Read-ClcJson $output.Bytes 'application-validation'
-    } catch {
-        Stop-ClcError Clc.ConfigurationInvalid "The optional validator '$($Manifest.entryPoint)' did not complete with a valid result within 30 seconds. Check application validation and '$($Context.layout.config)'."
+    } catch [Management.Automation.PipelineStoppedException] { throw }
+    catch {
+        Stop-ClcError Clc.ConfigurationInvalid "The optional validator '$($Manifest.entryPoint)' could not run safely or did not return a valid result within 30 seconds. Check application validation and '$($Context.layout.config)'."
+    } finally {
+        try {
+            if ($null -ne $run -and -not $run.IsCompleted) {
+                $cancel.Cancel()
+                try { $null=$run.GetAwaiter().GetResult() } catch [OperationCanceledException] { }
+            }
+        } finally { $cancel.Dispose() }
     }
     if (-not $validation.valid) {
         Stop-ClcError Clc.ConfigurationInvalid "Application validation reported '$($validation.diagnostic)' for '$($Context.layout.config)'. Correct the named setting or prerequisite and retry."

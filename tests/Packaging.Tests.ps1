@@ -43,4 +43,18 @@ Describe 'Deterministic application packages' {
         { New-ClcRelease @parameters } | Should -Throw -ErrorId 'Clc.UnsafeArchive*'
         $parameters.OutputPath | Should -Not -Exist
     }
+
+    It 'rejects explicit out-of-process hosting in a root <Scope> before publishing' -ForEach @(
+        @{Scope='web.config section';Start='';End=''},@{Scope='IIS location';Start='<location path=".">';End='</location>'}
+    ) {
+        [IO.File]::WriteAllText((Join-Path $parameters.PublishRoot 'web.config'),
+            "<configuration>$Start<system.webServer><aspNetCore hostingModel='OutOfProcess'/></system.webServer>$End</configuration>")
+        { New-ClcRelease @parameters } | Should -Throw -ErrorId 'Clc.IisSettings*' -ExpectedMessage '*in-process ASP.NET Core hosting*'
+        $parameters.OutputPath | Should -Not -Exist
+    }
+
+    It 'packages web.config that inherits its hosting model from IIS' {
+        [IO.File]::WriteAllText((Join-Path $parameters.PublishRoot 'web.config'),(Get-TestWebConfig).Replace(' hostingModel="inprocess"',''))
+        (New-ClcRelease @parameters).packageContractVersion | Should -Be 4
+    }
 }

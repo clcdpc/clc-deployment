@@ -15,8 +15,9 @@ function Test-ClcRelease {
     } catch {
         $code = 'Clc.UnsafeArchive'
         if ($_.FullyQualifiedErrorId -like 'Clc.*') { $code = $_.FullyQualifiedErrorId.Split(',')[0] }
+        $message=if ($code -ceq 'Clc.IisSettings') { $_.Exception.Message } else { 'Release inspection failed.' }
         $PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new(
-            [IO.InvalidDataException]::new('Release inspection failed.'), $code,
+            [IO.InvalidDataException]::new($message), $code,
             [Management.Automation.ErrorCategory]::InvalidData, $null))
     } finally { if ($null -ne $stream) { $stream.Dispose() } }
 }
