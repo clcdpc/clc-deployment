@@ -10,7 +10,8 @@ param(
     [Parameter(Mandatory,ParameterSetName='Qualified')][string] $Reference,
     [Parameter(Mandatory,ParameterSetName='Qualified')][string] $SdkVersion,
     [Parameter(Mandatory,ParameterSetName='Qualified')][string] $ApplicationEntryPoint,
-    [Parameter(ParameterSetName='Qualified')][string] $DependencyLockPath
+    [Parameter(ParameterSetName='Qualified')][ValidateNotNullOrEmpty()][string] $DependencyLockPath,
+    [Parameter(ParameterSetName='Qualified')][ValidateNotNullOrEmpty()][string] $ProjectAssetsPath
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -19,6 +20,8 @@ $ErrorActionPreference='Stop'
 . "$PSScriptRoot/ConventionalBuild.ps1"
 . "$PSScriptRoot/Package.Common.ps1"
 . "$PSScriptRoot/ConsumerWorkflows.ps1"
+. "$PSScriptRoot/CompanionVerification.ps1"
+if ($ProjectAssetsPath -and -not $DependencyLockPath) { throw 'Supply the application lock with restore evidence.' }
 $toolkit=[IO.Path]::GetFullPath("$PSScriptRoot/../..")
 $SourceRoot=[IO.Path]::GetFullPath($SourceRoot)
 $OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
@@ -58,6 +61,8 @@ foreach ($tag in $tags) {
         if ($DependencyLockPath) {
             $qualified.lockHash=& "$PSScriptRoot/Get-ClcDependencyLockSha256.ps1" $SourceRoot $DependencyLockPath
             $qualified.lockPath=Join-Path $SourceRoot $DependencyLockPath
+            $qualified.assets=if ($ProjectAssetsPath) { [IO.Path]::GetFullPath($ProjectAssetsPath,$SourceRoot) }
+                else { Join-Path (Split-Path $qualified.lockPath) 'obj/project.assets.json' }
         }
     }
     $publish=$qualified.publishRoot
@@ -67,38 +72,10 @@ foreach ($tag in $tags) {
             throw 'Keep operational configuration and persistent directories outside the publish root.'
         }
     }
-    $assembly=[IO.Path]::GetFileNameWithoutExtension($qualified.entryPoint)
-    $deps=Get-Content -LiteralPath (Join-Path $publish "$assembly.deps.json") -Raw | ConvertFrom-Json -AsHashtable
-    if ($deps.runtimeTarget.name -cne '.NETCoreApp,Version=v10.0/win-x64') { throw 'Expected .NET 10 win-x64 publish dependencies.' }
-    if ($qualified.ContainsKey('lockPath')) {
-        $locks=Get-Content -LiteralPath $qualified.lockPath -Raw | ConvertFrom-Json -AsHashtable
-        $package=$locks.dependencies['net10.0']['Clc.Deployment.AspNetCore']
-        if ($package) {
-            $version=$package.resolved
-            $library=$deps.libraries["Clc.Deployment.AspNetCore/$version"]
-            if ($package.type -cne 'Direct' -or $package.requested -cne "[$version, $version]" -or -not $library -or
-                $library.sha512 -cne "sha512-$($package.contentHash)" -or -not [IO.File]::Exists("$publish/Clc.Deployment.AspNetCore.dll")) {
-                throw 'Use an exact companion PackageReference and regenerate the application lock.'
-            }
-            if ($conventional) {
-                $assets=Get-Content -LiteralPath $qualified.assets -Raw | ConvertFrom-Json -AsHashtable
-                $cache=Join-Path $assets.project.restore.packagesPath $library.path
-                $nupkg=Join-Path $cache "clc.deployment.aspnetcore.$version.nupkg"
-                $companion=Get-DistNuGetPackageIdentity $nupkg
-                if ($companion.id -cne 'Clc.Deployment.AspNetCore' -or $companion.version -cne $version -or
-                    $companion.repositoryCommit -cne $pin -or $companion.repositoryUrl -cne 'https://github.com/clcdpc/clc-deployment') {
-                    throw 'Select the companion built from the reviewed toolkit revision.'
-                }
-                if ((Get-FileHash -LiteralPath "$cache/lib/net10.0/Clc.Deployment.AspNetCore.dll").Hash -cne
-                    (Get-FileHash -LiteralPath "$publish/Clc.Deployment.AspNetCore.dll").Hash) {
-                    throw 'Published companion differs from the selected NuGet package.'
-                }
-            }
-            Write-Host "Companion $version matches the selected application lock."
-        } elseif ($deps.libraries.Keys -like 'Clc.Deployment.AspNetCore/*') { throw 'Companion dependency missing from the application lock.' }
-    }
     $null=New-ClcQualifiedArchive $c $source $qualified $directory 1 1
     $producer=@{workflowPath=$c.producer.workflowPath;buildJob=$c.producer.job;runId=1;runAttempt=1}
-    $inspection=Get-ClcVerifiedPackage $c $source $producer (Join-Path $directory 'qualified/release.zip')
+    $archive=Join-Path $directory 'qualified/release.zip'
+    $inspection=Get-ClcVerifiedPackage $c $source $producer $archive
+    Assert-ClcArchiveDependencies $archive $qualified $pin $DotnetPath
     Write-Host "Verified $tag package SHA-256 $($inspection.archiveSha256). No publication or deployment."
 }

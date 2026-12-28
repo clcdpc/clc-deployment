@@ -1,4 +1,4 @@
-param([string] $DotnetPath,[string] $Feed,[string] $Work,[string] $ToolsRoot)
+param([string] $DotnetPath,[string] $Feed,[string] $Work,[string] $ToolsRoot,[string] $Substitute)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $repository=Split-Path $PSScriptRoot
@@ -21,8 +21,8 @@ Install-Example Example.csproj src/Example/Example.csproj
 Install-Example Program.cs src/Example/Program.cs
 $verify="$toolkit/tools/release/Test-ClcApplicationIntegration.ps1"
 $common=@{Repository='example-org/example';SourceRoot=$consumer;DotnetPath=$DotnetPath;ToolsRoot=$ToolsRoot}
-function Assert-RejectedExample($Name,$Message) {
-    try { & $verify @common -OutputDirectory (Join-Path $Work $Name) } catch {
+function Assert-RejectedExample($Name,$Message,$Options=@{}) {
+    try { & $verify @common @Options -OutputDirectory (Join-Path $Work $Name) } catch {
         if ($_.Exception.Message -notlike $Message) { throw }
         return
     }
@@ -89,7 +89,24 @@ Assert-RejectedExample 'mutable-checkout' '*workflow pin*'
 [IO.File]::WriteAllText($release,$custom)
 $params=@{QualifiedPublishRoot=(Join-Path $Work 'shared-release/v1.2.3-dev.1/publish');ApplicationEntryPoint='Example.dll'
     Reference='v1.2.3-dev.1';SdkVersion=(& $DotnetPath --version)}
-& $verify @common @params -OutputDirectory (Join-Path $Work 'custom')
+$withoutLock=& $verify @common @params -OutputDirectory (Join-Path $Work 'custom') 6>&1
+if (($withoutLock -join ' ') -notlike '*NOT RUN*lock*DLL*revision*') { throw 'Missing custom evidence was not reported.' }
+$params.DependencyLockPath='src/Example/packages.lock.json'
+& $verify @common @params -OutputDirectory (Join-Path $Work 'locked')
+$dll=Join-Path $params.QualifiedPublishRoot 'Clc.Deployment.AspNetCore.dll'
+$original=[IO.File]::ReadAllBytes($dll)
+try {
+    [IO.File]::Copy($Substitute,$dll,$true)
+    Assert-RejectedExample 'substitution' '*companion differs*' $params
+} finally { [IO.File]::WriteAllBytes($dll,$original) }
+$params.ProjectAssetsPath=Join-Path $consumer 'src/Example/obj/project.assets.json'
+$evidence=@{entryPoint='Example.dll';lockPath=(Join-Path $consumer $params.DependencyLockPath)
+    assets=$params.ProjectAssetsPath;sdkVersion=$params.SdkVersion}
+. "$toolkit/tools/release/CompanionVerification.ps1"
+try {
+    Assert-ClcArchiveDependencies (Join-Path $Work 'locked/v1.2.3-dev.1/qualified/release.zip') $evidence ('b'*40) $DotnetPath
+    throw 'Companion from another commit passed verification.'
+} catch { if ($_.Exception.Message -notlike '*reviewed toolkit revision*') { throw } }
 [IO.File]::WriteAllText((Join-Path $params.QualifiedPublishRoot 'application.json'),'{}')
 try { & $verify @common @params -OutputDirectory (Join-Path $Work 'leak') } catch {
     if ($_.Exception.Message -notlike '*operational configuration*') { throw }

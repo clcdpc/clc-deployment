@@ -49,7 +49,8 @@ try {
         $ToolsRoot=Join-Path $output 'tools'
         & "$PSScriptRoot/../tools/Initialize-VerificationTools.ps1" -DestinationRoot $ToolsRoot -Actionlint
     }
-    & "$PSScriptRoot/Test-ExampleIntegration.ps1" -DotnetPath $DotnetPath -Feed $candidate.packageFeed -ToolsRoot $ToolsRoot -Work (Join-Path $output 'examples')
+    $substitute=Join-Path (Split-Path $repeat.packageFeed) 'packages/clc.deployment.aspnetcore/1.2.3/lib/net10.0/Clc.Deployment.AspNetCore.dll'
+    & "$PSScriptRoot/Test-ExampleIntegration.ps1" -DotnetPath $DotnetPath -Feed $candidate.packageFeed -ToolsRoot $ToolsRoot -Work (Join-Path $output 'examples') -Substitute $substitute
 } finally { $env:NUGET_PACKAGES=$originalPackages }
 $beta = & $verify @params -ReleaseVersion '2.0.0-beta.1'
 try {

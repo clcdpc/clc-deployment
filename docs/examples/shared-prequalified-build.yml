@@ -33,7 +33,7 @@ jobs:
           $scratch = New-ClcHostedScratchDirectory
           "CLC_HOSTED_SCRATCH=$scratch" >> $env:GITHUB_ENV
           $tools = Join-Path $scratch 'tools'
-          $sdk = & machinery/tools/Initialize-VerificationTools.ps1 -DestinationRoot $tools -Sdk
+          $sdk = & machinery/tools/Initialize-VerificationTools.ps1 -DestinationRoot $tools -Sdk -Actionlint
           (Split-Path $sdk.dotnetPath) >> $env:GITHUB_PATH
           (Join-Path $tools 'powershell') >> $env:GITHUB_PATH
           . machinery/tools/release/Workflow.Common.ps1
@@ -64,6 +64,10 @@ jobs:
           & $dotnet restore $project @restore
           if ($LASTEXITCODE -ne 0) { throw 'Locked application restore failed.' }
           if ((& $captureLock -SourceRoot $PWD.Path -RelativePath $lock) -cne $digest) { throw 'Application lock changed during restore.' }
+          $assets = & $dotnet msbuild $project -nologo -getProperty:ProjectAssetsFile @restore
+          if ($LASTEXITCODE) { throw 'Cannot evaluate the application restore path.' }
+          "assets=$assets" >> $env:GITHUB_OUTPUT
+          "lock=$lock" >> $env:GITHUB_OUTPUT
           "lock_sha256=$digest" >> $env:GITHUB_OUTPUT
       - name: Publish and qualify the exact application files
         shell: pwsh
@@ -75,6 +79,19 @@ jobs:
           . machinery/tools/release/Release.Common.ps1
           $compiled = Get-ClcEmbeddedMetadata (Join-Path $publish 'Example.dll')
           Assert-ClcCompiledApplicationIdentity $compiled $env:ClcExpectedApplicationId $env:ClcReleaseId $env:GITHUB_SHA
+      - name: Verify the qualified directory against the selected restore
+        shell: pwsh
+        env:
+          CLC_LOCK: ${{ steps.restore.outputs.lock }}
+          CLC_ASSETS: ${{ steps.restore.outputs.assets }}
+        run: |
+          $dotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
+          $sdkVersion = & $dotnet --version
+          if ($LASTEXITCODE) { throw 'Producer SDK identity is unavailable.' }
+          & machinery/tools/release/Test-ClcApplicationIntegration.ps1 -SourceRoot $PWD.Path -Repository $env:GITHUB_REPOSITORY `
+            -OutputDirectory (Join-Path $env:CLC_HOSTED_SCRATCH 'verification') -ToolsRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'tools') `
+            -QualifiedPublishRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'qualified-publish') -Reference $env:GITHUB_REF_NAME `
+            -DotnetPath $dotnet -SdkVersion $sdkVersion -ApplicationEntryPoint Example.dll -DependencyLockPath $env:CLC_LOCK -ProjectAssetsPath $env:CLC_ASSETS
       - name: Package already qualified application files
         id: package
         shell: pwsh
