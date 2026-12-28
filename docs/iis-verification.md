@@ -1,6 +1,6 @@
 # Windows Server 2022 and IIS acceptance
 
-The disposable CI runner exercises native commissioning and the IIS lifecycle with a test application. Exercise the consumer and its dependencies separately on the approved target. Live DEVWEB and Production acceptance are **NOT RUN** until observed. [Automated qualification](testing.md)
+The disposable CI runner exercises native commissioning and the IIS lifecycle with a test application. Exercise the consumer and its dependencies separately on the approved target. Live candidate DEV and Production acceptance are **NOT RUN** until observed. [Automated qualification](testing.md)
 
 | Check | Expected evidence |
 | --- | --- |

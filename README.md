@@ -6,8 +6,8 @@ The runner stages the package, runs any application-supplied configuration valid
 
 Use one native ProgramData directory and a dedicated IIS site and one-worker pool per application and server. Keep DEV and Production on separate servers. The toolkit replaces only `Application`. Operational configuration, keys, logs, and other persistent data belong outside that directory. Administrators manage IIS, access, credentials, certificates, and deployment inputs.
 
-Start with the [host setup guide](docs/setup-guide.md) and the [deployment and recovery guide](docs/deployment.md). See the [PowerShell contracts](docs/contracts.md), [ASP.NET Core integration](docs/aspnetcore-integration.md), and [GitHub release workflows](docs/shared-release-orchestration.md).
+Start with the [consumer files and dependency locks](docs/shared-release-orchestration.md), then follow the [host setup guide](docs/setup-guide.md) and the [deployment and recovery guide](docs/deployment.md). See the [PowerShell contracts](docs/contracts.md), [ASP.NET Core integration](docs/aspnetcore-integration.md), and [GitHub release workflows](docs/shared-release-orchestration.md).
 
 Use an [immutable checkout or verified toolkit distribution](docs/installation.md). Application packages use contract 4. Toolkit distributions use format 4. [Release details](docs/releasing.md)
 
-SSRS Web adoption and live DEVWEB and Production acceptance are **NOT RUN**. [Publication-dependent SSRS Web handoff](docs/shared-release-orchestration.md#ssrs-web-adoption)
+The SSRS Web pilot completed managed DEV deployments [dev.3](https://github.com/clcdpc/ssrs-web/actions/runs/48892177537) and [dev.4](https://github.com/clcdpc/ssrs-web/actions/runs/51609135729) on earlier pins. Beta.21 live host, recovery and consumer acceptance are **NOT RUN**.

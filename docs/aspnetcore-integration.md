@@ -1,41 +1,77 @@
-# ASP.NET Core companion
+# Integrate an ASP.NET Core application
 
-Use the published `Clc.Deployment.AspNetCore` package version that matches the toolkit pin. Applications supply compiled release identity and an anonymous local HTTPS readiness response. Application-specific predeployment configuration validation is optional.
+Use a .NET 10 Web SDK project, the exact published companion version and the corresponding reviewed toolkit commit. The examples use the intended beta.21 package version. Before publication the toolkit tests use a private temporary feed populated by the candidate build. [Caller files and locks](shared-release-orchestration.md)
 
-## Compiled identity and readiness
+## Minimal integration
 
-Set these assembly metadata values during the qualified build.
+In the web project, add the application ID and a direct reference. [Complete project](examples/Example.csproj)
 
-| Metadata | Value |
-| --- | --- |
-| `Clc.ApplicationId` | The configured application ID |
-| `Clc.ReleaseId` | The toolkit's canonical release ID derived from the tag |
-| `Clc.SourceCommit` | The exact Git commit |
-| `Clc.IdentityKind` | `Release` for qualified release builds |
-
-Register the readiness middleware before authentication and redirection. Mark the gate ready after the application's required startup checks succeed.
-
-```csharp
-var identity = ClcApplicationIdentity.ReadFromAssembly(typeof(Program).Assembly, "example");
-var readiness = new DeploymentReadinessGate();
-app.UseClcDeploymentReadiness(identity, app.Environment.EnvironmentName, readiness);
-// Complete the application's required startup checks before marking it ready.
-readiness.MarkReady();
+```xml
+<PropertyGroup>
+  <ClcApplicationId>example</ClcApplicationId>
+</PropertyGroup>
+<ItemGroup>
+  <PackageReference Include="Clc.Deployment.AspNetCore" Version="[0.1.0-beta.21]" />
+</ItemGroup>
 ```
 
-`GET /health/ready` uses `Cache-Control: no-store` and returns the exact application ID, release ID, source commit and runtime environment with `readinessContractVersion: 2`. The companion returns HTTP 200 only for a valid release after the host starts and the gate is ready. It returns 503 while unavailable. Follow the [response schema](../schemas/readiness.schema.json) when implementing the endpoint independently.
+Call the extension methods in the application startup assembly. Register readiness before HTTPS redirection, authentication and other middleware that might challenge or set cookies. When using authentication, place the explicit authentication and authorization middleware after readiness. [Complete webhook](examples/Program.cs)
+
+```csharp
+using Clc.Deployment.AspNetCore;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddClcDeployment();
+var app = builder.Build();
+app.UseClcDeploymentReadiness();
+// Configure the application and complete its startup checks.
+app.MarkClcDeploymentReady();
+app.Run();
+```
+
+If a shared startup library registers the services, pass the application assembly to `AddClcDeployment(typeof(Program).Assembly)`. Resolve `DeploymentReadinessGate` for asynchronous startup or to call `MarkUnavailable()` later. The application decides when its checks succeed. The host must also have started, and stopping cancels readiness.
+
+Anonymous `GET /health/ready` returns HTTP 200 for a ready release, otherwise 503, with `Cache-Control: no-store`. The [version 2 response](../schemas/readiness.schema.json) reports the application, release, commit and actual host environment. DEV can use Production or Staging. Stable deployment requires Production. Keep public access for this diagnostic under the site's network policy.
+
+## Build identity
+
+The package supplies SDK assembly metadata through direct NuGet build assets. Set `ClcApplicationId` in the web project. Leave it off the command line. A local Visual Studio build or `dotnet build -c Release` is Synthetic, as are ordinary local publishes. Synthetic identities cannot report ready.
+
+| Metadata | Qualified input |
+| --- | --- |
+| Clc.ApplicationId | Project value checked against ClcExpectedApplicationId |
+| Clc.IdentityKind | Explicit ClcIdentityKind=Release |
+| Clc.ReleaseId | Canonical ClcReleaseId from the tag, e.g. v1-2-3-dev-1 |
+| Clc.SourceCommit | ClcSourceCommit, the full lowercase nonzero Git SHA |
+
+The conventional producer supplies these properties to restore, build, test and publish. The package checks identity on compilation and uses the SDK assembly info cache for incremental builds. Keep the same properties throughout a custom build.
+
+### Optional strict binding
+
+Set `<ClcBindReleaseTarget>true</ClcBindReleaseTarget>` beside the application ID. For qualified builds, supply the exact tag and derived target as `ClcReleaseTag` and `ClcTargetId`. The conventional builder already does so. A custom producer can use `Get-ClcApplicationTag` and `Get-ClcDeploymentRoute` as in the [custom caller](examples/shared-prequalified-build.yml).
+
+The compiled `Clc.ReleaseTag` and `Clc.TargetId` must agree with the release ID and application. DEV binds to the DEV target, even with the Production runtime. Stable binds to Production. Beta and RC compile with an empty target and registration rejects operational startup. For an operational release, read `app.Services.GetRequiredService<ClcApplicationIdentity>().TargetId`. Never select that target from configuration or hosting environment. Unbound and local identities have no operational target.
+
+### Existing manual metadata
+
+Existing beta.20 pins keep their behavior. To upgrade while retaining manual attributes, set `<ClcGenerateAssemblyMetadata>false</ClcGenerateAssemblyMetadata>`, keep the four fields and the lower-level APIs, and refresh the locks. Preserve the compiled tag and target together if already used. Alternatively remove the manual attributes and their synthetic defaults in the same change that enables automatic metadata. Avoid defining the same keys in source code. The existing `ReadFromAssembly`, explicit identity/environment/gate middleware overload and validator callback remain available.
 
 ## Optional read-only validator
 
-Opt in with `"validateConfiguration": true` in `.clc/release.json`. Before constructing the application host, handle the deployment command and return its exit code.
+Set `"validateConfiguration": true` only for an application implementing this command. Omission disables it. Publication checks the package Boolean against the protected configuration. Put this code before constructing a builder, logger, configuration bootstrap, key store or any hosted services. In a top-level program returning an exit code, add `return 0;` after `app.Run();`.
 
 ```csharp
-if (ClcDeploymentValidator.TryRun(args, ValidateDeployment, Console.Out, out var exitCode))
+if (ClcDeploymentValidator.TryRun(args, request =>
+{
+    if (!File.Exists(request.ConfigurationPath)) { return "ConfigurationFile.Missing"; }
+    // Read the file and check application settings for request.RuntimeEnvironment.
+    return null;
+}, Console.Out, out var exitCode))
 {
     return exitCode;
 }
 ```
 
-The callback receives the conventional external configuration path and the requested runtime environment. Return `null` on success or a fixed, nonsecret diagnostic code naming the failed setting or prerequisite, such as `Portal.Diagnostics.ShowDetailsInBrowser.MustBeFalse`. The contract is one small JSON response and a successful exit for valid configuration. The runner bounds execution and captured output. [Validator response schema](../schemas/application-validation.schema.json)
+The runner invokes the verified application DLL with `--validate-deployment --configuration-path <absolute path> --environment <Production|Staging>`. Malformed validator switches exit unsuccessfully before the callback. Return null or a fixed, nonsecret diagnostic code such as `Diagnostics.BrowserDetails.MustBeFalse`. Write nothing else to standard output. [Validation contract 2](../schemas/application-validation.schema.json)
 
-The validator runs elevated from the verified staged DLL. The runner uses a Windows job object to end the helper and its ordinary descendants before deployment continues. Keep the validator read-only and independent of normal application startup. Read and validate the settings needed to report actionable errors. Application startup and the runtime identity own persistent keys, logging, and access to external dependencies.
+The validator runs elevated. Bound all reads, use the expected external configuration location, and keep the callback free of side effects. The runner limits execution and captured output and ends the helper process tree. Application startup and acceptance own business rules, keys, database access, logging and external dependencies.
