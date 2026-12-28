@@ -2,21 +2,14 @@
   "contractVersion": 4,
   "applicationId": "example",
   "repository": "example-org/example",
-  "integrationBranch": "master",
   "devRuntimeEnvironment": "Production",
+  "project": "src/Example/Example.csproj",
+  "orchestration": {
+    "sharedRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "testProject": "tests/Example.Tests/Example.Tests.csproj",
   "commissioning": {
     "ancmShutdownSeconds": 60,
     "lockAncmShutdown": true
-  },
-  "producer": {
-    "workflowPath": ".github/workflows/build.yml",
-    "job": "build",
-    "jobName": "package / build"
-  },
-  "requiredToolkitContractVersion": 4,
-  "project": "src/Example/Example.csproj",
-  "testProject": "tests/Example.Tests/Example.Tests.csproj",
-  "orchestration": {
-    "sharedRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   }
 }

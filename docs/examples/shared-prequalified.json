@@ -1,0 +1,13 @@
+{
+  "contractVersion": 4,
+  "applicationId": "example",
+  "repository": "example-org/example",
+  "devRuntimeEnvironment": "Production",
+  "orchestration": {
+    "sharedRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "producer": {
+    "workflowPath": ".github/workflows/release.yml",
+    "job": "package"
+  }
+}

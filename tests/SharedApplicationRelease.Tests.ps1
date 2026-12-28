@@ -68,6 +68,31 @@ Describe 'Authenticated consumer runtime configuration and deployment routing' {
         $configuration.commissioning.lockAncmShutdown | Should -BeTrue
     }
 
+    It 'derives the conventional producer and accepts a list of test projects' {
+        $config=@{contractVersion=4;applicationId='api';repository='example/clc-api';project='Api.csproj';devRuntimeEnvironment='Production'
+            testProjects=@('Tests/One.csproj','Tests/Two.csproj');orchestration=@{sharedRevision='a'*40}}
+        $parsed=Read-ClcConsumerConfiguration -Bytes ([Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json)))
+        $parsed.producer.workflowPath | Should -BeExactly '.github/workflows/release.yml'
+        $parsed.producer.job | Should -BeExactly 'build'
+        $parsed.producer.jobName | Should -BeExactly 'package / build'
+        $parsed.testProjects.Count | Should -Be 2
+        $parsed.integrationBranch | Should -BeExactly 'master'
+        $parsed.requiredToolkitContractVersion | Should -Be 4
+        (Get-ClcDeploymentRoute $parsed @{identity=@{channel='DEV'}}).targetId | Should -BeExactly 'api-dev'
+    }
+
+    It 'refuses ambiguous, duplicate and unsafe tests' -ForEach @(
+        @{Fields=@{testProject='T.csproj';testProjects=@('T.csproj')}}
+        @{Fields=@{testProjects='T.csproj'}}
+        @{Fields=@{testProjects=@('T.csproj','t.csproj')}}
+        @{Fields=@{testProjects=@('A.csproj')}}
+        @{Fields=@{testProjects=@('T.csproj','../Other.csproj')}}
+        @{Fields=@{testProjects=@('T.csproj','./T.csproj')}}
+    ) {
+        $config=$script:configuration+@{project='A.csproj'}+$Fields
+        { Read-ClcConsumerConfiguration -Bytes ([Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json))) } | Should -Throw
+    }
+
     It 'accepts omitted or empty commissioning settings' {
         $bytes=[Text.Encoding]::UTF8.GetBytes(($script:configuration | ConvertTo-Json -Depth 6))
         (Read-ClcConsumerConfiguration -Bytes $bytes).Contains('commissioning') | Should -BeFalse

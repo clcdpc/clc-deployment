@@ -113,7 +113,14 @@ try {
         }
     }
 
-    $test = Join-Path $source 'Tests/ProbeTests.cs'
+    # Keep a passing project first. Its TRX must never mask the second project.
+    $second=[IO.Directory]::CreateDirectory((Join-Path $source 'Second'))
+    Get-ChildItem -LiteralPath "$fixture/Tests" -File | Copy-Item -Destination $second.FullName
+    $config.Remove('testProject')
+    $config.testProjects=@('Tests/Probe.Tests.csproj','Second/Probe.Tests.csproj')
+    Invoke-FixturePackage 'multiple'
+    Assert-FixtureLock 'multiple' $defaultHash
+    $test = Join-Path $source 'Second/ProbeTests.cs'
     [IO.File]::WriteAllText($test, [IO.File]::ReadAllText($test).Replace('v1-2-3-dev-1','wrong-release'))
     Assert-FixtureFailure 'failing-test' 'Application qualification failed.'
 
@@ -124,11 +131,21 @@ try {
         Assert-FixtureFailure $name 'No application tests passed.'
     }
     [IO.File]::WriteAllText($test, $originalTest)
-    $lock = Join-Path $source 'Tests/packages.lock.json'
+    $lock = Join-Path $source 'Second/packages.lock.json'
     [IO.File]::WriteAllText($lock, [IO.File]::ReadAllText($lock).Replace('net10.0/win-x64','net10.0/linux-x64'))
     Assert-FixtureFailure 'invalid-lock' 'Locked test restore failed.'
 
-    $config.Remove('testProject')
+    $config.Remove('testProjects')
+    [IO.File]::WriteAllText((Join-Path $source 'Directory.Build.targets'), @'
+<Project>
+  <Target Name="ChangeLock" AfterTargets="Publish">
+    <WriteLinesToFile File="$(MSBuildProjectDirectory)/packages.lock.json" Lines="changed" />
+  </Target>
+</Project>
+'@)
+    Assert-FixtureFailure 'modified-lock' 'Qualification changed a selected dependency lock.'
+    [IO.File]::Delete((Join-Path $source 'Directory.Build.targets'))
+    Copy-Item -LiteralPath "$fixture/App/packages.lock.json" -Destination "$source/App/packages.lock.json" -Force
     $namedLock = Join-Path $source 'App/packages.Probe.lock.json'
     Copy-Item -LiteralPath (Join-Path $source 'App/release.lock.json') -Destination $namedLock
     $namedHash = & $captureLock -SourceRoot $source -RelativePath 'App/packages.Probe.lock.json'
