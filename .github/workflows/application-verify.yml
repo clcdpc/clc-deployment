@@ -1,0 +1,45 @@
+name: Verify application integration
+on:
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Check immutable workflow identity
+        shell: pwsh
+        env:
+          SHARED_REF: ${{ job.workflow_ref }}
+          SHARED_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ($env:SHARED_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:SHARED_REF -cne "clcdpc/clc-deployment/.github/workflows/application-verify.yml@$env:SHARED_SHA") {
+            throw 'Use the reviewed toolkit SHA for application-verify.yml.'
+          }
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: clcdpc/clc-deployment
+          ref: ${{ job.workflow_sha }}
+          path: machinery
+          persist-credentials: false
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ github.sha }}
+          path: application
+          persist-credentials: false
+      - name: Check consumer workflows and qualify synthetic releases
+        shell: pwsh
+        env:
+          FULL: ${{ inputs.full }}
+        run: |
+          . ./machinery/tools/HostedScratch.ps1
+          $work = New-ClcHostedScratchDirectory
+          $tools = Join-Path $work 'tools'
+          $sdk = & ./machinery/tools/Initialize-VerificationTools.ps1 -DestinationRoot $tools -Actionlint -Sdk
+          & "$tools/powershell/pwsh.exe" -NoProfile -NonInteractive -File ./machinery/tools/release/Test-ClcApplicationIntegration.ps1 -SourceRoot (Join-Path $PWD 'application') -Repository $env:GITHUB_REPOSITORY -OutputDirectory (Join-Path $work 'checks') -ToolsRoot $tools -DotnetPath $sdk.dotnetPath -Full:([bool]::Parse($env:FULL))
+          if ($LASTEXITCODE) { throw 'Consumer integration verification failed.' }

@@ -15,7 +15,7 @@ function Invoke-ClcConventionalBuild {
     try {
         $sdk=& $DotnetPath --version
         Assert-ClcSdkVersion $sdk
-        $evaluation=& $DotnetPath msbuild $project -nologo -getProperty:ClcApplicationId,NETCoreSdkVersion @properties
+        $evaluation=& $DotnetPath msbuild $project -nologo -getProperty:ClcApplicationId,NETCoreSdkVersion,ProjectAssetsFile @properties
         if ($LASTEXITCODE) { throw 'Cannot evaluate the consumer application with the pinned SDK. Check global.json.' }
         $values=($evaluation | ConvertFrom-Json).Properties
         Assert-ClcSdkVersion $values.NETCoreSdkVersion
@@ -84,6 +84,6 @@ function Invoke-ClcConventionalBuild {
             if ((& $capture $SourceRoot $relative) -cne $digests[$relative]) { throw 'Qualification changed a selected dependency lock.' }
         }
         $lock=$selected[$project]
-        return @{publishRoot=$publish;entryPoint=$assembly+'.dll';sdkVersion=$sdk;lockHash=$digests[$lock];lockPath=(Join-Path $SourceRoot $lock)}
+        return @{publishRoot=$publish;entryPoint=$assembly+'.dll';sdkVersion=$sdk;lockHash=$digests[$lock];lockPath=(Join-Path $SourceRoot $lock);assets=$values.ProjectAssetsFile}
     } finally { Pop-Location }
 }

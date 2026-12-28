@@ -115,8 +115,23 @@ Describe 'Disposable IIS commissioning and deployment' {
             $configPath=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
             $iisBefore=(Get-FileHash -LiteralPath $configPath).Hash
             [IO.Directory]::Move($layout.deployment,(Join-Path $layout.inbox 'archived-deployment'))
+            $aclBefore=(Get-Acl -LiteralPath $layout.application).Sddl
+            $wrongIdentity=$inputs.Clone()
+            $wrongIdentity.ExpectedRuntimeAccount='NT AUTHORITY\SYSTEM'
+            (Initialize-ClcDeploymentHost -Operation Preview @wrongIdentity -AdoptExisting).status | Should -Be 'Blocked'
+            (Initialize-ClcDeploymentHost -Operation Preview @inputs -AdoptExisting -SiteName "$name-other").status | Should -Be 'Blocked'
+            (Initialize-ClcDeploymentHost -Operation Preview @inputs -AdoptExisting -ApplicationPoolName "$name-other").status | Should -Be 'Blocked'
             (Initialize-ClcDeploymentHost -Operation Preview @inputs -AdoptExisting).status | Should -Be 'Preview'
+            Test-Path -LiteralPath $layout.deployment | Should -BeFalse
+            $null=[IO.Directory]::CreateDirectory($layout.deployment)
+            $evidence=Join-Path $layout.deployment 'existing.txt'
+            [IO.File]::WriteAllText($evidence,'retained')
+            (Initialize-ClcDeploymentHost -Operation Preview @inputs -AdoptExisting).status | Should -Be 'Blocked'
+            { Initialize-ClcDeploymentHost -Operation Initialize @inputs -AdoptExisting } | Should -Throw -ErrorId 'Clc.ExistingResources*'
+            [IO.File]::ReadAllText($evidence) | Should -BeExactly 'retained'
+            [IO.Directory]::Move($layout.deployment,(Join-Path $layout.inbox 'retained-evidence'))
             (Initialize-ClcDeploymentHost -Operation Initialize @inputs -AdoptExisting).status | Should -Be 'Adopted'
+            (Get-Acl -LiteralPath $layout.application).Sddl | Should -BeExactly $aclBefore
             (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisBefore
             (Test-ClcDeploymentHost @inputs).status | Should -Be 'ReadyForFirstDeployment'
 
@@ -198,6 +213,7 @@ Describe 'Disposable IIS commissioning and deployment' {
             $validation=Test-ClcDeploymentHost @inputs
             $validation.status | Should -BeExactly 'RecoveryRequired'
             $validation.findings.code | Should -BeExactly 'Clc.RecoveryRequired'
+            (Get-Acl -LiteralPath $layout.application).Sddl | Should -BeExactly $aclBefore
             (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisBefore
             $restored=Restore-ClcIisDeployment @inputs -AttemptId $failed.pending.attemptId -Reason 'native-fixture'
             $restored.status | Should -BeExactly 'RestoredPrevious'

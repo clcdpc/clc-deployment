@@ -32,7 +32,7 @@ Push-Location $root
 try {
     & $ActionlintPath -shellcheck= -pyflakes= -ignore $queueDiagnostic -ignore $jobIdentityDiagnostic
     if ($LASTEXITCODE -ne 0) { throw 'Workflow YAML/actionlint validation failed.' }
-    & $ActionlintPath -shellcheck= -pyflakes= -ignore $queueDiagnostic docs/examples/check-github-setup.yml docs/examples/shared-conventional-build.yml docs/examples/shared-prequalified-build.yml docs/examples/shared-application-deploy.yml docs/examples/shared-host-commissioning.yml
+    & $ActionlintPath -shellcheck= -pyflakes= -ignore $queueDiagnostic docs/examples/check-github-setup.yml docs/examples/shared-conventional-build.yml docs/examples/shared-prequalified-build.yml docs/examples/shared-application-deploy.yml docs/examples/shared-host-commissioning.yml docs/examples/shared-verify.yml
     if ($LASTEXITCODE -ne 0) { throw 'Consumer example YAML/actionlint validation failed.' }
 } finally { Pop-Location }
 $utf8=[Text.UTF8Encoding]::new($false,$true)

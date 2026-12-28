@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string] $DotnetPath, [Parameter(Mandatory)][string] $OutputRoot)
+param([Parameter(Mandatory)][string] $DotnetPath, [Parameter(Mandatory)][string] $OutputRoot, [string] $ToolsRoot)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $verify = Join-Path $PSScriptRoot '../tools/Test-ClcDeploymentAspNetCore.ps1'
@@ -43,6 +43,11 @@ if ($stable.packageSha256 -ceq $repeat.packageSha256 -or (Get-FileHash -LiteralP
 }
 $candidate = & $verify @params -ReleaseVersion '0.1.0-beta.21'
 & "$PSScriptRoot/Test-ConsumerMetadata.ps1" -DotnetPath $DotnetPath -Feed $candidate.packageFeed -Version $candidate.packageVersion -Work (Join-Path $output 'webhook')
+if (-not $ToolsRoot) {
+    $ToolsRoot=Join-Path $output 'tools'
+    & "$PSScriptRoot/../tools/Initialize-VerificationTools.ps1" -DestinationRoot $ToolsRoot -Actionlint
+}
+& "$PSScriptRoot/Test-ExampleIntegration.ps1" -DotnetPath $DotnetPath -Feed $candidate.packageFeed -ToolsRoot $ToolsRoot -Work (Join-Path $output 'examples')
 $beta = & $verify @params -ReleaseVersion '2.0.0-beta.1'
 try {
     & $verify @params -ReleaseVersion $beta.packageVersion -PackagePath (Join-Path $beta.packageFeed $beta.package) -SourceCommit ('0' * 40)

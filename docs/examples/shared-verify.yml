@@ -1,0 +1,13 @@
+# .github/workflows/verify-deployment.yml
+name: Verify deployment integration
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    uses: clcdpc/clc-deployment/.github/workflows/application-verify.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    with:
+      full: ${{ github.event_name == 'workflow_dispatch' }}

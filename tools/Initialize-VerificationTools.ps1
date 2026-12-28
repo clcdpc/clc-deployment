@@ -15,7 +15,7 @@ $lock=Get-Content "$PSScriptRoot/dependencies.lock.json" -Raw | ConvertFrom-Json
 $tools=@('powershell')
 if ($Pester) { $tools+='pester' }
 if ($Actionlint) {
-    $tools+='actionlint'
+    $tools+=@('actionlint','yaml')
     $lock.actionlint=Get-Content "$PSScriptRoot/github-setup-check/tests/actionlint.lock.json" -Raw | ConvertFrom-Json -AsHashtable
 }
 foreach ($name in $tools) {

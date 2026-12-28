@@ -1,9 +1,4 @@
-# Consumer producer-job example. Check out the exact application source and
-# keep the existing frontend/browser/.NET/SQL qualification before packaging.
-# Use producer.job=package and omit jobName (or set its exact REST display name).
-# Application release identity must match Get-ClcVerifiedSource.identity.releaseId.
-# Adapt the restore step to the application's qualifying build. If that build
-# has no lock evidence, omit -DependencyLockSha256 from the package step.
+# Consumer .github/workflows/release.yml. Extend qualification with your application checks.
 name: Application release
 on:
   push:
@@ -25,29 +20,42 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      # Set up the application's pinned toolchain here.
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: clcdpc/clc-deployment
           ref: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
           path: machinery
           persist-credentials: false
-      - name: Select writable NTFS for qualified web files
+      - name: Select tools and release identity
         shell: pwsh
         run: |
           . machinery/tools/HostedScratch.ps1
-          "CLC_HOSTED_SCRATCH=$(New-ClcHostedScratchDirectory)" >> $env:GITHUB_ENV
+          $scratch = New-ClcHostedScratchDirectory
+          "CLC_HOSTED_SCRATCH=$scratch" >> $env:GITHUB_ENV
+          $tools = Join-Path $scratch 'tools'
+          $sdk = & machinery/tools/Initialize-VerificationTools.ps1 -DestinationRoot $tools -Sdk
+          (Split-Path $sdk.dotnetPath) >> $env:GITHUB_PATH
+          (Join-Path $tools 'powershell') >> $env:GITHUB_PATH
+          . machinery/tools/release/Workflow.Common.ps1
+          $config = Read-ClcConsumerConfiguration .clc/release.json
+          $identity = Get-ClcApplicationTag $env:GITHUB_REF_NAME
+          $route = Get-ClcDeploymentRoute $config @{identity=$identity}
+          "ClcIdentityKind=Release" >> $env:GITHUB_ENV
+          "ClcExpectedApplicationId=$($config.applicationId)" >> $env:GITHUB_ENV
+          "ClcReleaseId=$($identity.releaseId)" >> $env:GITHUB_ENV
+          "ClcSourceCommit=$env:GITHUB_SHA" >> $env:GITHUB_ENV
+          "ClcReleaseTag=$($identity.tag)" >> $env:GITHUB_ENV
+          "ClcTargetId=$($route.targetId)" >> $env:GITHUB_ENV
       - name: Restore the application with its release lock
         id: restore
         shell: pwsh
         run: |
-          # Set NuGetLockFilePath in Example.csproj, for example release.lock.json.
           . ./machinery/tools/release/Restore.Common.ps1
           $dotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
           $sdkVersion = & $dotnet --version
           if ($LASTEXITCODE -ne 0) { throw 'Producer SDK identity is unavailable.' }
           $project = Join-Path $PWD 'src/Example/Example.csproj'
-          $restore = @('-p:RestoreLockedMode=true', '-p:RestoreForce=true', '-p:RuntimeIdentifier=win-x64', '-p:Configuration=Release', '-p:SelfContained=false')
+          $restore = @('-p:RestoreLockedMode=true', '-p:RestoreForce=true', '-p:RuntimeIdentifier=win-x64', '-p:Configuration=Release', '-p:SelfContained=false', '-p:UseAppHost=false')
           $graph = Join-Path $env:CLC_HOSTED_SCRATCH 'application.dg.json'
           $selectedLock = Get-ClcRestoreLockPath $dotnet $sdkVersion $project $graph $restore
           $lock = [IO.Path]::GetRelativePath($PWD.Path, $selectedLock).Replace('\', '/')
@@ -57,7 +65,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Locked application restore failed.' }
           if ((& $captureLock -SourceRoot $PWD.Path -RelativePath $lock) -cne $digest) { throw 'Application lock changed during restore.' }
           "lock_sha256=$digest" >> $env:GITHUB_OUTPUT
-      # Build, qualify and publish that restore with --no-restore to CLC_HOSTED_SCRATCH/qualified-publish.
+      - name: Publish and qualify the exact application files
+        shell: pwsh
+        run: |
+          $publish = Join-Path $env:CLC_HOSTED_SCRATCH 'qualified-publish'
+          dotnet publish src/Example/Example.csproj --no-restore -c Release -r win-x64 --no-self-contained -p:UseAppHost=false -p:RestoreLockedMode=true -o $publish
+          if ($LASTEXITCODE) { throw 'Publish failed.' }
+          # Run application-specific acceptance on this directory before upload.
+          . machinery/tools/release/Release.Common.ps1
+          $compiled = Get-ClcEmbeddedMetadata (Join-Path $publish 'Example.dll')
+          Assert-ClcCompiledApplicationIdentity $compiled $env:ClcExpectedApplicationId $env:ClcReleaseId $env:GITHUB_SHA
       - name: Package already qualified application files
         id: package
         shell: pwsh
@@ -69,7 +86,7 @@ jobs:
         run: |
           $sdkVersion = (& dotnet --version).Trim() # Same pinned SDK used by this producer's own CI.
           if ($LASTEXITCODE -ne 0) { throw 'Producer SDK identity is unavailable.' }
-          & machinery/tools/release/New-ClcApplicationPackage.ps1 -ConfigurationPath (Join-Path $PWD '.clc/release.json') -SourceRoot $PWD.Path -Reference $env:CLC_REFERENCE -SourceCommit $env:CLC_SOURCE -SharedSourceCommit 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' -RunId ([long]$env:GITHUB_RUN_ID) -RunAttempt ([long]$env:GITHUB_RUN_ATTEMPT) -QualifiedPublishRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'qualified-publish') -SdkVersion $sdkVersion -ApplicationEntryPoint Example.dll -DependencyLockSha256 $env:CLC_LOCK_SHA256 -OutputDirectory (Join-Path $env:CLC_HOSTED_SCRATCH 'shared-package')
+          & machinery/tools/release/New-ClcApplicationPackage.ps1 -ConfigurationPath (Join-Path $PWD '.clc/release.json') -SourceRoot $PWD.Path -Reference $env:CLC_REFERENCE -SourceCommit $env:CLC_SOURCE -SharedSourceCommit (git -C machinery rev-parse HEAD) -RunId ([long]$env:GITHUB_RUN_ID) -RunAttempt ([long]$env:GITHUB_RUN_ATTEMPT) -QualifiedPublishRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'qualified-publish') -SdkVersion $sdkVersion -ApplicationEntryPoint Example.dll -DependencyLockSha256 $env:CLC_LOCK_SHA256 -OutputDirectory (Join-Path $env:CLC_HOSTED_SCRATCH 'shared-package')
       - id: upload
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:

@@ -138,6 +138,15 @@ Describe 'Shared release workflow permissions and artifact identity' {
         Normalize-WorkflowLineEndings $windowsWorkflow | Should -BeExactly $workflow
     }
 
+    It 'keeps synthetic consumer verification on a read-only hosted runner' {
+        $verify=Get-Content "$script:RepositoryRoot/.github/workflows/application-verify.yml" -Raw
+        $verify | Should -Match 'runs-on: windows-2022'
+        $verify | Should -Match 'contents: read'
+        $verify | Should -Match 'ref: \$\{\{ job\.workflow_sha \}\}'
+        $verify | Should -Not -Match 'self-hosted|environment:|secrets|id-token|: write|persist-credentials: true'
+        $verify | Should -Match 'Test-ClcApplicationIntegration\.ps1'
+    }
+
     It 'keeps pull request verification hosted and read-only' {
         $workflow | Should -Match '(?m)^  pull_request:\r?\n    branches: \[master\]$'
         $workflow | Should -Match '(?m)^permissions:\r?\n  contents: read$'
