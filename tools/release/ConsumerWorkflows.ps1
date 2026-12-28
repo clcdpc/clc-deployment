@@ -1,3 +1,34 @@
+function Assert-ClcCommissioningCaller($Dispatch,$With) {
+    if (-not $Dispatch -or -not $Dispatch['inputs'] -or -not $With) {
+        throw 'Expose and forward the required commissioning inputs.'
+    }
+    $inputs=$Dispatch['inputs']
+    $choices=@{target=@('DEV','Production');operation=@('Preview','Initialize','Validate')}
+    foreach ($name in 'target','operation','adopt-existing','site-name','pool-name','https-bindings') {
+        $field=$inputs[$name]
+        if ($choices.ContainsKey($name)) {
+            if (-not $field -or $field['type'] -cne 'choice' -or $field['required'] -cne 'true' -or
+                (Compare-Object $choices[$name] @($field['options']) -CaseSensitive)) {
+                throw "Expose the required commissioning $name choice with all supported options."
+            }
+            if ($name -eq 'operation' -and ($field['default'] ?? $field['options'][0]) -cne 'Preview') {
+                throw 'Default the commissioning operation to Preview.'
+            }
+        } elseif (-not $field -and -not $With.ContainsKey($name)) {
+            continue
+        } elseif ($name -eq 'adopt-existing') {
+            if (-not $field -or $field['type'] -cne 'boolean' -or ($field['default'] ?? 'false') -cne 'false') {
+                throw 'Use an opt-in boolean for adopt-existing.'
+            }
+        } elseif (-not $field -or $field['type'] -cne 'string') {
+            throw "Expose $name as a string override."
+        }
+        if ($With[$name] -cne ('${{ inputs.'+$name+' }}')) {
+            throw "Forward the selected commissioning $name directly from inputs.$name."
+        }
+    }
+}
+
 # Parse actual workflow mappings. GitHub settings and the safety of custom
 # producer steps still require review by the repository owner.
 function Test-ClcConsumerWorkflows {
@@ -25,14 +56,21 @@ function Test-ClcConsumerWorkflows {
             if ($permissions['contents'] -cne 'read' -or $permissions.Count -ne 1 -or $call.ContainsKey('secrets')) {
                 throw "Use only contents read permission for $kind."
             }
-            $event=if ($kind -eq 'initialize') { 'workflow_dispatch' } else { 'pull_request' }
-            if (-not $workflow['on'].ContainsKey($event)) { throw "Expected $event in $kind caller." }
+            $events=$workflow['on']
+            if (-not $events.ContainsKey('workflow_dispatch')) { throw "Expected workflow_dispatch in $kind caller." }
+            if ($kind -eq 'initialize') {
+                Assert-ClcCommissioningCaller $events['workflow_dispatch'] $call['with']
+            } elseif (-not $events.ContainsKey('pull_request') -or -not $call['with'] -or
+                $call['with']['full'] -cne '${{ github.event_name == ''workflow_dispatch'' }}') {
+                throw 'Use pull_request and forward full qualification on manual dispatch.'
+            }
             continue
         }
         if ($permissions['contents'] -cne 'write' -or $permissions['actions'] -cne 'read' -or $permissions['id-token'] -cne 'write') {
             throw 'The publication caller lacks the required permissions.'
         }
-        if (-not $workflow['on']['push']['tags'] -or $call['with']['reference'] -cne '${{ github.ref_name }}' -or
+        $push=$workflow['on']['push']
+        if (-not $push -or -not $push['tags'] -or $call['with']['reference'] -cne '${{ github.ref_name }}' -or
             $call['with']['source-commit'] -cne '${{ github.sha }}') { throw 'Connect the release tag and commit to publication.' }
         $needs=@($call['needs'])
         if ($needs.Count -ne 1 -or -not $jobs.ContainsKey($needs[0])) { throw 'Select the qualified producer as the publication dependency.' }
@@ -41,6 +79,9 @@ function Test-ClcConsumerWorkflows {
         $display=$producer['name'] ?? $jobId
         $conventional=$producer.ContainsKey('uses')
         if ($conventional) {
+            if (@($push['tags']).Count -ne 1 -or $push['tags'][0] -cnotin @('v*','v**','v*.*.*')) {
+                throw "Use the conventional release tag trigger ['v*'] to cover all four routes."
+            }
             if ($producer['uses'] -cne "${prefix}build.yml@$revision") { throw 'Check conventional workflow pin.' }
             if ($producer['with']['reference'] -cne '${{ github.ref_name }}' -or $producer['with']['source-commit'] -cne '${{ github.sha }}') {
                 throw 'Connect the release tag and commit to the build.'

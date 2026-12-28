@@ -17,6 +17,7 @@ Install-Example shared-host-commissioning.yml .github/workflows/initialize-deplo
 Install-Example shared-verify.yml .github/workflows/verify-deployment.yml
 Install-Example shared-conventional-build.yml .github/workflows/release.yml
 Install-Example shared-release.json .clc/release.json
+& "$PSScriptRoot/Test-ConsumerWorkflows.ps1" -SourceRoot $consumer -ToolsRoot $ToolsRoot -Work $Work
 Install-Example Example.csproj src/Example/Example.csproj
 Install-Example Program.cs src/Example/Program.cs
 $verify="$toolkit/tools/release/Test-ClcApplicationIntegration.ps1"

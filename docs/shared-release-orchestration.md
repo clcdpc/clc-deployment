@@ -43,7 +43,7 @@ Specify either `testProject` or `testProjects`. Each configured project must pas
 
 ## Verify a consumer
 
-The read-only [verification caller](examples/shared-verify.yml) checks the actual workflow files with actionlint and YamlDotNet, their pinned references, job names and permissions. On PRs it exercises four routes and builds, tests, packages and reopens a DEV example. Manual dispatch also qualifies stable, beta and RC packages. No release tags, secrets or deployment environments are needed. The toolkit itself owns the lifecycle and [native qualification](testing.md).
+The read-only [verification caller](examples/shared-verify.yml) checks the actual workflow files with actionlint and YamlDotNet, their pinned references, job names and permissions. Keep the documented `pull_request` and `workflow_dispatch` events and pass `full: ${{ github.event_name == 'workflow_dispatch' }}`. On PRs the conventional path exercises four routes and builds, tests, packages and reopens a DEV example. Manual dispatch also qualifies stable, beta and RC packages. The conventional release caller uses a single tag filter `v*` (also accepts `v**` or `v*.*.*`). Custom producers retain their own tag filters and qualification steps. No release tags, secrets or deployment environments are needed for verification. The toolkit itself owns the lifecycle and [native qualification](testing.md).
 
 For a local Windows check use a clean, pinned toolkit checkout in a separate directory. From the consumer root, use stable PowerShell and a new absolute NTFS work location outside both checkouts.
 
@@ -86,7 +86,7 @@ Rerun the failed deployment job after correcting a download or preparation error
 
 ## Host commissioning
 
-Use [the commissioning example](examples/shared-host-commissioning.yml) for Preview, Initialize and Validate. Dispatch from protected `master`. Select the ordinary target environment and ensure its branch and tag rules admit both commissioning and authorized releases. The target environment supplies `CLC_RUNTIME_ACCOUNT` and any explicit `CLC_HTTPS_BINDINGS` from its own scope.
+Use [the commissioning example](examples/shared-host-commissioning.yml) for Preview, Initialize and Validate. Keep both required choices, default to Preview and pass each administrator selection directly to the matching workflow input. Optional adoption and override inputs can be omitted together with their mappings. Dispatch from protected `master`. Select the ordinary target environment and ensure its branch and tag rules admit both commissioning and authorized releases. The target environment supplies `CLC_RUNTIME_ACCOUNT` and any explicit `CLC_HTTPS_BINDINGS` from its own scope.
 
 The GitHub.com commissioning caller has only contents read permission. The hosted job uses the [caller and job workflow identities](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context) to require a protected master dispatch at the caller commit and a full SHA for the reusable workflow. It reads the repository, application ID and toolkit pin from that revision's configuration before routing. The elevated job checks out only the toolkit and reads that same configuration through the API. No OIDC grant, inherited secrets or consumer script is needed for commissioning. The tagged build and publication retain their OIDC checks. [Reusable workflow permissions and runner access](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations)
 
