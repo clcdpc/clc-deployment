@@ -66,6 +66,17 @@ public class Integration
 $null=Get-DistGit $consumer @('init','--initial-branch=master')
 $null=Get-DistGit $consumer @('add','.clc','.github')
 $null=Get-DistGit $consumer @('-c','user.name=Example','-c','user.email=example@example.invalid','-c','commit.gpgsign=false','commit','-m','Fixture identity')
+$verification=Join-Path $consumer '.github/workflows/verify-deployment.yml'
+$caller=[IO.File]::ReadAllText($verification)
+try {
+    [IO.File]::WriteAllText($verification,$caller.Replace('  integration:',"  integration:`n    if: github.event_name == 'pull_request'"))
+    Assert-RejectedExample 'pr-only-job' "*'if'*workflow_dispatch*" @{Full=$true}
+    [IO.File]::WriteAllText($verification,$caller.Replace('[master]','[other]'))
+    Assert-RejectedExample 'excluded-master' '*pull_request*master*'
+    foreach ($case in 'pr-only-job','excluded-master') {
+        if ([IO.Path]::Exists((Join-Path $Work $case))) { throw "Qualification started for $case." }
+    }
+} finally { [IO.File]::WriteAllText($verification,$caller) }
 [IO.File]::WriteAllText($release,$correct.Replace("build.yml@$revision",('build.yml@'+('b'*40))))
 Assert-RejectedExample 'wrong-revision' '*workflow pin*'
 [IO.File]::WriteAllText($release,$correct.Replace('  package:',"  package:`n    name: Renamed"))
@@ -82,12 +93,24 @@ foreach ($example in 'shared-release','shared-multiple','shared-no-tests') {
     Install-Example "$example.json" .clc/release.json
     & $verify @common -OutputDirectory (Join-Path $Work $example) -Full:($example -ceq 'shared-no-tests')
 }
+foreach ($tag in 'v1.2.3-dev.1','v1.2.3','v1.2.3-beta.1','v1.2.3-rc.1') {
+    if (-not [IO.File]::Exists("$Work/shared-no-tests/$tag/qualified/release.zip")) { throw "Full qualification omitted $tag." }
+}
 Install-Example shared-prequalified-build.yml .github/workflows/release.yml
 Install-Example shared-prequalified.json .clc/release.json
 $custom=[IO.File]::ReadAllText($release)
 [IO.File]::WriteAllText($release,$custom.Replace("ref: $revision",'ref: master'))
 Assert-RejectedExample 'mutable-checkout' '*workflow pin*'
-[IO.File]::WriteAllText($release,$custom)
+try {
+    $condition="github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'"
+    [IO.File]::WriteAllText($verification,$caller.Replace('  integration:',"  integration:`n    if: $condition"))
+    [IO.File]::WriteAllText($release,$custom.Replace("['v*']","['v*.*.*-dev.*']"))
+    & $verify @common -OutputDirectory (Join-Path $Work 'custom-wiring')
+    if ([IO.Path]::Exists((Join-Path $Work 'custom-wiring'))) { throw 'Custom wiring triggered a conventional build.' }
+} finally {
+    [IO.File]::WriteAllText($verification,$caller)
+    [IO.File]::WriteAllText($release,$custom)
+}
 $params=@{QualifiedPublishRoot=(Join-Path $Work 'shared-release/v1.2.3-dev.1/publish');ApplicationEntryPoint='Example.dll'
     Reference='v1.2.3-dev.1';SdkVersion=(& $DotnetPath --version)}
 $withoutLock=& $verify @common @params -OutputDirectory (Join-Path $Work 'custom') 6>&1

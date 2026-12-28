@@ -43,6 +43,20 @@ Test-CallerChange 'verify-deployment' '  workflow_dispatch:' '' '*workflow_dispa
 $verification=[IO.File]::ReadAllText((Join-Path $directory 'verify-deployment.yml'))
 Test-CallerChange 'verify-deployment' $verification.Substring($verification.IndexOf('    with:')) '' '*full*'
 Test-CallerChange 'verify-deployment' '${{ github.event_name == ''workflow_dispatch'' }}' 'false' '*full*'
+Test-CallerChange 'verify-deployment' '    branches: [master]' '' $null
+Test-CallerChange 'verify-deployment' '[master]' "[master, '!master']" '*pull_request*master*'
+Test-CallerChange 'verify-deployment' 'branches: [master]' 'types: [closed]' '*pull_request*master*'
+Test-CallerChange 'verify-deployment' 'branches: [master]' "branches: [master]`n    paths: ['docs/**']" '*pull_request*master*'
+Test-CallerChange 'verify-deployment' '  integration:' @'
+  prerequisite:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-2022
+    steps:
+      - run: echo check
+  integration:
+    needs: prerequisite
+'@ "*'needs'*workflow_dispatch*"
+Test-CallerChange 'verify-deployment' '  integration:' "  integration:`n    strategy:`n      matrix:`n        variant: [one]" "*'strategy'*workflow_dispatch*"
 Test-CallerChange 'release' "['v*']" "['other-*']" '*tag*'
 Test-CallerChange 'release' "['v*']" "['v*', '!v*']" '*tag*'
 

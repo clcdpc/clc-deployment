@@ -29,6 +29,20 @@ function Assert-ClcCommissioningCaller($Dispatch,$With) {
     }
 }
 
+function Assert-ClcConventionalVerification($PullRequest,$Call,$Branch) {
+    # Accept the example or all PRs. Do not try to interpret expressions or globs.
+    if ($null -ne $PullRequest -and $PullRequest.Count -ne 0 -and
+        ($PullRequest.Count -ne 1 -or -not $PullRequest.ContainsKey('branches') -or
+         $PullRequest['branches'].Count -ne 1 -or $PullRequest['branches'][0] -cne $Branch)) {
+        throw "Use pull_request without filters or only branches: [$Branch] for routine qualification."
+    }
+    foreach ($key in 'if','needs','strategy') {
+        if ($Call.ContainsKey($key)) {
+            throw "Remove '$key' from the verification job so it runs on pull_request and workflow_dispatch."
+        }
+    }
+}
+
 # Parse actual workflow mappings. GitHub settings and the safety of custom
 # producer steps still require review by the repository owner.
 function Test-ClcConsumerWorkflows {
@@ -40,7 +54,8 @@ function Test-ClcConsumerWorkflows {
     $reader=[YamlDotNet.Serialization.DeserializerBuilder]::new().WithDuplicateKeyChecking().Build()
     $revision=$Configuration.orchestration.sharedRevision
     $prefix='clcdpc/clc-deployment/.github/workflows/application-'
-    $files=@{initialize='.github/workflows/initialize-deployment.yml';verify='.github/workflows/verify-deployment.yml';release=$Configuration.producer.workflowPath}
+    # Identify the actual producer before applying conventional verification rules.
+    $files=[ordered]@{release=$Configuration.producer.workflowPath;initialize='.github/workflows/initialize-deployment.yml';verify='.github/workflows/verify-deployment.yml'}
     foreach ($kind in $files.Keys) {
         $path=Join-Path $SourceRoot $files[$kind]
         & "$ToolsRoot/actionlint/actionlint.exe" -shellcheck= -pyflakes= $path | Out-Host
@@ -63,6 +78,8 @@ function Test-ClcConsumerWorkflows {
             } elseif (-not $events.ContainsKey('pull_request') -or -not $call['with'] -or
                 $call['with']['full'] -cne '${{ github.event_name == ''workflow_dispatch'' }}') {
                 throw 'Use pull_request and forward full qualification on manual dispatch.'
+            } elseif ($conventional) {
+                Assert-ClcConventionalVerification $events['pull_request'] $call $Configuration.integrationBranch
             }
             continue
         }

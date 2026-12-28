@@ -45,7 +45,11 @@ Verification uses the single selected framework in the application's restore ass
 
 ## Verify a consumer
 
-The read-only [verification caller](examples/shared-verify.yml) checks the actual workflow files with actionlint and YamlDotNet, their pinned references, job names and permissions. Keep the documented `pull_request` and `workflow_dispatch` events and pass `full: ${{ github.event_name == 'workflow_dispatch' }}`. On PRs the conventional path exercises four routes and builds, tests, packages and reopens a DEV example. Manual dispatch also qualifies stable, beta and RC packages. The conventional release caller uses a single tag filter `v*` (also accepts `v**` or `v*.*.*`). Custom producers retain their own tag filters and qualification steps. No release tags, secrets or deployment environments are needed for verification. The toolkit itself owns the lifecycle and [native qualification](testing.md).
+The read-only [verification caller](examples/shared-verify.yml) checks the actual workflow files with actionlint and YamlDotNet, their pinned references, job names and permissions. Keep the documented `pull_request` and `workflow_dispatch` events and pass `full: ${{ github.event_name == 'workflow_dispatch' }}`.
+
+For a conventional producer, use an unfiltered `pull_request` or only `branches: [master]`. Call the verification workflow directly in an unconditional job without `if`, `needs` or `strategy`. This keeps the job reachable for both events. Routine PR verification exercises four routes and builds, tests, packages and reopens a DEV example. Manual dispatch also qualifies stable, beta and RC packages.
+
+The conventional release caller uses a single tag filter `v*` (also accepts `v**` or `v*.*.*`). Custom producers retain their own trigger filters, job conditions and qualification steps. Verification requires no release tags, secrets or deployment environments. The toolkit itself owns the lifecycle and [native qualification](testing.md).
 
 For a local Windows check use a clean, pinned toolkit checkout in a separate directory. From the consumer root, use stable PowerShell and a new absolute NTFS work location outside both checkouts.
 
