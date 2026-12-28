@@ -83,6 +83,7 @@ jobs:
         shell: pwsh
         env:
           CLC_LOCK: ${{ steps.restore.outputs.lock }}
+          CLC_LOCK_SHA256: ${{ steps.restore.outputs.lock_sha256 }}
           CLC_ASSETS: ${{ steps.restore.outputs.assets }}
         run: |
           $dotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
@@ -91,7 +92,8 @@ jobs:
           & machinery/tools/release/Test-ClcApplicationIntegration.ps1 -SourceRoot $PWD.Path -Repository $env:GITHUB_REPOSITORY `
             -OutputDirectory (Join-Path $env:CLC_HOSTED_SCRATCH 'verification') -ToolsRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'tools') `
             -QualifiedPublishRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'qualified-publish') -Reference $env:GITHUB_REF_NAME `
-            -DotnetPath $dotnet -SdkVersion $sdkVersion -ApplicationEntryPoint Example.dll -DependencyLockPath $env:CLC_LOCK -ProjectAssetsPath $env:CLC_ASSETS
+            -DotnetPath $dotnet -SdkVersion $sdkVersion -ApplicationEntryPoint Example.dll `
+            -DependencyLockPath $env:CLC_LOCK -DependencyLockSha256 $env:CLC_LOCK_SHA256 -ProjectAssetsPath $env:CLC_ASSETS
       - name: Package already qualified application files
         id: package
         shell: pwsh

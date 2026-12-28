@@ -181,12 +181,13 @@ $project=Join-Path $app 'Example.csproj'
   </ItemGroup>
 </Project>
 '@))
-$properties=@('-p:RuntimeIdentifier=win-x64','-p:SelfContained=false','-p:UseAppHost=false',
-    '-p:Configuration=Release','-p:BaseIntermediateOutputPath=obj/selected/')
+$build=@('-p:RuntimeIdentifier=win-x64','-p:SelfContained=false','-p:UseAppHost=false','-p:Configuration=Release')
+$properties=$build+'-p:BaseIntermediateOutputPath=obj/selected/'
 & $DotnetPath restore $project --use-lock-file @properties
 if ($LASTEXITCODE) { throw 'Cannot generate the ordinary application lock.' }
-$properties+=@('-p:ClcIdentityKind=Release','-p:ClcExpectedApplicationId=example','-p:ClcReleaseId=v1-2-3-dev-1',
+$identity=@('-p:ClcIdentityKind=Release','-p:ClcExpectedApplicationId=example','-p:ClcReleaseId=v1-2-3-dev-1',
     "-p:ClcSourceCommit=$(git -C $consumer rev-parse HEAD)",'-p:ClcReleaseTag=v1.2.3-dev.1','-p:ClcTargetId=example-dev')
+$properties+=$identity
 & $DotnetPath restore $project --use-lock-file --force-evaluate -p:NuGetLockFilePath=release.lock.json @properties
 if ($LASTEXITCODE) { throw 'Cannot generate the release application lock.' }
 $ordinary=(Get-Content "$app/packages.lock.json" -Raw | ConvertFrom-Json).dependencies.'net10.0'
@@ -216,4 +217,71 @@ foreach ($name in 'release.lock.json','packages.Example.lock.json') {
     finally { $zip.Dispose() }
     if ($manifest.build.dependencyLockSha256 -cne $digest) { throw "Manifest did not record the selected $name." }
 }
+
+# An ordinary restore can overwrite the selected path without touching the release assets.
+$support=[IO.Directory]::CreateDirectory((Join-Path $Work 'support')).FullName
+[IO.File]::WriteAllText("$support/Example.Support.csproj",'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>')
+foreach ($version in '1.0.0','2.0.0') {
+    & $DotnetPath pack "$support/Example.Support.csproj" --output $Feed "-p:Version=$version" "-p:RestoreSources=$Feed"
+    if ($LASTEXITCODE) { throw "Cannot pack Example.Support $version." }
+}
+$app=[IO.Directory]::CreateDirectory((Join-Path $consumer 'src/SharedLock')).FullName
+Install-Example Program.cs src/SharedLock/Program.cs
+$project=Join-Path $app 'Example.csproj'
+[IO.File]::WriteAllText($project,[IO.File]::ReadAllText("$examples/Example.csproj").Replace('</ItemGroup>',@'
+    <PackageReference Include="Example.Support" Version="[1.0.0]" Condition="'$(ClcIdentityKind)' != 'Release'" />
+    <PackageReference Include="Example.Support" Version="[2.0.0]" Condition="'$(ClcIdentityKind)' == 'Release'" />
+  </ItemGroup>
+'@))
+$lock=Join-Path $app 'packages.lock.json'
+$params.DependencyLockPath='src/SharedLock/packages.lock.json'
+$params.ProjectAssetsPath=Join-Path $app 'obj/selected/project.assets.json'
+$params.QualifiedPublishRoot=Join-Path $Work 'publish-shared-lock'
+& $DotnetPath restore $project --source $Feed --use-lock-file @properties
+if ($LASTEXITCODE) { throw 'Cannot generate the shared release lock.' }
+$digest=(Get-FileHash -LiteralPath $lock).Hash.ToLowerInvariant()
+& $DotnetPath restore $project --source $Feed --locked-mode --force @properties
+if ($LASTEXITCODE) { throw 'Locked release restore failed.' }
+& $DotnetPath publish $project --no-restore --output $params.QualifiedPublishRoot -p:RestoreLockedMode=true @properties
+if ($LASTEXITCODE) { throw 'Release publish failed.' }
+function Get-ReleaseEvidence {
+    $files=@($params.ProjectAssetsPath)+(Get-ChildItem -LiteralPath $params.QualifiedPublishRoot -File -Recurse).FullName
+    Get-FileHash -LiteralPath $files | ForEach-Object { "$($_.Path) $($_.Hash)" }
+}
+$before=Get-ReleaseEvidence
+$releaseLock=Get-Content -LiteralPath $lock -Raw
+$qualified=($releaseLock | ConvertFrom-Json).dependencies.'net10.0'
+& $verify @common @params -DependencyLockSha256 $digest -OutputDirectory (Join-Path $Work 'matching')
+$zip=[IO.Compression.ZipFile]::OpenRead("$Work/matching/$($params.Reference)/qualified/release.zip")
+try {
+    $manifest=Read-DistJson (Read-DistEntry $zip.GetEntry('manifest.json'))
+    $published=Read-DistJson (Read-DistEntry $zip.GetEntry('application/Example.deps.json'))
+    if ($manifest.build.dependencyLockSha256 -cne $digest -or -not $published.libraries['Example.Support/2.0.0'] -or
+        (Get-DistHash (Read-DistEntry $zip.GetEntry('application/Example.Support.dll'))) -ine
+        (Get-FileHash "$($params.QualifiedPublishRoot)/Example.Support.dll").Hash) {
+        throw 'Expected the release lock digest and qualified Example.Support 2.0.0 payload.'
+    }
+} finally { $zip.Dispose() }
+& $DotnetPath restore $project --source $Feed --use-lock-file --force-evaluate @build -p:BaseIntermediateOutputPath=obj/ordinary/
+if ($LASTEXITCODE) { throw 'Cannot regenerate the ordinary lock.' }
+$ordinary=(Get-Content -LiteralPath $lock -Raw | ConvertFrom-Json).dependencies.'net10.0'
+$assets=Get-Content -LiteralPath $params.ProjectAssetsPath -Raw | ConvertFrom-Json -AsHashtable
+if ($qualified.'Example.Support'.resolved -cne '2.0.0' -or $ordinary.'Example.Support'.resolved -cne '1.0.0' -or
+    $ordinary.'Clc.Deployment.AspNetCore'.contentHash -cne $qualified.'Clc.Deployment.AspNetCore'.contentHash -or
+    -not $assets.targets['net10.0/win-x64']['Example.Support/2.0.0']) {
+    throw 'Expected two support versions, one companion and intact release assets.'
+}
+Assert-RejectedExample 'rewritten' '*application lock*project.assets.json*' $params
+$failure=& $DotnetPath restore $project --source $Feed --locked-mode --force @build @identity -p:BaseIntermediateOutputPath=obj/check/ 2>&1
+if (-not $LASTEXITCODE -or "$failure" -notmatch 'NU1004.*Example.Support') { throw 'Expected NU1004 for the rewritten application lock.' }
+[IO.File]::WriteAllText($lock,$releaseLock.Replace('[2.0.0, 2.0.0]','[1.0.0, 2.0.0]'))
+Assert-RejectedExample 'changed-request' '*application lock*project.assets.json*' $params
+[IO.File]::WriteAllText($lock,$releaseLock+[Environment]::NewLine)
+Assert-RejectedExample 'changed-bytes' '*application lock*SHA-256*' ($params+@{DependencyLockSha256=$digest})
+foreach ($case in 'rewritten','changed-request','changed-bytes') {
+    if (Test-Path "$Work/$case/$($params.Reference)/qualified/release.zip") { throw "$case produced an archive." }
+}
+if (Compare-Object $before (Get-ReleaseEvidence)) { throw 'Release assets or published files changed.' }
+[IO.File]::WriteAllText($lock,$releaseLock)
+Write-Host 'Shared lock matched the release payload. Rejected the ordinary rewrite (NU1004), changed request and changed lock bytes.'
 Write-Host 'Documented workflows, locks, release routes and custom and Windows packages passed.'

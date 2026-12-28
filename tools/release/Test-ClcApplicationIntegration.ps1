@@ -11,7 +11,8 @@ param(
     [Parameter(Mandatory,ParameterSetName='Qualified')][string] $SdkVersion,
     [Parameter(Mandatory,ParameterSetName='Qualified')][string] $ApplicationEntryPoint,
     [Parameter(ParameterSetName='Qualified')][ValidateNotNullOrEmpty()][string] $DependencyLockPath,
-    [Parameter(ParameterSetName='Qualified')][ValidateNotNullOrEmpty()][string] $ProjectAssetsPath
+    [Parameter(ParameterSetName='Qualified')][ValidateNotNullOrEmpty()][string] $ProjectAssetsPath,
+    [Parameter(ParameterSetName='Qualified')][ValidateNotNullOrEmpty()][string] $DependencyLockSha256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -21,7 +22,7 @@ $ErrorActionPreference='Stop'
 . "$PSScriptRoot/Package.Common.ps1"
 . "$PSScriptRoot/ConsumerWorkflows.ps1"
 . "$PSScriptRoot/CompanionVerification.ps1"
-if ($ProjectAssetsPath -and -not $DependencyLockPath) { throw 'Supply the application lock with restore evidence.' }
+if (($ProjectAssetsPath -or $DependencyLockSha256) -and -not $DependencyLockPath) { throw 'Supply the application lock with restore evidence.' }
 $toolkit=[IO.Path]::GetFullPath("$PSScriptRoot/../..")
 $SourceRoot=[IO.Path]::GetFullPath($SourceRoot)
 $OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
@@ -59,7 +60,8 @@ foreach ($tag in $tags) {
     } else {
         $qualified=Get-ClcQualifiedPublishInputs $c $SourceRoot $QualifiedPublishRoot $SdkVersion $ApplicationEntryPoint
         if ($DependencyLockPath) {
-            $qualified.lockHash=& "$PSScriptRoot/Get-ClcDependencyLockSha256.ps1" $SourceRoot $DependencyLockPath
+            Assert-DistName $DependencyLockPath
+            if ($DependencyLockSha256) { $qualified.lockHash=$DependencyLockSha256 }
             $qualified.lockPath=Join-Path $SourceRoot $DependencyLockPath
             $qualified.assets=if ($ProjectAssetsPath) { [IO.Path]::GetFullPath($ProjectAssetsPath,$SourceRoot) }
                 else { Join-Path (Split-Path $qualified.lockPath) 'obj/project.assets.json' }
@@ -73,6 +75,7 @@ foreach ($tag in $tags) {
         }
     }
     $restore=Read-ClcApplicationRestore $qualified $DotnetPath
+    if ($restore) { $qualified.lockHash=$restore.lockHash }
     $null=New-ClcQualifiedArchive $c $source $qualified $directory 1 1
     $producer=@{workflowPath=$c.producer.workflowPath;buildJob=$c.producer.job;runId=1;runAttempt=1}
     $archive=Join-Path $directory 'qualified/release.zip'

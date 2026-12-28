@@ -37,8 +37,9 @@ function Read-ClcApplicationRestore($Qualified,$DotnetPath) {
     $sdk=Import-ClcNuGetProjectModel $DotnetPath $Qualified.sdkVersion
     $bytes=[IO.File]::ReadAllBytes($Qualified.assets)
     $stream=[IO.MemoryStream]::new($bytes,$false)
-    try { $spec=[NuGet.ProjectModel.LockFileFormat]::new().Read($stream,$Qualified.assets).PackageSpec }
+    try { $model=[NuGet.ProjectModel.LockFileFormat]::new().Read($stream,$Qualified.assets) }
     finally { $stream.Dispose() }
+    $spec=$model.PackageSpec
     if (-not $spec -or -not [IO.Path]::IsPathFullyQualified($spec.FilePath)) {
         throw 'Missing application project path in project.assets.json. Restore the selected application again.'
     }
@@ -46,11 +47,29 @@ function Read-ClcApplicationRestore($Qualified,$DotnetPath) {
     if (-not [string]::Equals([IO.Path]::GetFullPath($selected),[IO.Path]::GetFullPath($Qualified.lockPath),[StringComparison]::OrdinalIgnoreCase)) {
         throw "The selected application lock is '$([IO.Path]::GetFileName($selected))'. Supply -DependencyLockPath and -ProjectAssetsPath from the same restore."
     }
-    return @{
-        sdk=$sdk
-        assets=[Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable
-        locks=Get-Content -LiteralPath $Qualified.lockPath -Raw | ConvertFrom-Json -AsHashtable
+    # Hash and parse one snapshot, including any whitespace in the producer's lock.
+    $stream=Open-DistEvidenceFile $Qualified.lockPath
+    try {
+        $lockBytes=[byte[]]::new($stream.Length)
+        $stream.ReadExactly($lockBytes)
+    } finally { $stream.Dispose() }
+    $digest=Get-DistHash $lockBytes
+    if ($Qualified.ContainsKey('lockHash') -and $Qualified.lockHash -cne $digest) {
+        throw 'Application lock SHA-256 changed during qualification. Repeat the locked restore, publish and qualification.'
     }
+    $text=[Text.UTF8Encoding]::new($false,$true).GetString($lockBytes).TrimStart([char]0xFEFF)
+    $assets=[Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable
+    $framework=Get-ClcApplicationFramework $assets ($text | ConvertFrom-Json -AsHashtable)
+
+    # Let the producer SDK project the saved restore into NuGet's lock model.
+    # Model equality checks requests, resolved versions and content hashes.
+    $null=[Reflection.Assembly]::LoadFrom((Join-Path $sdk 'NuGet.Commands.dll'))
+    $expected=[NuGet.Commands.PackagesLockFileBuilder]::new().CreateNuGetLockFile($model)
+    $actual=[NuGet.ProjectModel.PackagesLockFileFormat]::Parse($text,$Qualified.lockPath)
+    if (-not $expected.Equals($actual)) {
+        throw 'Application lock dependencies differ from project.assets.json. Supply the lock and assets from the same locked release restore and repeat qualification.'
+    }
+    return @{sdk=$sdk;assets=$assets;framework=$framework;lockHash=$digest}
 }
 
 function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Restore) {
@@ -68,7 +87,7 @@ function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Restor
         }
         $assets=$Restore.assets
         $id='Clc.Deployment.AspNetCore'
-        $framework=Get-ClcApplicationFramework $assets $Restore.locks
+        $framework=$Restore.framework
         $package=$framework.dependencies[$id]
         $request=$framework['requests']?[$id]
         $dll=$zip.GetEntry("application/$id.dll")
