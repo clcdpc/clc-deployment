@@ -312,3 +312,15 @@ function Send-ClcApplicationReleaseAsset {
         try { if (-not $response.IsSuccessStatusCode) { throw 'Asset upload refused.' } } finally { $response.Dispose() }
     } finally { $request.Dispose(); $client.Dispose() }
 }
+
+function Assert-ClcCommissioningOptions {
+    param($Target,$Operation,[bool] $AdoptExisting,$SiteName,$PoolName,$Bindings)
+    Assert-ClcEnum $Target @('DEV','Production')
+    Assert-ClcEnum $Operation @('Preview','Initialize','Validate')
+    if ($Operation -ceq 'Validate' -and ($AdoptExisting -or $SiteName -or $PoolName -or $Bindings)) {
+        Stop-ClcError Clc.InvalidContract 'Validate uses the recorded host. Clear adoption and all overrides.'
+    }
+    if ($AdoptExisting -and $Bindings) {
+        Stop-ClcError Clc.InvalidContract 'Adoption preserves HTTPS bindings. Clear the binding override.'
+    }
+}

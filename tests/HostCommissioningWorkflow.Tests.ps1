@@ -54,6 +54,12 @@ Describe 'Commissioning workflow output' {
                 applicationId=$ApplicationId;targetId=$TargetId;site=$fixture.location;applicationPool='Reports.Pool'
                 findings=@();administratorActions=@($fixture.action);rawPassword=$passwordSentinel;rawConfiguration=$configSentinel
             }
+            if ($AdoptExisting -and -not $fixture.status) {
+                $result.status=if ($Operation -ceq 'Preview') { 'Preview' } else { 'Adopted' }
+                $result.planned=@('host.json','state.json')
+                $result.created=$result.planned
+                return [pscustomobject]$result
+            }
             switch ($fixture.status) {
                 'AlreadyInitialized' {
                     $result.status='AlreadyInitialized'
@@ -178,6 +184,36 @@ Describe 'Commissioning workflow output' {
             $Operation -ceq 'Initialize' -and $TargetId -ceq 'example-production' -and $ApplicationPoolName -ceq 'ProdPool' -and
                 -not $SiteName -and (($HttpsBindings | ForEach-Object { $_.hostname }) -join ',') -ceq ($ExpectedHostnames -join ',')
         }
+    }
+
+    It 'uses only the existing identity during adoption <Op>' -ForEach @(@{Op='Preview'},@{Op='Initialize'}) {
+        $configuration=Get-Content -Raw -LiteralPath $configurationPath | ConvertFrom-Json -AsHashtable
+        $configuration.commissioning=@{poolShutdownSeconds=90;ancmShutdownSeconds=60;lockAncmShutdown=$true}
+        Write-TestJson $configurationPath $configuration
+        $env:CLC_HTTPS_BINDINGS='do not parse this for adoption'
+        $result=Invoke-TestHostCommissioning $Op -Overrides @{AdoptExisting=$true;SiteName='Reports Site';ApplicationPoolName='Reports.Pool'}
+        $result.failure | Should -BeNullOrEmpty
+        $result.summary | Should -Match 'Reports Site.*Reports.Pool'
+        $result.summary | Should -Match 'host.json'
+        if ($Op -eq 'Initialize') { $result.summary | Should -Match 'Adopted' }
+        Should -Invoke Initialize-ClcDeploymentHost -Times 1 -Exactly -ParameterFilter {
+            $AdoptExisting -and $SiteName -ceq 'Reports Site' -and $ApplicationPoolName -ceq 'Reports.Pool' -and
+            -not $HttpsBindings -and -not $LockAncmShutdown -and -not $AncmShutdownSeconds -and -not $PoolShutdownSeconds
+        }
+    }
+
+    It 'refuses incompatible overrides before <Op>' -ForEach @(
+        @{Op='Initialize';Options=@{AdoptExisting=$true;HttpsBindingsOverride='[]'}}
+        @{Op='Validate';Options=@{AdoptExisting=$true}}
+        @{Op='Validate';Options=@{SiteName='Other'}}
+        @{Op='Validate';Options=@{ApplicationPoolName='Other'}}
+        @{Op='Validate';Options=@{HttpsBindingsOverride='[]'}}
+    ) {
+        $result=Invoke-TestHostCommissioning $Op -Overrides $Options
+        $result.failure | Should -Match 'Host operation did not complete'
+        $result.summary | Should -Match 'Clc.InvalidContract'
+        Should -Invoke Initialize-ClcDeploymentHost -Times 0 -Exactly
+        Should -Invoke Test-ClcDeploymentHost -Times 0 -Exactly
     }
 
     It 'reports preservation of matching existing settings' {

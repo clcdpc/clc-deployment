@@ -9,28 +9,33 @@ BeforeAll {
     $script:workflowHeader=$script:workflow.Substring(0,$script:workflow.IndexOf('jobs:',[StringComparison]::Ordinal))
     $script:foundation=[regex]::Match($script:workflow,'(?ms)^  foundation:\r?\n(?<body>.*?)(?=^  publish:|\z)').Groups['body'].Value
     $script:publish=[regex]::Match($script:workflow,'(?ms)^  publish:\r?\n(?<body>.*)\z').Groups['body'].Value
-    $script:commissioning=Normalize-WorkflowLineEndings ([IO.File]::ReadAllText((Join-Path $script:RepositoryRoot 'docs/examples/shared-host-commissioning.yml')))
+    $script:caller=Normalize-WorkflowLineEndings (Get-Content "$script:RepositoryRoot/docs/examples/shared-host-commissioning.yml" -Raw)
+    $script:commissioning=Normalize-WorkflowLineEndings ([IO.File]::ReadAllText((Join-Path $script:RepositoryRoot '.github/workflows/application-initialize.yml')))
     $script:admitJob=[regex]::Match($script:commissioning,'(?ms)^  admit:\n(.*?)(?=^  host:)').Groups[1].Value
     $script:hostJob=[regex]::Match($script:commissioning,'(?ms)^  host:\n(.*)\z').Groups[1].Value
 }
 
 Describe 'Commissioning workflow admission and routing' {
     BeforeAll {
-        $body=[regex]::Match($admitJob,'(?m)^        run: \|\n((?:          [^\n]*\n)+)')
-        $body.Success | Should -BeTrue
-        $admitScript=Join-Path $TestDrive 'admit.sh'
-        [IO.File]::WriteAllText($admitScript,($body.Groups[1].Value -creplace '(?m)^ {10}',''))
-        $gitShell=Get-DistGit $script:RepositoryRoot @('var','GIT_SHELL_PATH')
-        $bash=Join-Path (Split-Path -Parent $gitShell) 'bash.exe'
+        . "$script:RepositoryRoot/tools/release/Workflow.Common.ps1"
+        $config=Get-Content "$script:RepositoryRoot/docs/examples/shared-release.json" -Raw
     }
 
     It 'checks broader variable presence on the hosted dispatch job' {
-        $commissioning | Should -Match '(?m)^on:\n  workflow_dispatch:$'
-        $commissioning | Should -Not -Match '(?m)^  (push|pull_request|pull_request_target|workflow_call|workflow_run|schedule):'
-        $commissioning | Should -Match '(?m)^permissions: \{\}$'
-        $admitJob | Should -Match '(?m)^    runs-on: ubuntu-latest$'
-        $admitJob | Should -Not -Match '(?m)^    (environment|permissions):'
-        $admitJob | Should -Match '(?m)^        shell: bash$'
+        $caller | Should -Match '(?m)^on:\n  workflow_dispatch:$'
+        $caller | Should -Not -Match '(?m)^  (push|pull_request|pull_request_target|workflow_call|workflow_run|schedule):'
+        foreach ($file in $caller,$commissioning) {
+            $file | Should -Match '(?m)^permissions:\n  contents: read$'
+            $file | Should -Not -Match 'id-token:|secrets|RuntimeCredential|CLC_RUNTIME_PASSWORD'
+        }
+        $caller | Should -Match 'application-initialize\.yml@[a-f0-9]{40}'
+        $caller | Should -Not -Match 'run:|runs-on:'
+        $commissioning | Should -Match '(?m)^on:\n  workflow_call:$'
+        $admitJob | Should -Match '(?m)^    runs-on: windows-2022$'
+        $admitJob | Should -Not -Match '(?m)^    environment:'
+        $admitJob | Should -Match 'Get-ClcCommissioningTarget'
+        $admitJob | Should -Match 'job\.workflow_ref'
+        $admitJob | Should -Match 'job\.workflow_sha'
         $admitJob | Should -Match ('(?m)^          '+[regex]::Escape('BROAD_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT != '''' }}')+'$')
         $admitJob | Should -Match ('(?m)^          '+[regex]::Escape('BROAD_HTTPS_BINDINGS: ${{ vars.CLC_HTTPS_BINDINGS != '''' }}')+'$')
         [regex]::Matches($admitJob,'\bvars\b').Count | Should -Be 2
@@ -40,16 +45,22 @@ Describe 'Commissioning workflow admission and routing' {
         $hostJob | Should -Match '(?m)^    needs: admit$'
         $hostJob | Should -Match '(?m)^    environment:\n      name: \$\{\{ needs\.admit\.outputs\.target-id \}\}\n      deployment: false$'
         $hostJob | Should -Match '(?m)^    runs-on: \[self-hosted, Windows, X64, "\$\{\{ needs\.admit\.outputs\.target-id \}\}"\]$'
-        $hostJob | Should -Match '(?m)^    permissions:\n      contents: read$'
         $hostJob | Should -Match '(?m)^          CLC_TARGET_ID: \$\{\{ needs\.admit\.outputs\.target-id \}\}$'
         $hostJob | Should -Match '(?m)^          CLC_RUNTIME_ACCOUNT: \$\{\{ vars\.CLC_RUNTIME_ACCOUNT \}\}$'
         $hostJob | Should -Match '(?m)^          CLC_HTTPS_BINDINGS: \$\{\{ vars\.CLC_HTTPS_BINDINGS \}\}$'
         $hostJob | Should -Match '(?m)^          CLC_HTTPS_OVERRIDE: \$\{\{ inputs\.https-bindings \}\}$'
-        $hostJob | Should -Match '(?m)^          ref: \$\{\{ github\.sha \}\}\n          path: consumer\n          persist-credentials: false$'
-        $hostJob | Should -Match '(?m)^          repository: clcdpc/clc-deployment\n          ref: [0-9a-f]{40}\n          path: machinery\n          persist-credentials: false$'
+        $hostJob | Should -Not -Match 'path: consumer|Initialize-ClcDeploymentHost'
+        $hostJob | Should -Match 'Invoke-ClcHostCommissioning\.ps1 .*?-AdoptExisting'
+        $hostJob | Should -Match 'Read-ClcConfigurationAtRevision'
+        $commissioning | Should -Match 'repository: clcdpc/clc-deployment\n          ref: \$\{\{ job.workflow_sha \}\}\n          persist-credentials: false'
     }
 
-    It 'runs the admission shell for <Case>' -ForEach @(
+    It 'executes dispatch admission for <Case>' -ForEach @(
+        @{Case='mutable toolkit'; Overrides=@{SHARED_REF='clcdpc/clc-deployment/.github/workflows/application-initialize.yml@master'}}
+        @{Case='other toolkit'; Overrides=@{SHARED_SHA=('c'*40);SHARED_REF=('clcdpc/clc-deployment/.github/workflows/application-initialize.yml@'+('c'*40))}}
+        @{Case='adopt'; Overrides=@{ADOPT='true'}; Route='example-dev'}
+        @{Case='adopt and validate'; Overrides=@{ADOPT='true';OPERATION='Validate'}}
+        @{Case='adopt and bind'; Overrides=@{ADOPT='true';CLC_HTTPS_OVERRIDE='[]'}}
         foreach ($target in 'DEV','Production') {
             foreach ($operation in 'Preview','Initialize','Validate') {
                 @{Case="$target $operation"; Overrides=@{TARGET=$target; OPERATION=$operation}; Route='example-'+$target.ToLowerInvariant()}
@@ -77,38 +88,26 @@ Describe 'Commissioning workflow admission and routing' {
             Overrides=@{CLC_HTTPS_OVERRIDE='[]'}; Rejected='CLC_HTTPS_BINDINGS'}
     ) {
         param([hashtable] $Overrides=@{}, [hashtable] $Variables=@{}, [string] $Route, [string] $Rejected)
-        $routeOutput=Join-Path $TestDrive 'admitted-target.txt'
-        [IO.File]::WriteAllText($routeOutput,'')
         $inputs=@{
-            APPLICATION_ID='example'; CONSUMER_REPOSITORY='example-org/example'; GITHUB_REPOSITORY='example-org/example'
+            SHARED_SHA='a'*40; SHARED_REF='clcdpc/clc-deployment/.github/workflows/application-initialize.yml@'+('a'*40); ADOPT='false'; GITHUB_REPOSITORY='example-org/example'
             GITHUB_EVENT_NAME='workflow_dispatch'; GITHUB_REF='refs/heads/master'; REF_PROTECTED='true'
             GITHUB_WORKFLOW_REF='example-org/example/.github/workflows/initialize-deployment.yml@refs/heads/master'
-            GITHUB_WORKFLOW_SHA=('a'*40); GITHUB_SHA=('a'*40); TARGET='DEV'; OPERATION='Preview'; GITHUB_OUTPUT=$routeOutput
+            GITHUB_WORKFLOW_SHA=('a'*40); GITHUB_SHA=('a'*40); TARGET='DEV'; OPERATION='Preview'
             BROAD_RUNTIME_ACCOUNT=([string]$Variables['CLC_RUNTIME_ACCOUNT'] -cne '').ToString().ToLowerInvariant()
             BROAD_HTTPS_BINDINGS=([string]$Variables['CLC_HTTPS_BINDINGS'] -cne '').ToString().ToLowerInvariant()
         }
-        $start=[Diagnostics.ProcessStartInfo]::new($bash)
-        $start.CreateNoWindow=$true
-        $start.RedirectStandardOutput=$true
-        $start.RedirectStandardError=$true
-        $null=$start.Environment.Remove('BASH_ENV')
-        foreach ($entry in $inputs.GetEnumerator()) { $start.Environment[$entry.Key]=$entry.Value }
-        foreach ($entry in $Overrides.GetEnumerator()) { $start.Environment[$entry.Key]=$entry.Value }
-        foreach ($arg in @('--noprofile','--norc','-e','-o','pipefail',$admitScript)) { $start.ArgumentList.Add($arg) }
-        $process=[Diagnostics.Process]::Start($start)
-        try {
-            $stdout=$process.StandardOutput.ReadToEndAsync()
-            $stderr=$process.StandardError.ReadToEndAsync()
-            if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw 'Commissioning admission fixture timed out.' }
-            $diagnostic=$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult()
-            $expectedExit=if ($Route) { 0 } else { 1 }
-            $expectedOutput=if ($Route) { "target-id=$Route" } else { '' }
-            $process.ExitCode | Should -Be $expectedExit -Because $diagnostic
-            [IO.File]::ReadAllText($routeOutput).TrimEnd("`r","`n") | Should -BeExactly $expectedOutput
-            if ($Rejected) {
-                $diagnostic.TrimEnd("`r","`n") | Should -BeExactly "::error::Remove repository and organization definitions for $Rejected. Configure those variables exclusively in the ordinary target environment."
-            }
-        } finally { $process.Dispose() }
+        foreach ($entry in $Overrides.GetEnumerator()) { $inputs[$entry.Key]=$entry.Value }
+        $api={
+            param($method,$path)
+            if ($method -cne 'GET' -or $path -cne ('/repos/example-org/example/contents/.clc/release.json?ref='+('a'*40))) { throw 'Wrong revision' }
+            @{type='file';encoding='base64';sha='f'*40;size=$config.Length;content=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($config))}
+        }
+        if ($Route) {
+            Get-ClcCommissioningTarget $inputs $TestDrive $api | Should -BeExactly $Route
+        } else {
+            $message=if ($Rejected) { "*$Rejected*" } else { '*' }
+            { Get-ClcCommissioningTarget $inputs $TestDrive $api } | Should -Throw -ExpectedMessage $message
+        }
     }
 }
 
@@ -124,7 +123,7 @@ Describe 'Shared release workflow permissions and artifact identity' {
     }
 
     It 'queues commissioning and tagged deployment in the same serialized target group' {
-        $paths=@('.github/workflows/application-release.yml','docs/examples/shared-host-commissioning.yml')
+        $paths=@('.github/workflows/application-release.yml','.github/workflows/application-initialize.yml')
         $sources=@('route','admit')
         for ($index=0; $index -lt $paths.Count; $index++) {
             $group='clc-application-${{ github.repository }}-${{ needs.'+$sources[$index]+'.outputs.target-id }}'

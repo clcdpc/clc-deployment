@@ -26,9 +26,11 @@ if ($result.Result -cne 'Passed' -or $result.FailedCount -or $result.SkippedCoun
 # Actionlint also parses YAML, including reusable input/output types and example syntax.
 # shortcut: actionlint 1.7.12 rejects GitHub's concurrency.queue key, remove this exception once the pinned version supports it.
 $queueDiagnostic='^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
+# GitHub.com job identity fields postdate actionlint 1.7.12. Check their wiring in ReleaseWorkflow.Tests.
+$jobIdentityDiagnostic='^property "workflow_(sha|ref)" is not defined in object type \{check_run_id: number; container: .*; status: string\}$'
 Push-Location $root
 try {
-    & $ActionlintPath -shellcheck= -pyflakes= -ignore $queueDiagnostic
+    & $ActionlintPath -shellcheck= -pyflakes= -ignore $queueDiagnostic -ignore $jobIdentityDiagnostic
     if ($LASTEXITCODE -ne 0) { throw 'Workflow YAML/actionlint validation failed.' }
     & $ActionlintPath -shellcheck= -pyflakes= -ignore $queueDiagnostic docs/examples/check-github-setup.yml docs/examples/shared-conventional-build.yml docs/examples/shared-prequalified-build.yml docs/examples/shared-application-deploy.yml docs/examples/shared-host-commissioning.yml
     if ($LASTEXITCODE -ne 0) { throw 'Consumer example YAML/actionlint validation failed.' }
