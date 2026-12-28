@@ -2,7 +2,8 @@ param([Parameter(Mandatory)][string] $DotnetPath, [Parameter(Mandatory)][string]
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path $PSScriptRoot -Parent
-if ((& $DotnetPath --version) -cne '10.0.403') { throw 'Expected the pinned SDK.' }
+. "$repository/tools/Sdk.Common.ps1"
+Assert-ClcSdkVersion (& $DotnetPath --version)
 if (Test-Path -LiteralPath $Work) { throw 'Select a new qualification directory.' }
 $env:CLC_PINNED_DOTNET = $DotnetPath
 $env:GH_TOKEN = 'fixture-token'
@@ -92,7 +93,7 @@ try {
     if ($defaultHash -ceq $selectedHash) { throw 'The custom and default lock fixtures must have different bytes.' }
     Invoke-FixturePackage 'selected-locks'
     Assert-FixtureLock 'selected-locks' $selectedHash
-    $qualified = @{QualifiedPublishRoot=(Join-Path $Work 'selected-locks/publish'); SdkVersion='10.0.403'}
+    $qualified = @{QualifiedPublishRoot=(Join-Path $Work 'selected-locks/publish'); SdkVersion=(Get-ClcSdkPin).version}
     Invoke-FixturePackage 'prequalified-custom' ($qualified + @{DependencyLockSha256=$selectedHash})
     Assert-FixtureLock 'prequalified-custom' $selectedHash
     [IO.File]::Delete($props)
