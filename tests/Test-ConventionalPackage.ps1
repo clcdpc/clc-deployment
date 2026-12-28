@@ -201,9 +201,13 @@ try {
         $libraryHash = (Get-FileHash -LiteralPath $libraryLock).Hash.ToLowerInvariant()
         [IO.File]::WriteAllText((Join-Path $app 'release.lock.json'), [IO.File]::ReadAllText($applicationLock) + [Environment]::NewLine)
         & ([scriptblock]::Create($step.Groups[1].Value))
-        if ((Get-Content -LiteralPath $env:GITHUB_OUTPUT) -cne "lock_sha256=$applicationHash" -or
+        $outputs=@(Get-Content -LiteralPath $env:GITHUB_OUTPUT)
+        $assets=Join-Path $app 'obj/project.assets.json'
+        if ($outputs.Count -ne 3 -or $outputs -cnotcontains "lock_sha256=$applicationHash" -or
+            $outputs -cnotcontains 'lock=src/Example/qualified.lock.json' -or
+            $outputs -cnotcontains "assets=$assets" -or -not [IO.File]::Exists($assets) -or
             $applicationHash -ceq $libraryHash -or (Get-FileHash -LiteralPath $libraryLock).Hash.ToLowerInvariant() -cne $libraryHash) {
-            throw 'The example must record the selected application lock and preserve the referenced project lock.'
+            throw 'The example must record the selected application lock, digest and assets and preserve the referenced project lock.'
         }
         Write-Host 'Prequalified example restored the application and its referenced project with distinct locks.'
     } finally { Pop-Location }
