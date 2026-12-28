@@ -64,6 +64,34 @@ foreach ($case in @(
         if ($LASTEXITCODE -or $output -cnotcontains "target=$($case.target)") { throw "Wrong compiled target. $output" }
     } elseif ($LASTEXITCODE -eq 0 -or ($output -join ' ') -notmatch 'artifact-only') { throw 'Artifact-only app selected a target.' }
 }
+# With strict binding off, qualified inputs must still activate automatic validation.
+$unbound=$props+'-p:ClcBindReleaseTarget=false'
+Publish-Fixture $unbound
+$ordinary=Get-ClcEmbeddedMetadata $entry
+Assert-ClcCompiledApplicationIdentity $ordinary webhook $identity.releaseId $commit
+if ($ordinary.Count -ne 4) { throw 'Unbound release acquired a target.' }
+Publish-Fixture ($unbound+'-p:ClcApplicationId=') -Invalid
+$source=Join-Path $Work 'App/Manual.cs'
+foreach ($attribute in @(
+    '[assembly: System.Reflection.AssemblyMetadata("Clc.ApplicationId", "other")]'
+    'using M = System.Reflection.AssemblyMetadataAttribute; [assembly: M("Clc.ApplicationId", "webhook")]'
+    '[assembly: System.Reflection.AssemblyMetadata("Clc.TargetId", "webhook-production")]'
+)) {
+    [IO.File]::WriteAllText($source,$attribute)
+    Publish-Fixture $unbound -Invalid
+}
+[IO.File]::WriteAllText($source,'[assembly: System.Reflection.AssemblyMetadata("Consumer.Feature", "enabled")]')
+Publish-Fixture $unbound
+$automatic=[IO.File]::ReadAllText($project)
+[IO.File]::WriteAllText($project,$automatic.Replace('<ItemGroup>', @'
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>Clc.IdentityKind</_Parameter1>
+      <_Parameter2>Synthetic</_Parameter2>
+    </AssemblyAttribute>
+'@))
+Publish-Fixture $unbound -Invalid
+[IO.File]::WriteAllText($project,$automatic)
 foreach ($bad in @('-p:ClcApplicationId=other','-p:ClcExpectedApplicationId=other','-p:ClcIdentityKind=release',
     '-p:ClcReleaseTag=v2.0.0-rc.9999','-p:ClcReleaseId=v1-0-0','-p:ClcTargetId=webhook-dev',
     '-p:ClcReleaseTag=','-p:ClcSourceCommit=invalid',('-p:ClcSourceCommit='+('0'*40)))) {

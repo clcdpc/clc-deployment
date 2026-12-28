@@ -44,7 +44,7 @@ The package supplies SDK assembly metadata through direct NuGet build assets. Se
 | Clc.ReleaseId | Canonical ClcReleaseId from the tag, e.g. v1-2-3-dev-1 |
 | Clc.SourceCommit | ClcSourceCommit, the full lowercase nonzero Git SHA |
 
-The conventional producer supplies these properties to restore, build, test and publish. The package checks identity on compilation and uses the SDK assembly info cache for incremental builds. Keep the same properties throughout a custom build.
+The conventional producer supplies these properties to restore, build, test and publish. The package checks identity on compilation and uses the SDK assembly info cache for incremental builds. Keep the same properties throughout a custom build. A qualified automatic build rejects a missing application ID, including an empty global override. During compilation the package checks assembly attributes from C# source, generated source and MSBuild `AssemblyAttribute` items. Diagnostic `CLC001` identifies a duplicate deployment field or a manually added binding. Keep compiler analysis enabled for automatic builds.
 
 ### Optional strict binding
 
@@ -54,7 +54,7 @@ The compiled `Clc.ReleaseTag` and `Clc.TargetId` must agree with the release ID 
 
 ### Existing manual metadata
 
-Existing beta.20 pins keep their behavior. To upgrade while retaining manual attributes, set `<ClcGenerateAssemblyMetadata>false</ClcGenerateAssemblyMetadata>`, keep the four fields and the lower-level APIs, and refresh the locks. Preserve the compiled tag and target together if already used. Alternatively remove the manual attributes and their synthetic defaults in the same change that enables automatic metadata. Avoid defining the same keys in source code. The existing `ReadFromAssembly`, explicit identity/environment/gate middleware overload and validator callback remain available.
+Existing beta.20 pins keep their behavior. To upgrade while retaining manual attributes, set `<ClcGenerateAssemblyMetadata>false</ClcGenerateAssemblyMetadata>`, keep the four fields and the lower-level APIs, and refresh the locks. Preserve the compiled tag and target together if already used. Alternatively remove the manual attributes and their synthetic defaults in the same change that enables automatic metadata. Defining a deployment field twice fails the automatic build even when both values agree. The existing `ReadFromAssembly`, explicit identity/environment/gate middleware overload and validator callback remain available.
 
 ## Optional read-only validator
 

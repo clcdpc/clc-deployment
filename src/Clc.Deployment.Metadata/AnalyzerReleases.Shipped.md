@@ -1,0 +1,1 @@
+; Shipped deployment metadata diagnostics

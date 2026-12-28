@@ -6,11 +6,18 @@
     </Task>
   </UsingTask>
 
+  <ItemGroup>
+    <CompilerVisibleProperty Include="ClcBindReleaseTarget" />
+    <CompilerVisibleProperty Include="ClcIdentityKind" />
+  </ItemGroup>
+
   <!-- Only direct web project references opt in. Manual emitters can explicitly opt out. -->
   <Target Name="GenerateClcDeploymentMetadata" BeforeTargets="GetAssemblyAttributes;CoreCompile"
           Condition="'$(UsingMicrosoftNETSdkWeb)' == 'true' and '$(IsTestProject)' != 'true'
                      and '$(ClcGenerateAssemblyMetadata)' != 'false'
-                     and ('$(ClcApplicationId)' != '' or '$(ClcBindReleaseTarget)' == 'true' or '$(ClcGenerateAssemblyMetadata)' == 'true')">
+                     and ('$(ClcApplicationId)' != '' or '$(ClcBindReleaseTarget)' == 'true' or '$(ClcGenerateAssemblyMetadata)' == 'true'
+                          or '$(ClcIdentityKind)' != '' or '$(ClcExpectedApplicationId)' != '' or '$(ClcReleaseId)' != ''
+                          or '$(ClcSourceCommit)' != '' or '$(ClcReleaseTag)' != '' or '$(ClcTargetId)' != '')">
     <Error Condition="'$(_ClcIncomingApplicationId)' != ''" Text="CLC application ID must be declared in the application project. Use ClcExpectedApplicationId for the release check." />
     <Error Condition="'$(GenerateAssemblyInfo)' != 'true' or '$(GenerateAssemblyMetadataAttributes)' != 'true'"
            Text="CLC automatic metadata requires SDK assembly info generation." />
@@ -27,6 +34,8 @@
                          Kind="$(ClcIdentityKind)" Commit="$(ClcSourceCommit)" ReleaseId="$(ClcReleaseId)"
                          Strict="$(ClcBindReleaseTarget)" Tag="$(ClcReleaseTag)" TargetId="$(ClcTargetId)" />
     <ItemGroup>
+      <!-- Inspect the compiler's declarations before identical attributes are coalesced. -->
+      <Analyzer Include="$(MSBuildThisFileDirectory)Clc.Deployment.Metadata.dll" />
       <AssemblyMetadata Include="Clc.ApplicationId" Value="$(ClcApplicationId)" />
       <AssemblyMetadata Include="Clc.IdentityKind" Value="$(ClcIdentityKind)" />
       <AssemblyMetadata Include="Clc.ReleaseId" Value="$(ClcReleaseId)" />
