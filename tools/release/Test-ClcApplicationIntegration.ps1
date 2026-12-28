@@ -72,10 +72,11 @@ foreach ($tag in $tags) {
             throw 'Keep operational configuration and persistent directories outside the publish root.'
         }
     }
+    $restore=Read-ClcApplicationRestore $qualified $DotnetPath
     $null=New-ClcQualifiedArchive $c $source $qualified $directory 1 1
     $producer=@{workflowPath=$c.producer.workflowPath;buildJob=$c.producer.job;runId=1;runAttempt=1}
     $archive=Join-Path $directory 'qualified/release.zip'
     $inspection=Get-ClcVerifiedPackage $c $source $producer $archive
-    Assert-ClcArchiveDependencies $archive $qualified $pin $DotnetPath
+    Assert-ClcArchiveDependencies $archive $qualified $pin $restore
     Write-Host "Verified $tag package SHA-256 $($inspection.archiveSha256). No publication or deployment."
 }

@@ -28,7 +28,32 @@ function Get-ClcApplicationFramework($Assets,$Locks) {
     return @{dependencies=$dependencies;requests=$project['dependencies'];target=$ridTarget}
 }
 
-function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$DotnetPath) {
+function Read-ClcApplicationRestore($Qualified,$DotnetPath) {
+    if (-not $Qualified.ContainsKey('lockPath')) { return }
+    if (-not [IO.File]::Exists($Qualified.assets)) {
+        throw 'Application restore evidence is missing. Supply the selected project.assets.json with -ProjectAssetsPath.'
+    }
+    # Resolve the lock from the actual restore, without evaluating the project again.
+    $sdk=Import-ClcNuGetProjectModel $DotnetPath $Qualified.sdkVersion
+    $bytes=[IO.File]::ReadAllBytes($Qualified.assets)
+    $stream=[IO.MemoryStream]::new($bytes,$false)
+    try { $spec=[NuGet.ProjectModel.LockFileFormat]::new().Read($stream,$Qualified.assets).PackageSpec }
+    finally { $stream.Dispose() }
+    if (-not $spec -or -not [IO.Path]::IsPathFullyQualified($spec.FilePath)) {
+        throw 'Missing application project path in project.assets.json. Restore the selected application again.'
+    }
+    $selected=[NuGet.ProjectModel.PackagesLockFileUtilities]::GetNuGetLockFilePath($spec)
+    if (-not [string]::Equals([IO.Path]::GetFullPath($selected),[IO.Path]::GetFullPath($Qualified.lockPath),[StringComparison]::OrdinalIgnoreCase)) {
+        throw "The selected application lock is '$([IO.Path]::GetFileName($selected))'. Supply -DependencyLockPath and -ProjectAssetsPath from the same restore."
+    }
+    return @{
+        sdk=$sdk
+        assets=[Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable
+        locks=Get-Content -LiteralPath $Qualified.lockPath -Raw | ConvertFrom-Json -AsHashtable
+    }
+}
+
+function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Restore) {
     $zip=[IO.Compression.ZipFile]::OpenRead($ArchivePath)
     try {
         $assembly=[IO.Path]::GetFileNameWithoutExtension($Qualified.entryPoint)
@@ -41,13 +66,9 @@ function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Dotnet
             Write-Host 'Companion checks NOT RUN. No application lock supplied to establish dependency consistency, DLL bytes or toolkit revision.'
             return
         }
-        if (-not [IO.File]::Exists($Qualified.assets)) {
-            throw 'Application restore evidence is missing. Supply the selected project.assets.json with -ProjectAssetsPath.'
-        }
-        $assets=Get-Content -LiteralPath $Qualified.assets -Raw | ConvertFrom-Json -AsHashtable
-        $locks=Get-Content -LiteralPath $Qualified.lockPath -Raw | ConvertFrom-Json -AsHashtable
+        $assets=$Restore.assets
         $id='Clc.Deployment.AspNetCore'
-        $framework=Get-ClcApplicationFramework $assets $locks
+        $framework=Get-ClcApplicationFramework $assets $Restore.locks
         $package=$framework.dependencies[$id]
         $request=$framework['requests']?[$id]
         $dll=$zip.GetEntry("application/$id.dll")
@@ -83,9 +104,7 @@ function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Dotnet
         Assert-ClcCompanionPackage $nupkg $version $Revision
 
         # Use NuGet's own content hash so repository-signed packages work too.
-        if (-not $DotnetPath) { $DotnetPath=(Get-Command dotnet -CommandType Application | Select-Object -First 1).Source }
-        $sdk=Join-Path (Split-Path $DotnetPath) "sdk/$($Qualified.sdkVersion)"
-        $null=[Reflection.Assembly]::LoadFrom((Join-Path $sdk 'NuGet.Packaging.dll'))
+        $null=[Reflection.Assembly]::LoadFrom((Join-Path $Restore.sdk 'NuGet.Packaging.dll'))
         $reader=[NuGet.Packaging.PackageArchiveReader]::new($nupkg)
         try {
             if ($reader.GetContentHash([Threading.CancellationToken]::None,$null) -cne $package.contentHash) {

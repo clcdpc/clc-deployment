@@ -1,3 +1,10 @@
+function Import-ClcNuGetProjectModel([string] $DotnetPath,[string] $SdkVersion) {
+    if (-not $DotnetPath) { $DotnetPath=(Get-Command dotnet -CommandType Application | Select-Object -First 1).Source }
+    $sdkDirectory=Join-Path (Split-Path $DotnetPath) "sdk/$SdkVersion"
+    $null=[Reflection.Assembly]::LoadFrom((Join-Path $sdkDirectory 'NuGet.ProjectModel.dll'))
+    return $sdkDirectory
+}
+
 function Get-ClcRestoreLockPath {
     param(
         [string] $DotnetPath,
@@ -7,8 +14,7 @@ function Get-ClcRestoreLockPath {
         [string[]] $RestoreProperties,
         [switch] $AllProjects
     )
-    $sdkDirectory=Join-Path (Split-Path $DotnetPath) "sdk/$SdkVersion"
-    $null=[Reflection.Assembly]::LoadFrom((Join-Path $sdkDirectory 'NuGet.ProjectModel.dll'))
+    $null=Import-ClcNuGetProjectModel $DotnetPath $SdkVersion
     & $DotnetPath msbuild $ProjectPath -nologo -t:GenerateRestoreGraphFile "-p:RestoreGraphOutputPath=$GraphPath" @RestoreProperties | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Cannot evaluate the restore graph for $ProjectPath." }
     $graph=[NuGet.ProjectModel.DependencyGraphSpec]::Load($GraphPath)

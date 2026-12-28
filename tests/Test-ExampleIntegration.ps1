@@ -104,8 +104,10 @@ $params.ProjectAssetsPath=Join-Path $consumer 'src/Example/obj/project.assets.js
 $evidence=@{entryPoint='Example.dll';lockPath=(Join-Path $consumer $params.DependencyLockPath)
     assets=$params.ProjectAssetsPath;sdkVersion=$params.SdkVersion}
 . "$toolkit/tools/release/CompanionVerification.ps1"
+. "$toolkit/tools/release/Restore.Common.ps1"
+$restore=Read-ClcApplicationRestore $evidence $DotnetPath
 try {
-    Assert-ClcArchiveDependencies (Join-Path $Work 'locked/v1.2.3-dev.1/qualified/release.zip') $evidence ('b'*40) $DotnetPath
+    Assert-ClcArchiveDependencies (Join-Path $Work 'locked/v1.2.3-dev.1/qualified/release.zip') $evidence ('b'*40) $restore
     throw 'Companion from another commit passed verification.'
 } catch { if ($_.Exception.Message -notlike '*reviewed toolkit revision*') { throw } }
 [IO.File]::WriteAllText((Join-Path $params.QualifiedPublishRoot 'application.json'),'{}')
@@ -142,5 +144,53 @@ try {
 } finally {
     [IO.File]::WriteAllText($evidence.assets,$assets)
     [IO.File]::WriteAllText($evidence.lockPath,$lock)
+}
+
+# The same exact companion appears in both locks. Only the ordinary graph includes Mock.
+$app=[IO.Directory]::CreateDirectory((Join-Path $consumer 'src/Selected')).FullName
+$mock=[IO.Directory]::CreateDirectory((Join-Path $consumer 'src/Mock')).FullName
+Copy-Item "$consumer/src/Library/Library.csproj" "$mock/Mock.csproj"
+Install-Example Program.cs src/Selected/Program.cs
+$project=Join-Path $app 'Example.csproj'
+[IO.File]::WriteAllText($project,[IO.File]::ReadAllText("$examples/Example.csproj").Replace('</Project>',@'
+  <ItemGroup Condition="'$(ClcIdentityKind)' != 'Release'">
+    <ProjectReference Include="../Mock/Mock.csproj" />
+  </ItemGroup>
+</Project>
+'@))
+$properties=@('-p:RuntimeIdentifier=win-x64','-p:SelfContained=false','-p:UseAppHost=false',
+    '-p:Configuration=Release','-p:BaseIntermediateOutputPath=obj/selected/')
+& $DotnetPath restore $project --use-lock-file @properties
+if ($LASTEXITCODE) { throw 'Cannot generate the ordinary application lock.' }
+$properties+=@('-p:ClcIdentityKind=Release','-p:ClcExpectedApplicationId=example','-p:ClcReleaseId=v1-2-3-dev-1',
+    "-p:ClcSourceCommit=$(git -C $consumer rev-parse HEAD)",'-p:ClcReleaseTag=v1.2.3-dev.1','-p:ClcTargetId=example-dev')
+& $DotnetPath restore $project --use-lock-file --force-evaluate -p:NuGetLockFilePath=release.lock.json @properties
+if ($LASTEXITCODE) { throw 'Cannot generate the release application lock.' }
+$ordinary=(Get-Content "$app/packages.lock.json" -Raw | ConvertFrom-Json).dependencies.'net10.0'
+$selected=(Get-Content "$app/release.lock.json" -Raw | ConvertFrom-Json).dependencies.'net10.0'
+if ($ordinary.mock.type -cne 'Project' -or $selected.PSObject.Properties['mock'] -or
+    $ordinary.'Clc.Deployment.AspNetCore'.contentHash -cne $selected.'Clc.Deployment.AspNetCore'.contentHash) {
+    throw 'Expected an ordinary-only mock and the same packed companion in both graphs.'
+}
+$params.ProjectAssetsPath='src/Selected/obj/selected/project.assets.json'
+foreach ($name in 'release.lock.json','packages.Example.lock.json') {
+    $selection=@()
+    if ($name -eq 'release.lock.json') { $selection+='-p:NuGetLockFilePath=release.lock.json' }
+    else { Copy-Item "$app/release.lock.json" "$app/$name" }
+    $digest=(Get-FileHash -LiteralPath "$app/$name").Hash.ToLowerInvariant()
+    & $DotnetPath restore $project --locked-mode --force @properties @selection
+    if ($LASTEXITCODE) { throw "Locked restore failed for $name." }
+    $params.QualifiedPublishRoot=Join-Path $Work "publish-$name"
+    & $DotnetPath publish $project --no-restore --output $params.QualifiedPublishRoot -p:RestoreLockedMode=true @properties @selection
+    if ($LASTEXITCODE) { throw "Release publish failed for $name." }
+    $params.DependencyLockPath='src/Selected/packages.lock.json'
+    Assert-RejectedExample "wrong-$name" "*selected application lock*'$name'*" $params
+    if (Test-Path "$Work/wrong-$name/$($params.Reference)/qualified/release.zip") { throw 'Contradictory evidence produced an archive.' }
+    $params.DependencyLockPath="src/Selected/$name"
+    & $verify @common @params -OutputDirectory (Join-Path $Work "selected-$name")
+    $zip=[IO.Compression.ZipFile]::OpenRead("$Work/selected-$name/$($params.Reference)/qualified/release.zip")
+    try { $manifest=Read-DistJson (Read-DistEntry $zip.GetEntry('manifest.json')) }
+    finally { $zip.Dispose() }
+    if ($manifest.build.dependencyLockSha256 -cne $digest) { throw "Manifest did not record the selected $name." }
 }
 Write-Host 'Documented workflows, locks, release routes and custom and Windows packages passed.'
