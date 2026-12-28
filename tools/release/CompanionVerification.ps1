@@ -7,6 +7,27 @@ function Assert-ClcCompanionPackage([string] $Path,[string] $Version,[string] $R
     }
 }
 
+function Get-ClcApplicationFramework($Assets,$Locks) {
+    # The application publish selects one framework. Lock keys use NuGet's
+    # normalized name, while project and RID targets use its evaluated alias.
+    $restore=$Assets['project']?['restore']
+    $aliases=@(${restore}?['originalTargetFrameworks'])
+    if ($aliases.Count -ne 1 -or -not $aliases[0]) {
+        throw 'Expected one evaluated application restore framework in project.assets.json.'
+    }
+    $alias=$aliases[0]
+    $spec=$restore['frameworks']?[$alias]
+    $project=$Assets.project['frameworks']?[$alias]
+    $ridTarget=$Assets['targets']?["$alias/win-x64"]
+    if (-not $spec -or -not $project -or -not $spec['framework'] -or $spec['targetAlias'] -cne $alias -or
+        $project['targetAlias'] -cne $alias -or $project['framework'] -cne $spec.framework -or $null -eq $ridTarget) {
+        throw 'Missing or contradictory application restore framework or win-x64 target. Restore the selected application again.'
+    }
+    $dependencies=$Locks['dependencies']?[$spec.framework]
+    if ($null -eq $dependencies) { throw "Missing application lock framework $($spec.framework). Regenerate the selected lock." }
+    return @{dependencies=$dependencies;requests=$project['dependencies'];target=$ridTarget}
+}
+
 function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$DotnetPath) {
     $zip=[IO.Compression.ZipFile]::OpenRead($ArchivePath)
     try {
@@ -26,11 +47,13 @@ function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Dotnet
         $assets=Get-Content -LiteralPath $Qualified.assets -Raw | ConvertFrom-Json -AsHashtable
         $locks=Get-Content -LiteralPath $Qualified.lockPath -Raw | ConvertFrom-Json -AsHashtable
         $id='Clc.Deployment.AspNetCore'
-        $package=$locks.dependencies['net10.0'][$id]
+        $framework=Get-ClcApplicationFramework $assets $locks
+        $package=$framework.dependencies[$id]
+        $request=$framework['requests']?[$id]
         $dll=$zip.GetEntry("application/$id.dll")
         $target=$deps.targets[$runtime]
         if (-not $package) {
-            if ($dll -or $deps.libraries.Keys -like "$id/*" -or $target.Keys -like "$id/*" -or $assets.libraries.Keys -like "$id/*") {
+            if ($dll -or $request -or $deps.libraries.Keys -like "$id/*" -or $target.Keys -like "$id/*" -or $framework.target.Keys -like "$id/*") {
                 throw 'Companion dependency missing from the application lock.'
             }
             Write-Host 'No companion dependency selected. Companion DLL and source checks NOT RUN.'
@@ -43,15 +66,16 @@ function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Dotnet
         $relative=$key.ToLowerInvariant()
         $library=$deps.libraries[$key]
         $restored=$assets.libraries[$key]
-        $selected=$assets.targets['net10.0/win-x64'][$key]
-        $request=$assets.project.frameworks['net10.0'].dependencies[$id]
+        $selected=$framework.target[$key]
+        $application=@($target.Values | Where-Object { $_['runtime']?[$Qualified.entryPoint] })
         if ($package.type -cne 'Direct' -or $package.requested -cne "[$version, $version]" -or
             -not $request -or $request.version -cne $package.requested -or
+            $application.Count -ne 1 -or $application[0]['dependencies']?[$id] -cne $version -or
             -not $restored -or $restored.type -cne 'package' -or $restored.path -cne $relative -or
-            $restored.sha512 -cne $package.contentHash -or -not $selected -or -not $selected.runtime[$asset] -or
+            $restored.sha512 -cne $package.contentHash -or -not $selected -or -not $selected['runtime']?[$asset] -or
             -not $library -or $library.type -cne 'package' -or $library.path -cne $relative -or
             $library.sha512 -cne "sha512-$($package.contentHash)" -or -not $target[$key] -or
-            -not $target[$key].runtime[$asset] -or -not $dll) {
+            -not $target[$key]['runtime']?[$asset] -or -not $dll) {
             throw 'Use an exact companion PackageReference and matching application lock, restore and publish dependencies.'
         }
         $cache=Join-Path $assets.project.restore.packagesPath $relative

@@ -109,9 +109,38 @@ try {
     throw 'Companion from another commit passed verification.'
 } catch { if ($_.Exception.Message -notlike '*reviewed toolkit revision*') { throw } }
 [IO.File]::WriteAllText((Join-Path $params.QualifiedPublishRoot 'application.json'),'{}')
-try { & $verify @common @params -OutputDirectory (Join-Path $Work 'leak') } catch {
-    if ($_.Exception.Message -notlike '*operational configuration*') { throw }
-    Write-Host 'Documented consumer workflows, locks, release routes and custom package passed.'
-    return
+Assert-RejectedExample 'leak' '*operational configuration*' $params
+
+# NuGet uses the project alias in the runtime graph and a normalized framework in the lock.
+Install-Example shared-conventional-build.yml .github/workflows/release.yml
+Install-Example shared-no-tests.json .clc/release.json
+[IO.File]::WriteAllText($project,[IO.File]::ReadAllText($project).Replace('net10.0','net10.0-windows'))
+& $DotnetPath restore $project --use-lock-file --force-evaluate --runtime win-x64 -p:Configuration=Release -p:SelfContained=false -p:ClcIdentityKind=Release
+if ($LASTEXITCODE) { throw 'Cannot generate the Windows application lock.' }
+& $verify @common -OutputDirectory (Join-Path $Work 'windows')
+Install-Example shared-prequalified-build.yml .github/workflows/release.yml
+Install-Example shared-prequalified.json .clc/release.json
+$params.QualifiedPublishRoot=Join-Path $Work 'windows/v1.2.3-dev.1/publish'
+& $verify @common @params -OutputDirectory (Join-Path $Work 'windows-custom')
+$params.ProjectAssetsPath=Join-Path $Work 'missing.assets.json'
+Assert-RejectedExample 'no-assets' '*restore evidence*' $params
+$params.ProjectAssetsPath=$evidence.assets
+$lock=[IO.File]::ReadAllText($evidence.lockPath)
+$assets=[IO.File]::ReadAllText($evidence.assets)
+try {
+    [IO.File]::WriteAllText($evidence.lockPath,$lock.Replace('net10.0-windows7.0','net10.0'))
+    Assert-RejectedExample 'no-framework' '*lock framework*' $params
+    [IO.File]::WriteAllText($evidence.lockPath,$lock)
+    $broken=$assets | ConvertFrom-Json -AsHashtable
+    $broken.project.frameworks['net10.0-windows'].framework='net10.0'
+    [IO.File]::WriteAllText($evidence.assets,($broken | ConvertTo-Json -Depth 64))
+    Assert-RejectedExample 'different-framework' '*restore framework*' $params
+    $broken=$assets | ConvertFrom-Json -AsHashtable
+    $broken.targets['net10.0-windows/win-x64'].Remove('Clc.Deployment.AspNetCore/0.1.0-beta.21')
+    [IO.File]::WriteAllText($evidence.assets,($broken | ConvertTo-Json -Depth 64))
+    Assert-RejectedExample 'no-runtime-companion' '*matching application lock*' $params
+} finally {
+    [IO.File]::WriteAllText($evidence.assets,$assets)
+    [IO.File]::WriteAllText($evidence.lockPath,$lock)
 }
-throw 'Operational configuration reached the package.'
+Write-Host 'Documented workflows, locks, release routes and custom and Windows packages passed.'

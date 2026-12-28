@@ -2,7 +2,7 @@
 
 ## Choose a producer
 
-Use the conventional build for a single framework-dependent .NET 10 web application on win-x64 with in-process IIS hosting. Include referenced projects as usual. Choose the custom path if you need specialized SQL, browser or accessibility qualification, a different pinned SDK, or a custom publish layout.
+Use the conventional build for a single framework-dependent .NET 10 web application on win-x64 with in-process IIS hosting. The [example project](examples/Example.csproj) can target `net10.0` or `net10.0-windows`. Include referenced projects as usual. Choose the custom path if you need specialized SQL, browser or accessibility qualification, a different pinned SDK, or a custom publish layout.
 
 1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. Use the matching exact version of the [companion](aspnetcore-integration.md). The beta.21 version is a candidate until published.
 2. Choose an application ID, independently of the repository name. For repository `clc-api`, ID `api` gives `%ProgramData%\clc-api`, `api-dev` and `api-production`. The same `clc-<application-id>` rule applies everywhere.
@@ -40,6 +40,8 @@ foreach ($project in $projects) {
 Review and commit all selected locks including those for referenced libraries. Use ordinary `packages.lock.json` where it works. If local builds rewrite the runtime graph, declare `<RuntimeIdentifiers>win-x64</RuntimeIdentifiers>` for those projects or select a separate `NuGetLockFilePath` conditioned on `ClcIdentityKind=Release`. Projects sharing a directory can use `packages.<ProjectName>.lock.json`. Generate ordinary locks separately where needed. Regenerate deliberately after dependency, SDK or project graph changes.
 
 Specify either `testProject` or `testProjects`. Each configured project must pass, including at least one passed test in its own TRX results. Omit both for no tests. The builder evaluates all graphs before restoring, requires locked restores and checks the selected lock hashes after publishing. The package records the application lock digest.
+
+Verification uses the single selected framework in the application's restore assets. For example, NuGet can record `net10.0-windows/win-x64` in the assets and `net10.0-windows7.0` in the lock. Keep the generated keys and use the assets from that same restore.
 
 ## Verify a consumer
 
