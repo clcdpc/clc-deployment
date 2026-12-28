@@ -52,7 +52,7 @@ function Get-ClcDeploymentRoute {
     param($Configuration,$Source)
     if ($Source.identity.channel -ceq 'ArtifactOnly') { return @{targetId=$null} }
     Assert-ClcEnum $Source.identity.channel @('DEV','Production')
-    $id=$Configuration.applicationId+'-'+$Source.identity.channel.ToLowerInvariant()
+    $id=[Clc.Deployment.Contracts.ReleaseTag]::TargetForChannel($Configuration.applicationId,$Source.identity.channel)
     Assert-ClcId $id
     $runtimeEnvironment=if ($Source.identity.channel -ceq 'DEV') {$Configuration.devRuntimeEnvironment} else {'Production'}
     return @{targetId=$id;environment=$id;runtimeEnvironment=$runtimeEnvironment;runnerLabels=@('self-hosted','Windows','X64',$id)}

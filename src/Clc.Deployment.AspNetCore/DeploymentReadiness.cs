@@ -1,3 +1,5 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Builder;
@@ -20,6 +22,24 @@ public sealed class DeploymentReadinessGate
 
 public static class DeploymentReadinessApplicationBuilderExtensions
 {
+    /// <summary>Call from the application startup assembly, or pass it explicitly from a helper.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static IServiceCollection AddClcDeployment(this IServiceCollection services, Assembly? applicationAssembly = null)
+    {
+        var identity = ClcApplicationIdentity.ReadApplication(applicationAssembly ?? Assembly.GetCallingAssembly());
+        return services.AddSingleton(identity).AddSingleton<DeploymentReadinessGate>();
+    }
+
+    public static IApplicationBuilder UseClcDeploymentReadiness(this IApplicationBuilder app)
+    {
+        var services = app.ApplicationServices;
+        return app.UseClcDeploymentReadiness(services.GetRequiredService<ClcApplicationIdentity>(),
+            services.GetRequiredService<IHostEnvironment>().EnvironmentName, services.GetRequiredService<DeploymentReadinessGate>());
+    }
+
+    public static void MarkClcDeploymentReady(this IApplicationBuilder app) =>
+        app.ApplicationServices.GetRequiredService<DeploymentReadinessGate>().MarkReady();
+
     private sealed record ReadinessResponse(
         [property: JsonPropertyName("readinessContractVersion")] int ReadinessContractVersion,
         [property: JsonPropertyName("status")] string Status,
@@ -48,6 +68,7 @@ public static class DeploymentReadinessApplicationBuilderExtensions
             var lifetime = context.RequestServices.GetRequiredService<IHostApplicationLifetime>();
             var ready = gate.IsReady && identity.IsRelease &&
                 runtimeEnvironment is "Production" or "Staging" &&
+                (identity.TargetId != identity.ApplicationId + "-production" || runtimeEnvironment == "Production") &&
                 lifetime.ApplicationStarted.IsCancellationRequested &&
                 !lifetime.ApplicationStopping.IsCancellationRequested;
             var response = new ReadinessResponse(2, ready ? "ready" : "unavailable", identity.ApplicationId,

@@ -41,6 +41,8 @@ try {
 if ($stable.packageSha256 -ceq $repeat.packageSha256 -or (Get-FileHash -LiteralPath $testedDll).Hash -ceq $firstHash) {
     throw 'Same-version qualification reused the first candidate.'
 }
+$candidate = & $verify @params -ReleaseVersion '0.1.0-beta.21'
+& "$PSScriptRoot/Test-ConsumerMetadata.ps1" -DotnetPath $DotnetPath -Feed $candidate.packageFeed -Version $candidate.packageVersion -Work (Join-Path $output 'webhook')
 $beta = & $verify @params -ReleaseVersion '2.0.0-beta.1'
 try {
     & $verify @params -ReleaseVersion $beta.packageVersion -PackagePath (Join-Path $beta.packageFeed $beta.package) -SourceCommit ('0' * 40)

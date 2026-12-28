@@ -1,0 +1,40 @@
+<Project>
+  <UsingTask TaskName="Clc.Deployment.Contracts.ValidateClcIdentity" TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <Task>
+      <Code Type="Class" Language="cs" Source="$(MSBuildThisFileDirectory)ReleaseTag.cs" />
+    </Task>
+  </UsingTask>
+
+  <!-- Only direct web project references opt in. Manual emitters can explicitly opt out. -->
+  <Target Name="GenerateClcDeploymentMetadata" BeforeTargets="GetAssemblyAttributes;CoreCompile"
+          Condition="'$(UsingMicrosoftNETSdkWeb)' == 'true' and '$(IsTestProject)' != 'true'
+                     and '$(ClcGenerateAssemblyMetadata)' != 'false'
+                     and ('$(ClcApplicationId)' != '' or '$(ClcBindReleaseTarget)' == 'true' or '$(ClcGenerateAssemblyMetadata)' == 'true')">
+    <Error Condition="'$(_ClcIncomingApplicationId)' != ''" Text="CLC application ID must be declared in the application project. Use ClcExpectedApplicationId for the release check." />
+    <Error Condition="'$(GenerateAssemblyInfo)' != 'true' or '$(GenerateAssemblyMetadataAttributes)' != 'true'"
+           Text="CLC automatic metadata requires SDK assembly info generation." />
+    <ItemGroup>
+      <_ClcExisting Include="@(AssemblyMetadata)" Condition="$([System.String]::Copy('%(AssemblyMetadata.Identity)').StartsWith('Clc.'))" />
+    </ItemGroup>
+    <Error Condition="'@(_ClcExisting)' != ''" Text="Duplicate CLC metadata. Remove manual attributes or set ClcGenerateAssemblyMetadata to false." />
+    <PropertyGroup>
+      <ClcIdentityKind Condition="'$(ClcIdentityKind)' == ''">Synthetic</ClcIdentityKind>
+      <ClcReleaseId Condition="'$(ClcIdentityKind)' == 'Synthetic' and '$(ClcReleaseId)' == ''">synthetic-local</ClcReleaseId>
+      <ClcSourceCommit Condition="'$(ClcIdentityKind)' == 'Synthetic' and '$(ClcSourceCommit)' == ''">0000000000000000000000000000000000000000</ClcSourceCommit>
+    </PropertyGroup>
+    <ValidateClcIdentity ApplicationId="$(ClcApplicationId)" Expected="$(ClcExpectedApplicationId)"
+                         Kind="$(ClcIdentityKind)" Commit="$(ClcSourceCommit)" ReleaseId="$(ClcReleaseId)"
+                         Strict="$(ClcBindReleaseTarget)" Tag="$(ClcReleaseTag)" TargetId="$(ClcTargetId)" />
+    <ItemGroup>
+      <AssemblyMetadata Include="Clc.ApplicationId" Value="$(ClcApplicationId)" />
+      <AssemblyMetadata Include="Clc.IdentityKind" Value="$(ClcIdentityKind)" />
+      <AssemblyMetadata Include="Clc.ReleaseId" Value="$(ClcReleaseId)" />
+      <AssemblyMetadata Include="Clc.SourceCommit" Value="$(ClcSourceCommit)" />
+    </ItemGroup>
+    <ItemGroup Condition="'$(ClcBindReleaseTarget)' == 'true' and '$(ClcIdentityKind)' == 'Release'">
+      <AssemblyMetadata Include="Clc.ReleaseTag" Value="$(ClcReleaseTag)" />
+      <AssemblyMetadata Include="Clc.TargetId" Value="$(ClcTargetId)" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -1,0 +1,6 @@
+<Project>
+  <!-- Imported before the project declares its own application identity. -->
+  <PropertyGroup>
+    <_ClcIncomingApplicationId>$(ClcApplicationId)</_ClcIncomingApplicationId>
+  </PropertyGroup>
+</Project>

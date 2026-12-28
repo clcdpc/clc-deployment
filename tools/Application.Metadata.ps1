@@ -37,7 +37,7 @@ namespace Clc.Release {
       var blob=reader.GetBlobReader(attribute.Value); if(blob.ReadUInt16()!=1) throw new IOException("Invalid metadata.");
       var key=blob.ReadSerializedString(); var value=blob.ReadSerializedString();
       if(blob.ReadUInt16()!=0 || blob.RemainingBytes!=0) throw new IOException("Invalid metadata.");
-      if(key!="Clc.ApplicationId" && key!="Clc.ReleaseId" && key!="Clc.SourceCommit" && key!="Clc.IdentityKind") continue;
+      if(key!="Clc.ApplicationId" && key!="Clc.ReleaseId" && key!="Clc.SourceCommit" && key!="Clc.IdentityKind" && key!="Clc.ReleaseTag" && key!="Clc.TargetId") continue;
       if(value==null || value.Length>256 || !result.TryAdd(key,value)) throw new IOException("Invalid metadata.");
      }
      return result;

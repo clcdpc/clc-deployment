@@ -17,7 +17,7 @@ public static class ClcDeploymentValidator
     public static bool TryRun(string[] args, Func<DeploymentValidationRequest, string?> validate, TextWriter output, out int exitCode)
     {
         exitCode = 0;
-        if (!args.Contains("--validate-deployment", StringComparer.OrdinalIgnoreCase))
+        if (!args.Any(argument => argument.StartsWith("--validate-deployment", StringComparison.OrdinalIgnoreCase)))
         {
             return false;
         }

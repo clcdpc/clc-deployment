@@ -22,6 +22,10 @@ internal static class IdentityFixtures
             Write("duplicate-" + field.Key, [.. fields, field]);
             Write("conflict-" + field.Key, [.. fields, (field.Key, "different")]);
         }
+        Write("wrong-tag", [.. fields, ("Clc.ReleaseTag", "v1.2.4"), ("Clc.TargetId", "probe-production")]);
+        Write("wrong-target", [.. fields, ("Clc.ReleaseTag", "v1.2.3"), ("Clc.TargetId", "probe-dev")]);
+        Write("missing-target", [.. fields, ("Clc.ReleaseTag", "v1.2.3")]);
+        Write("duplicate-tag", [.. fields, ("Clc.ReleaseTag", "v1.2.3"), ("Clc.ReleaseTag", "v1.2.3"), ("Clc.TargetId", "probe-production")]);
         Write("development", [.. fields[..3], ("Clc.IdentityKind", "Development")]);
         Write("embedded-null", [fields[0], ("Clc.ReleaseId", "v1-\0" + "2-3"), .. fields[2..]]);
         Write("null-release", [fields[0], ("Clc.ReleaseId", null), .. fields[2..]]);

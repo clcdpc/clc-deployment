@@ -17,6 +17,13 @@ function Assert-ClcCompiledApplicationIdentity {
         -not [string]::Equals($Metadata['Clc.IdentityKind'], 'Release', [StringComparison]::Ordinal)) {
         throw 'Compiled application identity differs from the tagged release.'
     }
+    if ($Metadata.ContainsKey('Clc.ReleaseTag') -or $Metadata.ContainsKey('Clc.TargetId')) {
+        $tag=[Clc.Deployment.Contracts.ReleaseTag]::Parse($Metadata['Clc.ReleaseTag'])
+        if ($tag.ReleaseId -cne $ReleaseId -or -not $Metadata.ContainsKey('Clc.TargetId') -or
+            $tag.Target($ApplicationId) -cne $Metadata['Clc.TargetId']) {
+            throw 'Compiled application tag or target differs from the release.'
+        }
+    }
 }
 
 function Read-ClcConsumerConfiguration {

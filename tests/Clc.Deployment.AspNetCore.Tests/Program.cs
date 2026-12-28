@@ -33,6 +33,15 @@ output.GetStringBuilder().Clear();
 Check(ClcDeploymentValidator.TryRun(inputs, _ => throw new InvalidOperationException("secret=sentinel"), output, out exitCode)
     && exitCode == 1 && !output.ToString().Contains("sentinel"), "validator exception sanitization");
 
+foreach (var malformed in new[] { "--VALIDATE-DEPLOYMENT=secret", "--validate-deploymentx", "--validate-deployment" })
+{
+    output.GetStringBuilder().Clear();
+    var invoked = false;
+    Check(ClcDeploymentValidator.TryRun(["--urls", malformed], _ => { invoked = true; return null; }, output, out exitCode)
+        && !invoked && exitCode == 1 && output.ToString().Contains("InvalidValidationArguments")
+        && !output.ToString().Contains("secret"), "reject malformed validator before bootstrap");
+}
+
 var lifetime = new FixtureLifetime();
 using var services = new ServiceCollection().AddSingleton<IHostApplicationLifetime>(lifetime).BuildServiceProvider();
 var gate = new DeploymentReadinessGate();
@@ -51,6 +60,32 @@ await VerifyReadiness(503);
 gate.MarkReady();
 lifetime.Stopping.Cancel();
 await VerifyReadiness(503);
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Staging" });
+builder.Services.AddClcDeployment();
+await using (var web = builder.Build())
+{
+    web.Urls.Add("http://127.0.0.1:0");
+    web.UseClcDeploymentReadiness();
+    web.Use(next => context =>
+    {
+        context.Response.Cookies.Append("session", "sentinel");
+        context.Response.Redirect("/login");
+        return Task.CompletedTask;
+    });
+    await web.StartAsync();
+    using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+        { BaseAddress = new Uri(web.Urls.Single()), Timeout = TimeSpan.FromSeconds(10) };
+    using var cold = await client.GetAsync("/health/ready");
+    Check((int)cold.StatusCode == 503, "application owns readiness decision");
+    web.MarkClcDeploymentReady();
+    using var ready = await client.GetAsync("/health/ready");
+    Check((int)ready.StatusCode == 200 && ready.Headers.CacheControl?.NoStore == true &&
+        !ready.Headers.Contains("Set-Cookie") && !ready.Headers.WwwAuthenticate.Any(), "anonymous readiness before redirects");
+    using var json = JsonDocument.Parse(await ready.Content.ReadAsStringAsync());
+    Check(json.RootElement.GetProperty("runtimeEnvironment").GetString() == "Staging" &&
+        json.RootElement.GetProperty("releaseId").GetString() == "companion-tests-001", "actual application and environment");
+    await web.StopAsync();
+}
 Console.WriteLine("Passed compiled identity, optional validator and readiness assertions.");
 
 async Task VerifyReadiness(int expected, string path = "/health/ready")
