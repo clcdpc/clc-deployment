@@ -12,5 +12,5 @@ if ((Get-FileHash -LiteralPath $archive -Algorithm SHA512).Hash.ToLowerInvariant
 $root=Join-Path $DestinationRoot 'sdk'; [IO.Compression.ZipFile]::ExtractToDirectory($archive,$root)
 $dotnet=Join-Path $root 'dotnet.exe'
 Push-Location $root
-try { Assert-ClcSdkVersion (& $dotnet --version) } finally { Pop-Location }
+try { Assert-ClcSdkVersion (& $dotnet --version) $LASTEXITCODE } finally { Pop-Location }
 [pscustomobject]@{dotnetPath=$dotnet;sdkVersion=$pin.version;archiveSha512=$pin.sha512;installation='Test dependency only; no system installation or trust-store change requested'}

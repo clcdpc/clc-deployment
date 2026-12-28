@@ -15,6 +15,7 @@ Describe 'Pinned SDK resolution' {
         foreach ($output in @('10.0.100','')) {
             { Assert-ClcSdkVersion $output } | Should -Throw '*global.json*prequalified*'
         }
+        { Assert-ClcSdkVersion $pin.version 1 } | Should -Throw '*global.json*prequalified*'
         { Assert-ClcSdkVersion $pin.version } | Should -Not -Throw
     }
 }

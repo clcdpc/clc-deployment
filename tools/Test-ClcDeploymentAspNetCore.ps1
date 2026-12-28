@@ -15,7 +15,7 @@ $repository = Split-Path $PSScriptRoot -Parent
 $dotnet = [IO.Path]::GetFullPath($DotnetPath)
 if (-not [IO.File]::Exists($dotnet)) { throw 'The pinned .NET SDK executable was not found.' }
 . "$PSScriptRoot/Sdk.Common.ps1"
-Assert-ClcSdkVersion (& $dotnet --version)
+Assert-ClcSdkVersion (& $dotnet --version) $LASTEXITCODE
 
 $version = if ($ReleaseVersion) { Assert-DistVersion $ReleaseVersion; $ReleaseVersion } else { Get-DistVersionFromBytes ([IO.File]::ReadAllBytes((Join-Path $repository 'VERSION'))) }
 if (-not $SourceCommit) { $SourceCommit = Get-DistGit $repository @('rev-parse','HEAD') }

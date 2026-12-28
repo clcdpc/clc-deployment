@@ -66,6 +66,8 @@ Describe 'Commissioning workflow admission and routing' {
                 @{Case="$target $operation"; Overrides=@{TARGET=$target; OPERATION=$operation}; Route='example-'+$target.ToLowerInvariant()}
             }
         }
+        @{Case='an invalid application in the protected configuration'; ConfigReplacement=@('"applicationId": "example"','"applicationId": "not valid"')}
+        @{Case='a different repository in the protected configuration'; ConfigReplacement=@('example-org/example','other-org/example')}
         @{Case='a different repository'; Overrides=@{GITHUB_REPOSITORY='other-org/example'}}
         @{Case='a push'; Overrides=@{GITHUB_EVENT_NAME='push'}}
         @{Case='a topic branch'; Overrides=@{GITHUB_REF='refs/heads/topic'}}
@@ -87,7 +89,7 @@ Describe 'Commissioning workflow admission and routing' {
         @{Case='broader bindings with a dispatch override'; Variables=@{CLC_HTTPS_BINDINGS='[{"hostname":"private.example.org"}]'};
             Overrides=@{CLC_HTTPS_OVERRIDE='[]'}; Rejected='CLC_HTTPS_BINDINGS'}
     ) {
-        param([hashtable] $Overrides=@{}, [hashtable] $Variables=@{}, [string] $Route, [string] $Rejected)
+        param([hashtable] $Overrides=@{}, [hashtable] $Variables=@{}, [string] $Route, [string] $Rejected, [string[]] $ConfigReplacement)
         $inputs=@{
             SHARED_SHA='a'*40; SHARED_REF='clcdpc/clc-deployment/.github/workflows/application-initialize.yml@'+('a'*40); ADOPT='false'; GITHUB_REPOSITORY='example-org/example'
             GITHUB_EVENT_NAME='workflow_dispatch'; GITHUB_REF='refs/heads/master'; REF_PROTECTED='true'
@@ -96,6 +98,7 @@ Describe 'Commissioning workflow admission and routing' {
             BROAD_RUNTIME_ACCOUNT=([string]$Variables['CLC_RUNTIME_ACCOUNT'] -cne '').ToString().ToLowerInvariant()
             BROAD_HTTPS_BINDINGS=([string]$Variables['CLC_HTTPS_BINDINGS'] -cne '').ToString().ToLowerInvariant()
         }
+        if ($ConfigReplacement) { $config=$config.Replace($ConfigReplacement[0],$ConfigReplacement[1]) }
         foreach ($entry in $Overrides.GetEnumerator()) { $inputs[$entry.Key]=$entry.Value }
         $api={
             param($method,$path)

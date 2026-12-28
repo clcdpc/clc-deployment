@@ -75,4 +75,16 @@ Publish-Fixture
 if ((Get-ClcEmbeddedMetadata $entry)['Clc.IdentityKind'] -cne 'Synthetic') { throw 'Release metadata persisted in a local build.' }
 [IO.File]::WriteAllText($project,[IO.File]::ReadAllText($project).Replace('<ItemGroup>','<ItemGroup><AssemblyMetadata Include="Clc.ApplicationId" Value="webhook" />'))
 Publish-Fixture @() -Invalid
-Write-Host 'Packed local, repeated strict releases, library isolation and conflicting identity tests passed.'
+# A beta.20 consumer can keep its own four attributes on the new package.
+$manual=[IO.File]::ReadAllText($project).Replace('<ClcBindReleaseTarget>true</ClcBindReleaseTarget>', '<ClcGenerateAssemblyMetadata>false</ClcGenerateAssemblyMetadata>')
+[IO.File]::WriteAllText($project,$manual.Replace('</ItemGroup>', @'
+    <AssemblyMetadata Include="Clc.IdentityKind" Value="Release" />
+    <AssemblyMetadata Include="Clc.ReleaseId" Value="$(ClcReleaseId)" />
+    <AssemblyMetadata Include="Clc.SourceCommit" Value="$(ClcSourceCommit)" />
+  </ItemGroup>
+'@))
+Publish-Fixture @('-p:ClcApplicationId=webhook','-p:ClcReleaseId=v1-0-0',"-p:ClcSourceCommit=$commit")
+$manualIdentity=Get-ClcEmbeddedMetadata $entry
+Assert-ClcCompiledApplicationIdentity $manualIdentity webhook v1-0-0 $commit
+if ($manualIdentity.Count -ne 4) { throw 'Automatic metadata changed the manual consumer.' }
+Write-Host 'Packed local, repeated strict releases, manual consumer, library isolation and conflicting identity tests passed.'

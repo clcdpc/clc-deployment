@@ -14,7 +14,7 @@ function Invoke-ClcConventionalBuild {
     Push-Location $SourceRoot
     try {
         $sdk=& $DotnetPath --version
-        Assert-ClcSdkVersion $sdk
+        Assert-ClcSdkVersion $sdk $LASTEXITCODE
         $evaluation=& $DotnetPath msbuild $project -nologo -getProperty:ClcApplicationId,NETCoreSdkVersion,ProjectAssetsFile @properties
         if ($LASTEXITCODE) { throw 'Cannot evaluate the consumer application with the pinned SDK. Check global.json.' }
         $values=($evaluation | ConvertFrom-Json).Properties

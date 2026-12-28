@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path $PSScriptRoot -Parent
 . "$repository/tools/Sdk.Common.ps1"
-Assert-ClcSdkVersion (& $DotnetPath --version)
+Assert-ClcSdkVersion (& $DotnetPath --version) $LASTEXITCODE
 if (Test-Path -LiteralPath $Work) { throw 'Select a new qualification directory.' }
 $env:CLC_PINNED_DOTNET = $DotnetPath
 $env:GH_TOKEN = 'fixture-token'
@@ -149,9 +149,16 @@ try {
     $namedLock = Join-Path $source 'App/packages.Probe.lock.json'
     Copy-Item -LiteralPath (Join-Path $source 'App/release.lock.json') -Destination $namedLock
     $namedHash = & $captureLock -SourceRoot $source -RelativePath 'App/packages.Probe.lock.json'
+    $projectPath=Join-Path $source 'App/Probe.csproj'
+    [IO.File]::WriteAllText($projectPath,[IO.File]::ReadAllText($projectPath).Replace('</PropertyGroup>', @'
+    <AssemblyName Condition="'$(ClcIdentityKind)' == 'Release'">$(MSBuildProjectName).Web</AssemblyName>
+  </PropertyGroup>
+'@))
     Invoke-FixturePackage 'app-only'
+    if (-not [IO.File]::Exists((Join-Path $Work 'app-only/publish/Probe.Web.dll'))) { throw 'Expected the evaluated assembly name.' }
     Assert-FixtureLock 'app-only' $namedHash
     $qualified.QualifiedPublishRoot = Join-Path $Work 'app-only/publish'
+    $qualified.ApplicationEntryPoint = 'Probe.Web.dll'
     # Packaging can run after the producer's restore inputs are gone.
     foreach ($name in @('packages.lock.json','packages.Probe.lock.json','release.lock.json')) {
         [IO.File]::Delete((Join-Path $source "App/$name"))
