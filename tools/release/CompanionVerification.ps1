@@ -7,7 +7,7 @@ function Assert-ClcCompanionPackage([string] $Path,[string] $Version,[string] $R
     }
 }
 
-function Get-ClcApplicationFramework($Assets,$Locks) {
+function Get-ClcApplicationFramework($Assets,$Lock) {
     # The application publish selects one framework. Lock keys use NuGet's
     # normalized name, while project and RID targets use its evaluated alias.
     $restore=$Assets['project']?['restore']
@@ -23,9 +23,9 @@ function Get-ClcApplicationFramework($Assets,$Locks) {
         $project['targetAlias'] -cne $alias -or $project['framework'] -cne $spec.framework -or $null -eq $ridTarget) {
         throw 'Missing or contradictory application restore framework or win-x64 target. Restore the selected application again.'
     }
-    $dependencies=$Locks['dependencies']?[$spec.framework]
-    if ($null -eq $dependencies) { throw "Missing application lock framework $($spec.framework). Regenerate the selected lock." }
-    return @{dependencies=$dependencies;requests=$project['dependencies'];target=$ridTarget}
+    $target=$Lock.Targets | Where-Object Name -CEQ $spec.framework
+    if (-not $target) { throw "Missing application lock framework $($spec.framework). Regenerate the selected lock." }
+    return @{dependencies=$target.Dependencies;requests=$project['dependencies'];target=$ridTarget}
 }
 
 function Read-ClcApplicationRestore($Qualified,$DotnetPath) {
@@ -35,10 +35,8 @@ function Read-ClcApplicationRestore($Qualified,$DotnetPath) {
     }
     # Resolve the lock from the actual restore, without evaluating the project again.
     $sdk=Import-ClcNuGetProjectModel $DotnetPath $Qualified.sdkVersion
-    $bytes=[IO.File]::ReadAllBytes($Qualified.assets)
-    $stream=[IO.MemoryStream]::new($bytes,$false)
-    try { $model=[NuGet.ProjectModel.LockFileFormat]::new().Read($stream,$Qualified.assets) }
-    finally { $stream.Dispose() }
+    $assetsText=[IO.File]::ReadAllText($Qualified.assets)
+    $model=[NuGet.ProjectModel.LockFileFormat]::new().Parse($assetsText,$Qualified.assets)
     $spec=$model.PackageSpec
     if (-not $spec -or -not [IO.Path]::IsPathFullyQualified($spec.FilePath)) {
         throw 'Missing application project path in project.assets.json. Restore the selected application again.'
@@ -58,14 +56,15 @@ function Read-ClcApplicationRestore($Qualified,$DotnetPath) {
         throw 'Application lock SHA-256 changed during qualification. Repeat the locked restore, publish and qualification.'
     }
     $text=[Text.UTF8Encoding]::new($false,$true).GetString($lockBytes).TrimStart([char]0xFEFF)
-    $assets=[Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable
-    $framework=Get-ClcApplicationFramework $assets ($text | ConvertFrom-Json -AsHashtable)
+    $actual=[NuGet.ProjectModel.PackagesLockFileFormat]::Parse($text,$Qualified.lockPath)
+    # Check the recorded fields too. NuGet can infer missing framework values.
+    $assets=$assetsText | ConvertFrom-Json -AsHashtable
+    $framework=Get-ClcApplicationFramework $assets $actual
 
     # Let the producer SDK project the saved restore into NuGet's lock model.
     # Model equality checks requests, resolved versions and content hashes.
     $null=[Reflection.Assembly]::LoadFrom((Join-Path $sdk 'NuGet.Commands.dll'))
     $expected=[NuGet.Commands.PackagesLockFileBuilder]::new().CreateNuGetLockFile($model)
-    $actual=[NuGet.ProjectModel.PackagesLockFileFormat]::Parse($text,$Qualified.lockPath)
     if (-not $expected.Equals($actual)) {
         throw 'Application lock dependencies differ from project.assets.json. Supply the lock and assets from the same locked release restore and repeat qualification.'
     }
@@ -88,7 +87,7 @@ function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Restor
         $assets=$Restore.assets
         $id='Clc.Deployment.AspNetCore'
         $framework=$Restore.framework
-        $package=$framework.dependencies[$id]
+        $package=$framework.dependencies | Where-Object Id -CEQ $id
         $request=$framework['requests']?[$id]
         $dll=$zip.GetEntry("application/$id.dll")
         $target=$deps.targets[$runtime]
@@ -99,7 +98,7 @@ function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Restor
             Write-Host 'No companion dependency selected. Companion DLL and source checks NOT RUN.'
             return
         }
-        $version=$package.resolved
+        $version=$package.ResolvedVersion.ToNormalizedString()
         Assert-DistVersion $version
         $key="$id/$version"
         $asset="lib/net10.0/$id.dll"
@@ -108,8 +107,7 @@ function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Restor
         $restored=$assets.libraries[$key]
         $selected=$framework.target[$key]
         $application=@($target.Values | Where-Object { $_['runtime']?[$Qualified.entryPoint] })
-        if ($package.type -cne 'Direct' -or $package.requested -cne "[$version, $version]" -or
-            -not $request -or $request.version -cne $package.requested -or
+        if ($package.Type -cne 'Direct' -or -not $request -or $request.version -cne "[$version, $version]" -or
             $application.Count -ne 1 -or $application[0]['dependencies']?[$id] -cne $version -or
             -not $restored -or $restored.type -cne 'package' -or $restored.path -cne $relative -or
             $restored.sha512 -cne $package.contentHash -or -not $selected -or -not $selected['runtime']?[$asset] -or
