@@ -17,7 +17,6 @@ Install-Example shared-host-commissioning.yml .github/workflows/initialize-deplo
 Install-Example shared-verify.yml .github/workflows/verify-deployment.yml
 Install-Example shared-conventional-build.yml .github/workflows/release.yml
 Install-Example shared-release.json .clc/release.json
-& "$PSScriptRoot/Test-ConsumerWorkflows.ps1" -SourceRoot $consumer -ToolsRoot $ToolsRoot -Work $Work
 Install-Example Example.csproj src/Example/Example.csproj
 Install-Example Program.cs src/Example/Program.cs
 $verify="$toolkit/tools/release/Test-ClcApplicationIntegration.ps1"
@@ -30,7 +29,6 @@ function Assert-RejectedExample($Name,$Message,$Options=@{}) {
     throw "Consumer verification accepted $Name."
 }
 $release=Join-Path $consumer '.github/workflows/release.yml'
-$correct=[IO.File]::ReadAllText($release)
 $project=Join-Path $consumer 'src/Example/Example.csproj'
 [IO.File]::WriteAllText($project,[IO.File]::ReadAllText($project).Replace('</Project>', @'
   <ItemGroup><ProjectReference Include="../Library/Library.csproj" /></ItemGroup>
@@ -66,24 +64,7 @@ public class Integration
 $null=Get-DistGit $consumer @('init','--initial-branch=master')
 $null=Get-DistGit $consumer @('add','.clc','.github')
 $null=Get-DistGit $consumer @('-c','user.name=Example','-c','user.email=example@example.invalid','-c','commit.gpgsign=false','commit','-m','Fixture identity')
-$verification=Join-Path $consumer '.github/workflows/verify-deployment.yml'
-$caller=[IO.File]::ReadAllText($verification)
-try {
-    [IO.File]::WriteAllText($verification,$caller.Replace('  integration:',"  integration:`n    if: github.event_name == 'pull_request'"))
-    Assert-RejectedExample 'pr-only-job' "*'if'*workflow_dispatch*" @{Full=$true}
-    [IO.File]::WriteAllText($verification,$caller.Replace('[master]','[other]'))
-    Assert-RejectedExample 'excluded-master' '*pull_request*master*'
-    foreach ($case in 'pr-only-job','excluded-master') {
-        if ([IO.Path]::Exists((Join-Path $Work $case))) { throw "Qualification started for $case." }
-    }
-} finally { [IO.File]::WriteAllText($verification,$caller) }
-[IO.File]::WriteAllText($release,$correct.Replace("build.yml@$revision",('build.yml@'+('b'*40))))
-Assert-RejectedExample 'wrong-revision' '*workflow pin*'
-[IO.File]::WriteAllText($release,$correct.Replace('  package:',"  package:`n    name: Renamed"))
-Assert-RejectedExample 'wrong-name' '*producer*'
-[IO.File]::WriteAllText($release,$correct.Replace('contents: write','contents: read'))
-Assert-RejectedExample 'no-publication' '*permission*'
-[IO.File]::WriteAllText($release,$correct)
+& "$PSScriptRoot/Test-ConsumerWorkflows.ps1" -SourceRoot $consumer -ToolsRoot $ToolsRoot -Work $Work -DotnetPath $DotnetPath
 $libraryLock=Join-Path $consumer 'src/Library/packages.lock.json'
 $bytes=[IO.File]::ReadAllBytes($libraryLock)
 [IO.File]::Delete($libraryLock)
@@ -98,16 +79,24 @@ foreach ($tag in 'v1.2.3-dev.1','v1.2.3','v1.2.3-beta.1','v1.2.3-rc.1') {
 }
 Install-Example shared-prequalified-build.yml .github/workflows/release.yml
 Install-Example shared-prequalified.json .clc/release.json
+$verification=Join-Path $consumer '.github/workflows/verify-deployment.yml'
+$caller=[IO.File]::ReadAllText($verification)
 $custom=[IO.File]::ReadAllText($release)
 [IO.File]::WriteAllText($release,$custom.Replace("ref: $revision",'ref: master'))
 Assert-RejectedExample 'mutable-checkout' '*workflow pin*'
 try {
     $condition="github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'"
     [IO.File]::WriteAllText($verification,$caller.Replace('  integration:',"  integration:`n    if: $condition"))
-    [IO.File]::WriteAllText($release,$custom.Replace("['v*']","['v*.*.*-dev.*']"))
+    $filtered=$custom.Replace("['v*']","['v*.*.*-dev.*']").Replace('  package:',"  package:`n    if: startsWith(github.ref, 'refs/tags/v')")
+    [IO.File]::WriteAllText($release,$filtered)
+    $configPath=Join-Path $consumer '.clc/release.json'
+    $configured=Get-Content $configPath -Raw | ConvertFrom-Json -AsHashtable
+    $configured.project='src/Example/Example.csproj'
+    [IO.File]::WriteAllText($configPath,($configured | ConvertTo-Json))
     & $verify @common -OutputDirectory (Join-Path $Work 'custom-wiring')
     if ([IO.Path]::Exists((Join-Path $Work 'custom-wiring'))) { throw 'Custom wiring triggered a conventional build.' }
 } finally {
+    Install-Example shared-prequalified.json .clc/release.json
     [IO.File]::WriteAllText($verification,$caller)
     [IO.File]::WriteAllText($release,$custom)
 }

@@ -1,25 +1,36 @@
-param($SourceRoot,$ToolsRoot,$Work)
+param($SourceRoot,$ToolsRoot,$Work,$DotnetPath)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/../tools/release/Workflow.Common.ps1"
 . "$PSScriptRoot/../tools/release/ConsumerWorkflows.ps1"
 $configPath=Join-Path $SourceRoot '.clc/release.json'
 $config=Read-ClcConsumerConfiguration $configPath
+$pin=$config.orchestration.sharedRevision
 $directory=Join-Path $SourceRoot '.github/workflows'
 if (-not (Test-ClcConsumerWorkflows $config $SourceRoot $ToolsRoot)) { throw 'Expected conventional caller.' }
 
-function Test-CallerChange($File,$Before,$After,$Failure) {
+function Test-CallerChange($File,$Before,$After,$Failure,[switch] $Full) {
     $path=Join-Path $directory "$File.yml"
     $original=[IO.File]::ReadAllText($path)
-    $modified=$original.Replace($Before,$After)
-    if ($original -ceq $modified) { throw "Fixture did not change $File." }
+    $text=$original.Replace("`r`n","`n")
+    $modified=$text.Replace($Before.Replace("`r`n","`n"),$After)
+    if ($text -ceq $modified) { throw "Fixture did not change $File." }
     try {
         [IO.File]::WriteAllText($path,$modified)
-        try { $null=Test-ClcConsumerWorkflows $config $SourceRoot $ToolsRoot } catch {
-            if (-not $Failure -or $_.Exception.Message -notlike $Failure) { throw }
+        if (-not $Failure) {
+            if (-not (Test-ClcConsumerWorkflows $config $SourceRoot $ToolsRoot)) { throw 'Lost conventional producer.' }
             return
         }
-        if ($Failure) { throw "Accepted broken $File mapping for $Before." }
+        $output=Join-Path $Work 'rejected-caller'
+        try {
+            & "$PSScriptRoot/../tools/release/Test-ClcApplicationIntegration.ps1" -SourceRoot $SourceRoot `
+                -Repository $config.repository -ToolsRoot $ToolsRoot -DotnetPath $DotnetPath -OutputDirectory $output -Full:$Full
+        } catch {
+            if ([IO.Path]::Exists($output)) { throw "Qualification started for broken $File mapping for $Before." }
+            if ($_.Exception.Message -notlike $Failure) { throw }
+            return
+        }
+        throw "Accepted broken $File mapping for $Before."
     } finally { [IO.File]::WriteAllText($path,$original) }
 }
 
@@ -44,6 +55,8 @@ $verification=[IO.File]::ReadAllText((Join-Path $directory 'verify-deployment.ym
 Test-CallerChange 'verify-deployment' $verification.Substring($verification.IndexOf('    with:')) '' '*full*'
 Test-CallerChange 'verify-deployment' '${{ github.event_name == ''workflow_dispatch'' }}' 'false' '*full*'
 Test-CallerChange 'verify-deployment' '    branches: [master]' '' $null
+Test-CallerChange 'verify-deployment' '[master]' '[other]' '*pull_request*master*'
+Test-CallerChange 'verify-deployment' '  integration:' "  integration:`n    if: github.event_name == 'pull_request'" "*'if'*workflow_dispatch*" -Full
 Test-CallerChange 'verify-deployment' '[master]' "[master, '!master']" '*pull_request*master*'
 Test-CallerChange 'verify-deployment' 'branches: [master]' 'types: [closed]' '*pull_request*master*'
 Test-CallerChange 'verify-deployment' 'branches: [master]' "branches: [master]`n    paths: ['docs/**']" '*pull_request*master*'
@@ -59,6 +72,43 @@ Test-CallerChange 'verify-deployment' '  integration:' @'
 Test-CallerChange 'verify-deployment' '  integration:' "  integration:`n    strategy:`n      matrix:`n        variant: [one]" "*'strategy'*workflow_dispatch*"
 Test-CallerChange 'release' "['v*']" "['other-*']" '*tag*'
 Test-CallerChange 'release' "['v*']" "['v*', '!v*']" '*tag*'
+Test-CallerChange 'release' "build.yml@$pin" ('build.yml@'+('b'*40)) '*workflow pin*'
+Test-CallerChange 'release' '  package:' "  package:`n    name: Renamed" '*producer*'
+Test-CallerChange 'release' 'contents: write' 'contents: read' '*permission*'
+Test-CallerChange 'release' 'needs: package' 'needs: [package]' $null
+Test-CallerChange 'release' 'needs.package.outputs.artifact-id' 'needs.package.outputs.producer-run-id' '*artifact-id*'
+
+# These are valid YAML and pass actionlint, but cannot run once per intended trigger.
+foreach ($job in 'package','publication','commission') {
+    $file=if ($job -eq 'commission') { $init } else { 'release' }
+    $header="  ${job}:"
+    $wrong=if ($job -eq 'commission') { "github.event_name == 'pull_request'" } else { "github.ref == 'refs/heads/master'" }
+    Test-CallerChange $file $header "$header`n    if: $wrong" "*$job*condition*"
+    Test-CallerChange $file $header "$header`n    strategy:`n      matrix:`n        variant: [one, two]" "*$job*matrix*"
+    Test-CallerChange $file $header "$header`n    if: github.ref_protected" $null
+}
+Test-CallerChange 'release' '  package:' ('  package:'+"`n"+'    if: ${{ github.ref_type != ''tag'' }}') '*package*condition*'
+Test-CallerChange 'release' '  publication:' "  publication:`n    if: failure()" '*publication*condition*'
+Test-CallerChange $init '  commission:' ('  commission:'+"`n"+'    if: ${{ !github.ref_protected }}') '*commission*condition*'
+Test-CallerChange $init '  commission:' "  commission:`n    if: github.ref == 'refs/heads/master'" $null
+$gate=@'
+  prerequisite:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-2022
+    steps:
+      - run: echo check
+'@
+foreach ($job in 'package','commission') {
+    $file=if ($job -eq 'commission') { $init } else { 'release' }
+    $gated="$gate`n  ${job}:`n    needs: prerequisite"
+    Test-CallerChange $file "  ${job}:" $gated '*prerequisite*condition*'
+    Test-CallerChange $file "  ${job}:" $gated.Replace("github.event_name == 'pull_request'",'github.ref_protected') $null
+}
+Test-CallerChange 'release' "  publication:`n    needs: package" "$gate`n  publication:`n    needs: [package, prerequisite]" '*dependency*'
+$chain="$gate`n  checks:`n    needs: prerequisite`n    runs-on: windows-2022`n    steps:`n      - run: echo checks"
+Test-CallerChange 'release' '  package:' "$chain`n  package:`n    needs: [checks]" '*prerequisite*condition*'
+$warning=Test-CallerChange 'release' '  package:' "  package:`n    if: vars.RELEASES == 'enabled'" $null 3>&1
+if ("$warning" -notlike '*package*cannot evaluate*') { throw 'Expected a review warning for a runtime condition.' }
 
 # Execute the shared admission step as written, substituting only the GitHub API.
 $reader=[YamlDotNet.Serialization.DeserializerBuilder]::new().WithDuplicateKeyChecking().Build()
@@ -75,7 +125,6 @@ foreach ($row in @(
     if ($route['env'][$row[1]] -cne $mapping -or $hostStep['env'][$row[2]] -cne $mapping) { throw "Incorrect shared mapping for $($row[0])." }
 }
 $sha='c'*40
-$pin=$config.orchestration.sharedRevision
 $output=Join-Path $Work 'admission.txt'
 $context=@{
     GITHUB_OUTPUT=$output; RUNNER_TEMP=$Work; GITHUB_REPOSITORY=$config.repository; GITHUB_SHA=$sha; GITHUB_WORKFLOW_SHA=$sha

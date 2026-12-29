@@ -49,7 +49,13 @@ The read-only [verification caller](examples/shared-verify.yml) checks the actua
 
 For a conventional producer, use an unfiltered `pull_request` or only `branches: [master]`. Call the verification workflow directly in an unconditional job without `if`, `needs` or `strategy`. This keeps the job reachable for both events. Routine PR verification exercises four routes and builds, tests, packages and reopens a DEV example. Manual dispatch also qualifies stable, beta and RC packages.
 
-The conventional release caller uses a single tag filter `v*` (also accepts `v**` or `v*.*.*`). Custom producers retain their own trigger filters, job conditions and qualification steps. Verification requires no release tags, secrets or deployment environments. The toolkit itself owns the lifecycle and [native qualification](testing.md).
+The conventional release caller uses a single tag filter `v*` (also accepts `v**` or `v*.*.*`). Run the package and publication jobs once per authorized tag, and commissioning once per protected master dispatch. Publication must depend on the package job alone and consume its three outputs. Put any additional prerequisite checks before packaging or commissioning. They must be able to run on the same event.
+
+Keep matrices off these three shared calls. Multiple builds compete for one artifact and producer identity. Repeated publication or commissioning could repeat the same operation. This rule also excludes a single-row or dynamic matrix on those calls. Remove the wrapper or put a test matrix in a prerequisite job.
+
+The verifier follows required dependencies and rejects simple conditions that contradict the trigger, such as a branch-only package job or a PR-only commissioning prerequisite. It checks direct literal comparisons of `github.event_name`, `ref_type`, `ref` and `ref_name`. Guards such as `github.ref_protected` are fine. Review warnings about other expressions in GitHub, including status functions that change how skipped jobs propagate. Local verification cannot prove effective policies or predict arbitrary conditions. [GitHub job dependencies](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds) · [Reusable workflow matrices](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-a-matrix-strategy-with-a-reusable-workflow)
+
+Custom producers retain their own trigger filters, job conditions and qualification steps. Verification requires no release tags, secrets or deployment environments. The toolkit itself owns the lifecycle and [native qualification](testing.md).
 
 For a local Windows check use a clean, pinned toolkit checkout in a separate directory. From the consumer root, use stable PowerShell and a new absolute NTFS work location outside both checkouts.
 
