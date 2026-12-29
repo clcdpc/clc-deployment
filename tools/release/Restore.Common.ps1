@@ -1,3 +1,11 @@
+function Resolve-ClcDependencyLockPath([string] $SourceRoot,[string] $RelativePath) {
+    if ([IO.Path]::IsPathRooted($RelativePath)) { throw 'Dependency lock path must be relative to the source root.' }
+    # Preserve dot segments so the canonical path check rejects traversal before using the lock's directory.
+    $path=[IO.Path]::Combine($SourceRoot,$RelativePath.Replace('/','\'))
+    Assert-DistLocalPath $path
+    return $path
+}
+
 function Import-ClcNuGetProjectModel([string] $DotnetPath,[string] $SdkVersion) {
     if (-not $DotnetPath) { $DotnetPath=(Get-Command dotnet -CommandType Application | Select-Object -First 1).Source }
     $sdkDirectory=Join-Path (Split-Path $DotnetPath) "sdk/$SdkVersion"

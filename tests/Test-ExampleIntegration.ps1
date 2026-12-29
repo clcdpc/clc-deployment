@@ -6,7 +6,7 @@ $examples=Join-Path $repository 'docs/examples'
 $toolkit=$repository
 $revision=git -C $toolkit rev-parse HEAD
 $consumer=Join-Path $Work 'consumer'
-foreach ($path in '.clc','.github/workflows','src/Example/config','src/Library','tests/Example.Tests','tests/Integration.Tests') {
+foreach ($path in '.clc','.github/workflows','src/Example/config','src/Shared Library','tests/Example.Tests','tests/Integration.Tests') {
     $null=[IO.Directory]::CreateDirectory((Join-Path $consumer $path))
 }
 function Install-Example($Name,$Destination) {
@@ -33,10 +33,10 @@ function Assert-RejectedExample($Name,$Message,$Options=@{}) {
 $release=Join-Path $consumer '.github/workflows/release.yml'
 $project=Join-Path $consumer 'src/Example/Example.csproj'
 [IO.File]::WriteAllText($project,[IO.File]::ReadAllText($project).Replace('</Project>', @'
-  <ItemGroup><ProjectReference Include="../Library/Library.csproj" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../Shared Library/Library.csproj" /></ItemGroup>
 </Project>
 '@))
-[IO.File]::WriteAllText("$consumer/src/Library/Library.csproj",'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>')
+[IO.File]::WriteAllText("$consumer/src/Shared Library/Library.csproj",'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>')
 $env:NUGET_PACKAGES=Join-Path $Work 'cache'
 Copy-Item "$PSScriptRoot/Fixtures/Conventional/NuGet.Config" $consumer
 # Keep the candidate source available during the real locked restores.
@@ -67,7 +67,7 @@ $null=Get-DistGit $consumer @('init','--initial-branch=master')
 $null=Get-DistGit $consumer @('add','.clc','.github')
 $null=Get-DistGit $consumer @('-c','user.name=Example','-c','user.email=example@example.invalid','-c','commit.gpgsign=false','commit','-m','Fixture identity')
 & "$PSScriptRoot/Test-ConsumerWorkflows.ps1" -SourceRoot $consumer -ToolsRoot $ToolsRoot -Work $Work -DotnetPath $DotnetPath
-$libraryLock=Join-Path $consumer 'src/Library/packages.lock.json'
+$libraryLock=Join-Path $consumer 'src/Shared Library/packages.lock.json'
 $bytes=[IO.File]::ReadAllBytes($libraryLock)
 [IO.File]::Delete($libraryLock)
 Assert-RejectedExample 'missing-library' 'Referenced project dependency lock is required.'
@@ -106,6 +106,8 @@ $params=@{QualifiedPublishRoot=(Join-Path $Work 'shared-release/v1.2.3-dev.1/pub
     Reference='v1.2.3-dev.1';SdkVersion=(& $DotnetPath --version)}
 $withoutLock=& $verify @common @params -OutputDirectory (Join-Path $Work 'custom') 6>&1
 if (($withoutLock -join ' ') -notlike '*NOT RUN*lock*DLL*revision*') { throw 'Missing custom evidence was not reported.' }
+Assert-RejectedExample 'traversal' '*canonical*' ($params+@{DependencyLockPath='src/Example/../Example/packages.lock.json'})
+if (Test-Path "$Work/traversal/$($params.Reference)/qualified/release.zip") { throw 'A noncanonical lock path produced an archive.' }
 $params.DependencyLockPath='src/Example/packages.lock.json'
 & $verify @common @params -OutputDirectory (Join-Path $Work 'locked')
 foreach ($case in 'shared-release','locked') {
@@ -170,7 +172,7 @@ try {
 # The same exact companion appears in both locks. Only the ordinary graph includes Mock.
 $app=[IO.Directory]::CreateDirectory((Join-Path $consumer 'src/Selected')).FullName
 $mock=[IO.Directory]::CreateDirectory((Join-Path $consumer 'src/Mock')).FullName
-Copy-Item "$consumer/src/Library/Library.csproj" "$mock/Mock.csproj"
+Copy-Item "$consumer/src/Shared Library/Library.csproj" "$mock/Mock.csproj"
 Install-Example Program.cs src/Selected/Program.cs
 $project=Join-Path $app 'Example.csproj'
 [IO.File]::WriteAllText($project,[IO.File]::ReadAllText("$examples/Example.csproj").Replace('</Project>',@'
@@ -186,19 +188,20 @@ if ($LASTEXITCODE) { throw 'Cannot generate the ordinary application lock.' }
 $identity=@('-p:ClcIdentityKind=Release','-p:ClcExpectedApplicationId=example','-p:ClcReleaseId=v1-2-3-dev-1',
     "-p:ClcSourceCommit=$(git -C $consumer rev-parse HEAD)",'-p:ClcReleaseTag=v1.2.3-dev.1','-p:ClcTargetId=example-dev')
 $properties+=$identity
-& $DotnetPath restore $project --use-lock-file --force-evaluate -p:NuGetLockFilePath=release.lock.json @properties
+$releaseName='release candidate.lock.json'
+& $DotnetPath restore $project --use-lock-file --force-evaluate "-p:NuGetLockFilePath=$releaseName" @properties
 if ($LASTEXITCODE) { throw 'Cannot generate the release application lock.' }
 $ordinary=(Get-Content "$app/packages.lock.json" -Raw | ConvertFrom-Json).dependencies.'net10.0'
-$selected=(Get-Content "$app/release.lock.json" -Raw | ConvertFrom-Json).dependencies.'net10.0'
+$selected=(Get-Content "$app/$releaseName" -Raw | ConvertFrom-Json).dependencies.'net10.0'
 if ($ordinary.mock.type -cne 'Project' -or $selected.PSObject.Properties['mock'] -or
     $ordinary.'Clc.Deployment.AspNetCore'.contentHash -cne $selected.'Clc.Deployment.AspNetCore'.contentHash) {
     throw 'Expected an ordinary-only mock and the same packed companion in both graphs.'
 }
 $params.ProjectAssetsPath='src/Selected/obj/selected/project.assets.json'
-foreach ($name in 'release.lock.json','packages.Example.lock.json') {
+foreach ($name in $releaseName,'packages.Example.lock.json') {
     $selection=@()
-    if ($name -eq 'release.lock.json') { $selection+='-p:NuGetLockFilePath=release.lock.json' }
-    else { Copy-Item "$app/release.lock.json" "$app/$name" }
+    if ($name -eq $releaseName) { $selection+="-p:NuGetLockFilePath=$name" }
+    else { Copy-Item "$app/$releaseName" "$app/$name" }
     $digest=(Get-FileHash -LiteralPath "$app/$name").Hash.ToLowerInvariant()
     & $DotnetPath restore $project --locked-mode --force @properties @selection
     if ($LASTEXITCODE) { throw "Locked restore failed for $name." }

@@ -73,12 +73,13 @@ try {
     [IO.File]::WriteAllText($props, @'
 <Project>
   <PropertyGroup Condition="'$(Configuration)|$(RuntimeIdentifier)|$(RestoreLockedMode)' == 'Release|win-x64|true'">
-    <NuGetLockFilePath>release.lock.json</NuGetLockFilePath>
+    <NuGetLockFilePath>Dependency Locks/release.lock.json</NuGetLockFilePath>
   </PropertyGroup>
 </Project>
 '@)
     foreach ($project in @('App','Tests')) {
-        $selected = Join-Path $source "$project/release.lock.json"
+        $directory = [IO.Directory]::CreateDirectory((Join-Path $source "$project/Dependency Locks"))
+        $selected = Join-Path $directory.FullName 'release.lock.json'
         $message = if ($project -ceq 'App') { 'Application dependency lock is required.' } else { 'Test project dependency lock is required.' }
         Assert-FixtureFailure "missing-selected-lock-$project" $message
         if ([IO.File]::Exists($selected) -or (Test-Path -LiteralPath (Join-Path $source 'App/obj/project.assets.json'))) {
@@ -89,7 +90,8 @@ try {
     }
     $captureLock = Join-Path $toolkit 'tools/release/Get-ClcDependencyLockSha256.ps1'
     $defaultHash = & $captureLock -SourceRoot $source -RelativePath 'App/packages.lock.json'
-    $selectedHash = & $captureLock -SourceRoot $source -RelativePath 'App/release.lock.json'
+    $selectedLock = Join-Path $source 'App/Dependency Locks/release.lock.json'
+    $selectedHash = (Get-FileHash -LiteralPath $selectedLock).Hash.ToLowerInvariant()
     if ($defaultHash -ceq $selectedHash) { throw 'The custom and default lock fixtures must have different bytes.' }
     Invoke-FixturePackage 'selected-locks'
     Assert-FixtureLock 'selected-locks' $selectedHash
@@ -147,7 +149,7 @@ try {
     [IO.File]::Delete((Join-Path $source 'Directory.Build.targets'))
     Copy-Item -LiteralPath "$fixture/App/packages.lock.json" -Destination "$source/App/packages.lock.json" -Force
     $namedLock = Join-Path $source 'App/packages.Probe.lock.json'
-    Copy-Item -LiteralPath (Join-Path $source 'App/release.lock.json') -Destination $namedLock
+    Copy-Item -LiteralPath $selectedLock -Destination $namedLock
     $namedHash = & $captureLock -SourceRoot $source -RelativePath 'App/packages.Probe.lock.json'
     $projectPath=Join-Path $source 'App/Probe.csproj'
     [IO.File]::WriteAllText($projectPath,[IO.File]::ReadAllText($projectPath).Replace('</PropertyGroup>', @'
@@ -160,7 +162,7 @@ try {
     $qualified.QualifiedPublishRoot = Join-Path $Work 'app-only/publish'
     $qualified.ApplicationEntryPoint = 'Probe.Web.dll'
     # Packaging can run after the producer's restore inputs are gone.
-    foreach ($name in @('packages.lock.json','packages.Probe.lock.json','release.lock.json')) {
+    foreach ($name in @('packages.lock.json','packages.Probe.lock.json','Dependency Locks/release.lock.json')) {
         [IO.File]::Delete((Join-Path $source "App/$name"))
     }
     Invoke-FixturePackage 'prequalified-retained' ($qualified + @{DependencyLockSha256=$namedHash})

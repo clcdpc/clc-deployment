@@ -60,9 +60,8 @@ foreach ($tag in $tags) {
     } else {
         $qualified=Get-ClcQualifiedPublishInputs $c $SourceRoot $QualifiedPublishRoot $SdkVersion $ApplicationEntryPoint
         if ($DependencyLockPath) {
-            Assert-DistName $DependencyLockPath
+            $qualified.lockPath=Resolve-ClcDependencyLockPath $SourceRoot $DependencyLockPath
             if ($DependencyLockSha256) { $qualified.lockHash=$DependencyLockSha256 }
-            $qualified.lockPath=Join-Path $SourceRoot $DependencyLockPath
             $qualified.assets=if ($ProjectAssetsPath) { [IO.Path]::GetFullPath($ProjectAssetsPath,$SourceRoot) }
                 else { Join-Path (Split-Path $qualified.lockPath) 'obj/project.assets.json' }
         }

@@ -32,11 +32,15 @@ BeforeAll {
 
 Describe 'Application restore lock evidence' {
     BeforeAll { $captureLock=Join-Path $PSScriptRoot '../tools/release/Get-ClcDependencyLockSha256.ps1' }
-    It 'hashes the exact selected bytes beneath the source root' {
+    It 'hashes the exact consumer file bytes even when the path is not a distribution entry name' {
+        . "$PSScriptRoot/../tools/Distribution.Common.ps1"
         $root=(New-Item -ItemType Directory -Path (Join-Path $TestDrive 'source')).FullName
-        $path=Join-Path $root 'selected.lock.json'
+        $relative='Dependency Locks/release candidate.lock.json'
+        $path=Join-Path $root $relative
+        $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
         [IO.File]::WriteAllBytes($path,[byte[]](0,10,13,239,187,191,255))
-        & $captureLock -SourceRoot $root -RelativePath 'selected.lock.json' | Should -BeExactly (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+        { Assert-DistName $relative } | Should -Throw '*distribution name*'
+        & $captureLock -SourceRoot $root -RelativePath $relative | Should -BeExactly (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
     }
     It 'rejects missing, out-of-tree and unsafe evidence files' {
         $root=(New-Item -ItemType Directory -Path (Join-Path $TestDrive 'consumer')).FullName
@@ -44,13 +48,16 @@ Describe 'Application restore lock evidence' {
         $outside=Join-Path $external 'outside.lock.json'
         [IO.File]::WriteAllText($outside,'outside')
         $directory=New-Item -ItemType Directory -Path (Join-Path $root 'directory')
-        $null=New-Item -ItemType HardLink -Path (Join-Path $root 'linked.lock.json') -Target $outside
+        [IO.File]::WriteAllText((Join-Path $root 'valid.lock.json'),'valid')
+        $target=New-Item -ItemType File -Path (Join-Path $root 'target.lock.json')
+        $null=New-Item -ItemType HardLink -Path (Join-Path $root 'linked.lock.json') -Target $target.FullName
         $junction=New-Item -ItemType Junction -Path (Join-Path $root 'alias') -Target $external
         try {
             $path=Join-Path $root 'streams.lock.json'
             [IO.File]::WriteAllText($path,'primary')
             [IO.File]::WriteAllText($path+':other','alternate')
             foreach ($invalid in @('missing.lock.json',$directory.Name,'../external/outside.lock.json',$outside,'linked.lock.json',
+                    '..\external\outside.lock.json','directory/../valid.lock.json','valid.lock.json.','NUL.lock.json',
                     'alias/outside.lock.json','streams.lock.json','streams.lock.json:other')) {
                 { & $captureLock -SourceRoot $root -RelativePath $invalid } | Should -Throw -Because "evidence path '$invalid' must be refused"
             }
