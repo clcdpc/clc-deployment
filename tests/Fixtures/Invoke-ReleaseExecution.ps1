@@ -87,6 +87,7 @@ try {
     }
     $blob = 'f' * 40
     $stages = switch ($Scenario) {
+        'private' { 'Release','Route','Deploy-environment','Deploy-account','Deploy-mutable','Deploy' }
         'retry-publication' { 'Release-fail','Release','Route' }
         'retry-deployment' { 'Release','Route','Deploy-fail','Deploy' }
         default { 'Release','Route','Deploy' }
@@ -117,6 +118,13 @@ try {
             $parameters.ExpectedRuntimeAccount='fixture-runtime'
             $parameters.ExpectedConfigurationBlob=$routeOutputs.configuration_blob
         }
+        # Exercise private admission with valid source evidence but a different
+        # OIDC environment, missing target variable or mutable publication.
+        $expectedRejection=switch ($stage) {
+            'Deploy-environment' { $claims.environment='probe-production'; '*lacks the authorized configuration*' }
+            'Deploy-account' { $parameters.ExpectedRuntimeAccount=''; '*lacks the authorized configuration*' }
+            'Deploy-mutable' { '*needs an immutable published GitHub release*' }
+        }
         Add-JsonResponse @{type='file'; encoding='base64'; size=$configBytes.Length; content=[Convert]::ToBase64String($configBytes); sha=$blob}
         Add-SourceResponses
         if ($action -ceq 'Release') {
@@ -132,11 +140,15 @@ try {
             $firstPage=[Text.Encoding]::UTF8.GetBytes('[{"id":986,"tag_name":"v1.2.2"}]')
             $global:ClcReleaseFixtureHttp.Enqueue(200,$null,$firstPage,$next)
             Add-JsonResponse @($published)
+        } elseif ($stage -ceq 'Deploy-mutable') {
+            $mutable=$published.Clone()
+            $mutable.immutable=$false
+            Add-JsonResponse $mutable
         } else { Add-JsonResponse $published }
 
         if ($fail -and $action -ceq 'Deploy') {
             $global:ClcReleaseFixtureHttp.Enqueue(503,$null,[byte[]]::new(0))
-        } elseif ($action -cin @('Deploy','Release') -and -not $fail) {
+        } elseif ($action -cin @('Deploy','Release') -and -not $fail -and -not $expectedRejection) {
             $global:ClcReleaseFixtureHttp.Enqueue(302, $assetStorage, [byte[]]::new(0))
             $global:ClcReleaseFixtureHttp.Enqueue(200, $null, $archiveBytes)
         }
@@ -145,13 +157,18 @@ try {
         try {
             $result=& "$ToolkitRoot/tools/release/Invoke-ClcApplicationWorkflow.ps1" -Action $action -ClaimsJson ($claims | ConvertTo-Json -Compress) -Repository $repo -Reference $tag -SourceCommit $sourceCommit -OutputDirectory $directory @parameters
         } catch {
+            if ($expectedRejection) {
+                if ($_.Exception.Message -notlike $expectedRejection -or $global:ClcReleaseFixtureHttp.Responses.Count -or
+                    [IO.File]::Exists($env:CLC_FIXTURE_HOST_CALLS) -or [IO.File]::Exists($env:GITHUB_OUTPUT)) { throw }
+                continue
+            }
             if (-not $fail) { throw }
             if ($action -ceq 'Release' -and $_.Exception.Message -cne "GitHub request refused: GET /repos/$repo/releases/tags/$tag; status 503.") { throw }
             if ($action -ceq 'Deploy' -and $_.Exception.Message -notlike 'Clc.ReleaseDownloadFailed*') { throw }
             $currentAttempt++
             continue
         }
-        if ($fail) { throw 'The simulated downstream failure was ignored.' }
+        if ($fail -or $expectedRejection) { throw "The simulated failure at $stage was ignored." }
         if ($action -ceq 'Release') {
             $publicationOutputs=ConvertFrom-StringData ([IO.File]::ReadAllText($env:GITHUB_OUTPUT))
             if ($result.status -cne 'Preserved' -or $result.releaseId -ne 987 -or $publicationOutputs.archive_sha256 -cne $package.archiveSha256) {
@@ -176,7 +193,7 @@ try {
         throw 'Missing or incorrect routing outputs.'
     }
     $http=$global:ClcReleaseFixtureHttp
-    if ($Scenario -ceq 'private' -and @($http.RequestUris | Where-Object { $_ -ceq "https://api.github.com/repos/$repo" }).Count -ne 4) {
+    if ($Scenario -ceq 'private' -and @($http.RequestUris | Where-Object { $_ -ceq "https://api.github.com/repos/$repo" }).Count -ne (1 + $stages.Count)) {
         throw 'Package, release, route and deploy must independently verify the current private repository.'
     }
     $attemptUrl="https://api.github.com/repos/$repo/actions/runs/123/attempts/$producerAttempt"
