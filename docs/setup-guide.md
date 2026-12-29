@@ -25,7 +25,7 @@ Initialize-ClcDeploymentHost -Operation Preview @hostInputs
 Initialize-ClcDeploymentHost -Operation Initialize @hostInputs
 ```
 
-For GitHub commissioning, run **Preview** and **Initialize** from protected `master` using the [commissioning workflow](shared-release-orchestration.md#host-commissioning). Fresh initialization requires an unused namespace and site and pool names. If initialization stops partway, preserve the scaffold and original findings. Have the host owner reconcile the resources independently before retrying.
+For GitHub commissioning, run **Preview** and **Initialize** from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility) using the [commissioning workflow](shared-release-orchestration.md#host-commissioning). Fresh initialization requires an unused namespace and site and pool names. If initialization stops partway, preserve the scaffold and original findings. Have the host owner reconcile the resources independently before retrying.
 
 The toolkit creates one native ProgramData root `clc-<application-id>` with `Application`, `Config`, `Keys`, `Logs`, `Inbox`, and `Deployment`. The new pool and any bound site are stopped with automatic startup disabled. Verify these states before provisioning. Use the [recommended ACLs](contracts.md#runtime-access-policy) when granting or maintaining runtime access.
 
@@ -54,4 +54,4 @@ Pass `SiteName` and `ApplicationPoolName` when the existing names differ from th
 
 ## Validate and deploy
 
-Run `Test-ClcDeploymentHost @hostInputs` or dispatch **Validate** from protected `master`. Expect `ReadyForFirstDeployment` before a first install or `ReadyForDeployment` on a healthy managed host. Resolve issues it identifies. Deploy by pushing an authorized tag and follow the [deployment guide](deployment.md) and [IIS acceptance checklist](iis-verification.md). IIS exercises the worker's application configuration, key access, logging, and dependencies at startup and during acceptance.
+Run `Test-ClcDeploymentHost @hostInputs` or dispatch **Validate** from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility). Expect `ReadyForFirstDeployment` before a first install or `ReadyForDeployment` on a healthy managed host. Resolve issues it identifies. Deploy by pushing an authorized tag and follow the [deployment guide](deployment.md) and [IIS acceptance checklist](iis-verification.md). IIS exercises the worker's application configuration, key access, logging, and dependencies at startup and during acceptance.

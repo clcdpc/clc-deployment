@@ -1,6 +1,6 @@
 # Integrate an ASP.NET Core application
 
-Use a .NET 10 Web SDK project, the exact published companion version and the corresponding reviewed toolkit commit. The examples use the intended beta.21 package version. Before publication the toolkit tests use a private temporary feed populated by the candidate build. [Caller files and locks](shared-release-orchestration.md)
+Use a .NET 10 Web SDK project, the exact published companion version and the corresponding reviewed toolkit commit. The examples use the intended beta.22 package version. Before publication the toolkit tests use a private temporary feed populated by the candidate build. [Caller files and locks](shared-release-orchestration.md)
 
 ## Minimal integration
 
@@ -11,7 +11,7 @@ In the web project, add the application ID and a direct reference. [Complete pro
   <ClcApplicationId>example</ClcApplicationId>
 </PropertyGroup>
 <ItemGroup>
-  <PackageReference Include="Clc.Deployment.AspNetCore" Version="[0.1.0-beta.21]" />
+  <PackageReference Include="Clc.Deployment.AspNetCore" Version="[0.1.0-beta.22]" />
 </ItemGroup>
 ```
 

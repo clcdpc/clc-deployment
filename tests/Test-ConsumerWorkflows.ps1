@@ -85,7 +85,8 @@ foreach ($job in 'package','publication','commission') {
     $wrong=if ($job -eq 'commission') { "github.event_name == 'pull_request'" } else { "github.ref == 'refs/heads/master'" }
     Test-CallerChange $file $header "$header`n    if: $wrong" "*$job*condition*"
     Test-CallerChange $file $header "$header`n    strategy:`n      matrix:`n        variant: [one, two]" "*$job*matrix*"
-    Test-CallerChange $file $header "$header`n    if: github.ref_protected" $null
+    $warning=Test-CallerChange $file $header "$header`n    if: github.ref_protected" $null 3>&1
+    if ("$warning" -notlike "*$job*skips unprotected refs*") { throw 'Expected a protected-ref guard warning.' }
 }
 Test-CallerChange 'release' '  package:' ('  package:'+"`n"+'    if: ${{ github.ref_type != ''tag'' }}') '*package*condition*'
 Test-CallerChange 'release' '  publication:' "  publication:`n    if: failure()" '*publication*condition*'
@@ -113,6 +114,22 @@ if ("$warning" -notlike '*package*cannot evaluate*') { throw 'Expected a review 
 # Execute the shared admission step as written, substituting only the GitHub API.
 $reader=[YamlDotNet.Serialization.DeserializerBuilder]::new().WithDuplicateKeyChecking().Build()
 $workflow=$reader.Deserialize([IO.File]::ReadAllText("$PSScriptRoot/../.github/workflows/application-initialize.yml"))
+$variable='CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID'
+foreach ($path in '.github/workflows/application-build.yml','.github/workflows/application-release.yml',
+    '.github/workflows/application-initialize.yml','docs/examples/shared-prequalified-build.yml') {
+    $shared=$reader.Deserialize([IO.File]::ReadAllText("$PSScriptRoot/../$path"))
+    $count=0
+    foreach ($job in $shared['jobs'].Values) {
+        foreach ($step in $job['steps']) {
+            if ($step['run'] -match 'New-ClcApplicationPackage|Invoke-ClcApplicationWorkflow|Get-ClcCommissioningTarget') {
+                if ($step['env'][$variable] -cne ('$'+'{{ vars.'+$variable+' }}')) { throw "Missing private opt-in mapping in $path." }
+                $count++
+            }
+        }
+    }
+    $expected=if ($path.EndsWith('application-release.yml')) { 3 } else { 1 }
+    if ($count -ne $expected) { throw "Unexpected admission steps in $path." }
+}
 $admit=$workflow['jobs']['admit']
 $route=$admit['steps'] | Where-Object { $_['id'] -ceq 'route' }
 if ($admit['outputs']['target-id'] -cne '${{ steps.route.outputs.target-id }}') { throw 'Missing admission output.' }
@@ -127,6 +144,7 @@ foreach ($row in @(
 $sha='c'*40
 $output=Join-Path $Work 'admission.txt'
 $context=@{
+    GITHUB_REPOSITORY_ID='123'; CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID=''
     GITHUB_OUTPUT=$output; RUNNER_TEMP=$Work; GITHUB_REPOSITORY=$config.repository; GITHUB_SHA=$sha; GITHUB_WORKFLOW_SHA=$sha
     GITHUB_EVENT_NAME='workflow_dispatch'; GITHUB_REF='refs/heads/master'; REF_PROTECTED='true'
     GITHUB_WORKFLOW_REF="$($config.repository)/.github/workflows/initialize-deployment.yml@refs/heads/master"
@@ -135,6 +153,9 @@ $context=@{
     BROAD_RUNTIME_ACCOUNT='false'; BROAD_HTTPS_BINDINGS='false'
 }
 function Read-ExampleConfiguration($Repository,$Method,$Path) {
+    if ($Method -ceq 'GET' -and $Path -ceq '/repos/example-org/example') {
+        return @{id=123;full_name='example-org/example';private=$true;visibility='private'}
+    }
     if ($Method -cne 'GET' -or $Repository -cne 'example-org/example' -or $Path -cne "/repos/$Repository/contents/.clc/release.json?ref=$sha") {
         throw 'Unexpected GitHub request.'
     }
@@ -150,6 +171,9 @@ try {
         @{Expected='example-dev'}
         @{TARGET='Production';OPERATION='Initialize';ADOPT='true';Expected='example-production'}
         @{REF_PROTECTED='false';Failure='*protected master*'}
+        @{REF_PROTECTED='false';CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123';Expected='example-dev'}
+        @{REF_PROTECTED='false';CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123';GITHUB_REF='refs/heads/topic';Failure='*protected master*'}
+        @{REF_PROTECTED='false';CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123';BROAD_RUNTIME_ACCOUNT='true';Failure='*CLC_RUNTIME_ACCOUNT*'}
         @{ADOPT='true';OPERATION='Validate';Failure='*Validate uses*'}
     )) {
         foreach ($name in $context.Keys) { [Environment]::SetEnvironmentVariable($name,($case[$name] ?? $context[$name])) }

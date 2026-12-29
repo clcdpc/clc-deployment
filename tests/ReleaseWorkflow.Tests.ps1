@@ -38,7 +38,8 @@ Describe 'Commissioning workflow admission and routing' {
         $admitJob | Should -Match 'job\.workflow_sha'
         $admitJob | Should -Match ('(?m)^          '+[regex]::Escape('BROAD_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT != '''' }}')+'$')
         $admitJob | Should -Match ('(?m)^          '+[regex]::Escape('BROAD_HTTPS_BINDINGS: ${{ vars.CLC_HTTPS_BINDINGS != '''' }}')+'$')
-        [regex]::Matches($admitJob,'\bvars\b').Count | Should -Be 2
+        $admitJob | Should -Match ([regex]::Escape('CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}'))
+        [regex]::Matches($admitJob,'\bvars\b').Count | Should -Be 3
     }
 
     It 'uses the admitted target environment and runner without creating deployment records' {
@@ -72,6 +73,12 @@ Describe 'Commissioning workflow admission and routing' {
         @{Case='a push'; Overrides=@{GITHUB_EVENT_NAME='push'}}
         @{Case='a topic branch'; Overrides=@{GITHUB_REF='refs/heads/topic'}}
         @{Case='a tag named master'; Overrides=@{GITHUB_REF='refs/tags/master'}}
+        foreach ($operation in 'Preview','Initialize','Validate') {
+            @{Case="private master $operation";Overrides=@{REF_PROTECTED='false';CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123';OPERATION=$operation};Route='example-dev'}
+        }
+        @{Case='private feature';Overrides=@{REF_PROTECTED='false';CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123';GITHUB_REF='refs/heads/topic'}}
+        @{Case='private missing protection';Overrides=@{REF_PROTECTED='';CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123'}}
+        @{Case='public with opt-in';Overrides=@{REF_PROTECTED='false';CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123'}}
         @{Case='unprotected master'; Overrides=@{REF_PROTECTED='false'}}
         @{Case='missing ref protection evidence'; Overrides=@{REF_PROTECTED=''}}
         @{Case='a different workflow'; Overrides=@{GITHUB_WORKFLOW_REF='example-org/example/.github/workflows/other.yml@refs/heads/master'}}
@@ -91,6 +98,7 @@ Describe 'Commissioning workflow admission and routing' {
     ) {
         param([hashtable] $Overrides=@{}, [hashtable] $Variables=@{}, [string] $Route, [string] $Rejected, [string[]] $ConfigReplacement)
         $inputs=@{
+            GITHUB_REPOSITORY_ID='123'
             SHARED_SHA='a'*40; SHARED_REF='clcdpc/clc-deployment/.github/workflows/application-initialize.yml@'+('a'*40); ADOPT='false'; GITHUB_REPOSITORY='example-org/example'
             GITHUB_EVENT_NAME='workflow_dispatch'; GITHUB_REF='refs/heads/master'; REF_PROTECTED='true'
             GITHUB_WORKFLOW_REF='example-org/example/.github/workflows/initialize-deployment.yml@refs/heads/master'
@@ -102,6 +110,10 @@ Describe 'Commissioning workflow admission and routing' {
         foreach ($entry in $Overrides.GetEnumerator()) { $inputs[$entry.Key]=$entry.Value }
         $api={
             param($method,$path)
+            if ($method -ceq 'GET' -and $path -ceq '/repos/example-org/example') {
+                if ($Case -eq 'public with opt-in') { return @{id=123;full_name='example-org/example';private=$false;visibility='public'} }
+                return @{id=123;full_name='example-org/example';private=$true;visibility='private'}
+            }
             if ($method -cne 'GET' -or $path -cne ('/repos/example-org/example/contents/.clc/release.json?ref='+('a'*40))) { throw 'Wrong revision' }
             @{type='file';encoding='base64';sha='f'*40;size=$config.Length;content=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($config))}
         }

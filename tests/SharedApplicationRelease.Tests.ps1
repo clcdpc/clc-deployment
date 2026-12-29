@@ -249,6 +249,59 @@ public sealed class ClcPublicationValidatorFixture {}
     }
 }
 
+Describe 'Unprotected integration branch' {
+    BeforeEach {
+        New-ApplicationReleaseFixture
+        $base='/repos/clcdpc/ssrs-web'
+        $script:responses["$base/branches/master"].protected=$false
+        $script:responses[$base]=@{id=123;full_name='clcdpc/ssrs-web';private=$true;visibility='private'}
+        $context=@{GITHUB_REPOSITORY='clcdpc/ssrs-web';GITHUB_REPOSITORY_ID='123';CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123'}
+    }
+    It 'routes eligible private <Tag> with integrated=<Integrated>' -ForEach @(
+        @{Tag='v1.2.3-dev.1';Integrated=$false;Target='ssrs-web-dev'}
+        @{Tag='v1.2.3';Integrated=$true;Target='ssrs-web-production'}
+        @{Tag='v1.2.3-beta.1';Integrated=$false;Target=$null}
+        @{Tag='v1.2.3-rc.1';Integrated=$false;Target=$null}
+    ) {
+        if (-not $Integrated) { Set-UnmergedDevTagFixture }
+        $script:responses["$base/git/ref/tags/$Tag"]=@{object=@{type='commit';sha=$script:sourceCommit}}
+        $source=Get-ClcVerifiedSource $script:configuration $Tag $script:sourceCommit 123 $script:api $context
+        (Get-ClcDeploymentRoute $script:configuration $source).targetId | Should -BeExactly $Target
+    }
+    It 'retains ancestry and current tag verification' {
+        Set-UnmergedDevTagFixture
+        $script:responses["$base/git/ref/tags/v1.2.3"]=@{object=@{type='commit';sha=$script:sourceCommit}}
+        { Get-ClcVerifiedSource $script:configuration 'v1.2.3' $script:sourceCommit 123 $script:api $context } | Should -Throw '*outside*integration history*'
+        $script:responses["$base/git/ref/tags/v1.2.3-dev.1"].object.sha='d'*40
+        { Get-ClcVerifiedSource $script:configuration 'v1.2.3-dev.1' $script:sourceCommit 123 $script:api $context } | Should -Throw '*tag moved*'
+    }
+    It 'refuses <Case> before tag processing' -ForEach @(
+        @{Case='no opt-in';ContextChange=@{CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID=''}}
+        @{Case='boolean opt-in';ContextChange=@{CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='true'}}
+        @{Case='wrong workflow repository';ContextChange=@{GITHUB_REPOSITORY='other/repo'}}
+        @{Case='missing workflow ID';ContextChange=@{GITHUB_REPOSITORY_ID=''}}
+        @{Case='public after visibility change';Change=@{private=$false;visibility='public'}}
+        @{Case='internal';Change=@{visibility='internal'}}
+        @{Case='conflicting private flag';Change=@{private=$false}}
+        @{Case='string private flag';Change=@{private='true'}}
+        @{Case='missing visibility';Change=@{visibility=$null}}
+        @{Case='array visibility';Change=@{visibility=@('private')}}
+        @{Case='other full name';Change=@{full_name='other/repo'}}
+        @{Case='wrong ID';Change=@{id=124}}
+        @{Case='string ID';Change=@{id='123'}}
+        @{Case='malformed branch protection'}
+        @{Case='metadata unavailable'}
+    ) {
+        param([hashtable] $Change=@{},[hashtable] $ContextChange=@{})
+        foreach ($key in $Change.Keys) { $script:responses[$base][$key]=$Change[$key] }
+        foreach ($key in $ContextChange.Keys) { $context[$key]=$ContextChange[$key] }
+        if ($Case -eq 'malformed branch protection') { $script:responses["$base/branches/master"].protected='false' }
+        if ($Case -eq 'metadata unavailable') { $script:responses[$base]=$null }
+        { Get-ClcVerifiedSource $script:configuration 'v1.2.3-dev.1' $script:sourceCommit 123 $script:api $context } | Should -Throw '*must be protected*'
+        $script:requests | Should -Not -Contain "$base/git/ref/tags/v1.2.3-dev.1"
+    }
+}
+
 Describe 'Shared application source eligibility' {
     BeforeEach { New-ApplicationReleaseFixture }
     It 'classifies supported semantic releases independently from deployment authority' -ForEach @(

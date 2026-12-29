@@ -52,7 +52,7 @@ jobs:
         with:
           repository: clcdpc/clc-deployment
           # Fixed source, independent of caller inputs and workflow context.
-          ref: 6996568f79d54673cc7a79f88cc0d9fd821da707
+          ref: 173b9ee923645db1ce57c6309c701b9266ebc454
           path: github-setup-check
           persist-credentials: false
       - name: Inspect GitHub settings
@@ -61,6 +61,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           CLC_INSPECTION_TOKEN: ${{ secrets.inspection_token }}
+          CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}
           CLC_REPOSITORY: ${{ github.repository }}
           CLC_BRANCH: ${{ inputs.integration_branch }}
           CLC_APPLICATION: ${{ inputs.application_id }}

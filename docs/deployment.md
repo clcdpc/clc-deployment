@@ -3,7 +3,7 @@
 ## Routine deployment
 
 1. [Prepare and initialize or adopt the host](setup-guide.md). Provision the application configuration and dependencies.
-2. Run `Test-ClcDeploymentHost` or the consumer's **Validate** workflow from protected `master`. Resolve its findings.
+2. Run `Test-ClcDeploymentHost` or the consumer's **Validate** workflow from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility). Resolve its findings.
 3. Push an authorized DEV or stable release tag using the [release workflow](shared-release-orchestration.md). The workflow qualifies the exact output, publishes it immutably, and deploys it to the selected target.
 4. Verify the workflow's readiness result, successful receipt, and application-specific acceptance. Check client-facing DNS and authentication from the usual client route. [IIS acceptance checklist](iis-verification.md)
 

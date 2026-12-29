@@ -78,6 +78,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CLC_REFERENCE: ${{ inputs.reference }}
           CLC_SOURCE: ${{ inputs.source-commit }}
+          CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}
           CLC_SHARED_SOURCE: ${{ steps.bootstrap.outputs.sha }}
         run: |
           . machinery/tools/HostedScratch.ps1

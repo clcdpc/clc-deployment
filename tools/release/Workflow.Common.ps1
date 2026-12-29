@@ -84,10 +84,14 @@ function Get-ClcCommissioningTarget {
     Assert-ClcCommit $Context.GITHUB_SHA
     Assert-ClcCommit $Context.SHARED_SHA
     if ($Context.GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $Context.GITHUB_REF -cne 'refs/heads/master' -or
-        $Context.REF_PROTECTED -cne 'true' -or $Context.GITHUB_WORKFLOW_SHA -cne $Context.GITHUB_SHA -or
+        $Context.GITHUB_WORKFLOW_SHA -cne $Context.GITHUB_SHA -or
         $Context.GITHUB_WORKFLOW_REF -cne "$repository/.github/workflows/initialize-deployment.yml@refs/heads/master" -or
         $Context.SHARED_REF -cne ('clcdpc/clc-deployment/.github/workflows/application-initialize.yml@'+$Context.SHARED_SHA)) {
         throw 'Dispatch initialize-deployment.yml from protected master using a full toolkit commit.'
+    }
+    if ($Context.REF_PROTECTED -cne 'true' -and
+        ($Context.REF_PROTECTED -cne 'false' -or -not (Test-ClcPrivateRefExemption $repository $Context $Api))) {
+        throw 'Dispatch from protected master or check the private repository opt-in.'
     }
     $broad=@(
         if ($Context.BROAD_RUNTIME_ACCOUNT -cne 'false') { 'CLC_RUNTIME_ACCOUNT' }

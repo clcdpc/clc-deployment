@@ -7,6 +7,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot '../../src/Clc.Deployment/Private/Paths.ps1')
 . (Join-Path $PSScriptRoot '../SharedReleasePublisher.Common.ps1')
 . (Join-Path $PSScriptRoot '../Application.Metadata.ps1')
+. (Join-Path $PSScriptRoot '../PrivateRepository.ps1')
 
 function Assert-ClcCompiledApplicationIdentity {
     param($Metadata,[string] $ApplicationId,[string] $ReleaseId,[string] $SourceCommit)
@@ -127,11 +128,15 @@ function Get-ClcGitHubCollection {
 }
 
 function Get-ClcVerifiedSource {
-    param($Configuration,[string] $Reference,[string] $SourceCommit,[long] $ProducerRunId,[scriptblock] $Api)
+    param($Configuration,[string] $Reference,[string] $SourceCommit,[long] $ProducerRunId,[scriptblock] $Api,
+        $Context=[Environment]::GetEnvironmentVariables())
     Assert-ClcCommit $SourceCommit; Assert-ClcInteger $ProducerRunId 1
     $c=$Configuration; $base='/repos/'+$c.repository
     $branch=& $Api GET ($base+'/branches/'+[Uri]::EscapeDataString($c.integrationBranch)) $null
-    if ($branch.protected -isnot [bool] -or -not $branch.protected) { throw 'The integration branch must be protected.' }
+    if ($branch -isnot [Collections.IDictionary] -or $branch['protected'] -isnot [bool] -or
+        (-not $branch.protected -and -not (Test-ClcPrivateRefExemption $c.repository $Context $Api))) {
+        throw 'The integration branch must be protected. Check GitHub protection or the private repository opt-in.'
+    }
     $integration=$branch.commit.sha; Assert-ClcCommit $integration
     $identity=Get-ClcApplicationTag $Reference
     $tag=$identity.tag; $releaseId=$identity.releaseId; $channel=$identity.channel
@@ -148,8 +153,6 @@ function Get-ClcVerifiedSource {
         $integrated=$comparison.status -cin @('ahead','identical') -and $witness -ceq $SourceCommit
     }
     if ($channel -ceq 'Production' -and -not $integrated) { throw 'Source is outside the protected integration history.' }
-    # Native repository actor/tag policies authorize this exact commit, including
-    # its workflows and configuration. No PR or master file-equality gate.
     return @{identity=[ordered]@{repository=$c.repository;sourceCommit=$SourceCommit;tag=$tag;releaseId=$releaseId;channel=$channel}}
 }
 
@@ -182,7 +185,10 @@ function Get-ClcVerifiedProducer {
 function Invoke-ClcReleaseApi {
     param([string] $Repository,[string] $Method,[string] $Path,$Body=$null,[IO.FileStream] $ArtifactStream,[long] $ExpectedSize,
         [Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None,[hashtable] $PageInfo)
-    if (-not $Path.StartsWith('/repos/'+$Repository+'/',[StringComparison]::Ordinal)) { throw 'API path is outside the selected repository.' }
+    $metadata=$Method -ceq 'GET' -and $Path -ceq "/repos/$Repository"
+    if (-not $metadata -and -not $Path.StartsWith('/repos/'+$Repository+'/',[StringComparison]::Ordinal)) {
+        throw 'API path is outside the selected repository.'
+    }
     $actionsDownload=$Path -cmatch ('\A/repos/'+[regex]::Escape($Repository)+'/actions/artifacts/[1-9][0-9]*/zip\z')
     $releaseDownload=$Path -cmatch ('\A/repos/'+[regex]::Escape($Repository)+'/releases/assets/[1-9][0-9]*\z') -and $null -ne $ArtifactStream
     $download=$actionsDownload -or $releaseDownload
@@ -194,7 +200,9 @@ function Invoke-ClcReleaseApi {
     $request.Headers.Add('X-GitHub-Api-Version','2022-11-28')
     try {
         if ($null -ne $Body) { $request.Content=[Net.Http.StringContent]::new(($Body | ConvertTo-Json -Depth 20 -Compress),[Text.Encoding]::UTF8,'application/json') }
-        $response=Send-SharedReleaseHttpRequest -Client $client -Request $request -Repository $Repository -GitHubToken $env:GH_TOKEN -GitHubAuthorization -AllowActionsStorageRedirect:$actionsDownload -AllowedRedirectHosts @('api.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com','results-receiver.actions.githubusercontent.com') -CancellationToken $CancellationToken
+        $redirectHosts=@('api.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com','results-receiver.actions.githubusercontent.com')
+        if ($metadata) { $redirectHosts=@() }
+        $response=Send-SharedReleaseHttpRequest -Client $client -Request $request -Repository $Repository -GitHubToken $env:GH_TOKEN -GitHubAuthorization -AllowActionsStorageRedirect:$actionsDownload -AllowedRedirectHosts $redirectHosts -CancellationToken $CancellationToken
         try {
             if ([int]$response.StatusCode -eq 404) { return $null }
             if (-not $response.IsSuccessStatusCode -or ($Method -ceq 'GET' -and -not $download -and [int]$response.StatusCode -ne 200)) {

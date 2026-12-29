@@ -99,6 +99,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}
           CLC_REFERENCE: ${{ github.ref_name }}
           CLC_SOURCE: ${{ github.sha }}
           CLC_LOCK_SHA256: ${{ steps.restore.outputs.lock_sha256 }}

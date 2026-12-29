@@ -61,6 +61,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}
           CLC_CLAIMS: ${{ steps.bootstrap.outputs.claims }}
           CLC_REPOSITORY: ${{ github.repository }}
           CLC_REFERENCE: ${{ inputs.reference }}
@@ -91,6 +92,7 @@ jobs:
         id: routing
         env:
           GH_TOKEN: ${{ github.token }}
+          CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}
           CLC_CLAIMS: ${{ steps.bootstrap.outputs.claims }}
           CLC_REPOSITORY: ${{ github.repository }}
           CLC_REFERENCE: ${{ inputs.reference }}
@@ -118,6 +120,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}
           CLC_CLAIMS: ${{ steps.bootstrap.outputs.claims }}
           CLC_REPOSITORY: ${{ github.repository }}
           CLC_REFERENCE: ${{ inputs.reference }}

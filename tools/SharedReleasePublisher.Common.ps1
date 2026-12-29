@@ -47,7 +47,8 @@ function Send-SharedReleaseHttpRequest {
             $isGitHubApiHost = $uri.Host -ceq 'api.github.com'
             $isGitHubUploadHost = $uri.Host -ceq 'uploads.github.com'
             $repositoryPath='/repos/'+$Repository+'/'
-            if ($isGitHubApiHost -and -not $uri.AbsolutePath.StartsWith($repositoryPath,[StringComparison]::Ordinal)) {
+            if ($isGitHubApiHost -and -not $uri.AbsolutePath.StartsWith($repositoryPath,[StringComparison]::Ordinal) -and
+                -not ($activeRequest.Method -ceq [Net.Http.HttpMethod]::Get -and $uri.AbsolutePath -ceq "/repos/$Repository")) {
                 $activeRequest.Dispose()
                 throw 'GitHub authorization is restricted to the configured repository API.'
             }

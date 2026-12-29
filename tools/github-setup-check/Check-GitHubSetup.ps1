@@ -9,6 +9,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/../PrivateRepository.ps1"
 
 # The reusable workflow supplies repository identity from github.repository.
 if ($env:GITHUB_REPOSITORY -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'Invalid Actions repository context.' }
@@ -51,6 +52,18 @@ function Read-GitHub([string] $Path) {
         $response = Invoke-WebRequest -Uri ('https://api.github.com' + $Path) -Method Get -Headers $headers -ConnectionTimeoutSeconds 20 -OperationTimeoutSeconds 20 -MaximumRedirection 0 -SkipHttpErrorCheck
     } catch { Uncertain 'GitHub request failed or timed out; response details are withheld.' }
     if ($response.StatusCode -ne 200) {
+        # Only the first tag inventory request can establish a plan restriction.
+        # A denied detail or later page must retain any visible blockers.
+        if ($response.StatusCode -eq 403 -and $privateExemption -and
+            $Path -ceq "$repoPath/rulesets?includes_parents=true&targets=tag&per_page=100&page=1" -and
+            $response.Content.Length -le 65536) {
+            try { $errorBody=ConvertFrom-Json -InputObject $response.Content -AsHashtable -NoEnumerate -Depth 10 }
+            catch { $errorBody=$null }
+            if ($errorBody -is [Collections.IDictionary] -and $errorBody['message'] -is [string] -and
+                $errorBody.message -cmatch '\AUpgrade to GitHub (Team|Pro) or make this repository public to enable this feature\.\z') {
+                Uncertain 'Accepted private repository exemption. GitHub reports a plan restriction on tag rulesets (HTTP 403). Enforcement is unverified.'
+            }
+        }
         $reason = switch ([int]$response.StatusCode) {
             401 { 'authentication denied' }
             403 { 'permission denied or rate limited' }
@@ -178,12 +191,29 @@ function Check-Controls([string[]] $Required, [string[]] $Present, [string[]] $E
     Observation -Missing $missing -Manual $manual -Confirmed 'Required restrictions and observable bypass confirmed.'
 }
 
+$privateExemption=$false
+$optInNote=''
+if ($env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID) {
+    try {
+        $privateExemption=Test-ClcPrivateRefExemption $repository ([Environment]::GetEnvironmentVariables()) {
+            param($method,$path)
+            return ,(Read-GitHub $path).Data
+        }
+        if (-not $privateExemption) { $optInNote='Strict checks apply. Verify the opt-in ID and current private repository identity.' }
+    } catch [IO.InvalidDataException] {
+        $optInNote='Strict checks apply. Private repository verification failed. ' + $_.Exception.Message
+    }
+}
+
 Add-Category 'Branch protection' '3-protect-master' "$repoUrl/settings/rules" 'Repository Settings > Rules > Rulesets / Settings > Branches' 'Existing integration branch; nonempty required status checks; force pushes and deletion restricted; no defeating bypass.' {
     $branches = Read-List "$repoPath/branches"
     foreach ($branch in $branches) { Require-Strings $branch @('name'); Require-Bools $branch @('protected') }
     $branchMatches = @($branches | Where-Object { $_.name -ceq $IntegrationBranch })
     if (-not $branchMatches.Count) { return Observation -Missing "Integration branch $IntegrationBranch does not exist." }
     if ($branchMatches.Count -ne 1) { Uncertain 'Contradictory branch list.' }
+    if ($privateExemption -and $IntegrationBranch -ceq 'master' -and -not $branchMatches[0].protected) {
+        return Observation -Manual 'Accepted private repository exemption. GitHub reports master is unprotected. Confirm trusted contributors and runner access.'
+    }
     $present = @(); $enforced = @(); $classicComplete = $false; $rulesComplete = $false
     $notes = @(); $bypassed = @(); $unknownBypass = @()
     try {
@@ -237,6 +267,9 @@ Add-Category 'Branch protection' '3-protect-master' "$repoUrl/settings/rules" 'R
 
 Add-Category 'Tag protection' '2-protect-release-tags' "$repoUrl/settings/rules" 'Repository Settings > Rules > Rulesets > release-tag rules' "Active creation restriction covering $ReleaseTagPattern with designated creator bypass; independent update/deletion restrictions without routine release-actor bypass." {
     $sets = Read-List "$repoPath/rulesets?includes_parents=true&targets=tag"
+    if ($privateExemption -and -not $sets.Count) {
+        return Observation -Manual 'Accepted private repository exemption. No tag rulesets were returned. Confirm release actor access.'
+    }
     $present = @(); $enforced = @(); $complete = $true; $bypassed = @(); $unknownBypass = @(); $creatorBypass = @()
     $protectionSets = @{ update=0; deletion=0 }
     $missing = @(); $manual = @(); $notes = @()
@@ -306,23 +339,29 @@ Add-Category 'Environment' '4-create-deployment-environments' "$repoUrl/settings
     Require-Fields $environment @('protection_rules')
     if ($environment.protection_rules -isnot [array] -or -not $environment.Contains('deployment_branch_policy')) { Uncertain 'Environment protection settings unavailable.' }
     $missing = @(); $manual = @()
+    $environmentPath="$repoPath/environments/$([Uri]::EscapeDataString($EnvironmentName))"
     $policy=$environment.deployment_branch_policy
     if ($null -ne $policy) {
-        Require-Fields $policy @('protected_branches','custom_branch_policies')
-        if ($policy.custom_branch_policies -eq $true) {
-            $environmentPath="$repoPath/environments/$([Uri]::EscapeDataString($EnvironmentName))"
+        Require-Bools $policy @('protected_branches','custom_branch_policies')
+        if ($policy.custom_branch_policies -and -not $policy.protected_branches) {
             $policies=Read-List "$environmentPath/deployment-branch-policies" 'branch_policies' 100
             foreach ($entry in $policies) { Require-Strings $entry @('name','type') }
-            $names=if ($Channel -ieq 'DEV') { @('*','v*','v*.*.*-dev.*') } else { @('*','v*','v*.*.*') }
-            if (-not @($policies | Where-Object { $_.type -ceq 'branch' -and $_.name -cin @('master','*') }).Count -or
-                -not @($policies | Where-Object { $_.type -ceq 'tag' -and $_.name -cin $names }).Count) {
-                $manual += 'Verify that the custom policy admits commissioning from master and the authorized tags for this target.'
+            $tagPattern=if ($Channel -ieq 'DEV') { 'v*.*.*-dev.*' } else { 'v*.*.*' }
+            $branches=@($policies | Where-Object { $_.type -ceq 'branch' })
+            $tags=@($policies | Where-Object { $_.type -ceq 'tag' })
+            if (-not $branches.Count -or -not $tags.Count) {
+                $missing += 'Select both a master branch rule and a release tag rule for this target.'
+            } elseif ($branches.Count -ne 1 -or $tags.Count -ne 1 -or $policies.Count -ne 2 -or
+                $branches[0].name -cne 'master' -or $tags[0].name -cne $tagPattern) {
+                $manual += 'Verify that the custom policy admits only master and authorized release tags for this target.'
             }
         } elseif ($policy.protected_branches -eq $true) {
             $missing += 'Permit both master and release tags in the target environment policy.'
         } else {
             $manual += 'Verify that the environment allows master and the authorized release tags.'
         }
+    } else {
+        $missing += 'Select deployment branches and tags for this target.'
     }
     foreach ($rule in $environment.protection_rules) {
         Require-Strings $rule @('type')
@@ -337,7 +376,21 @@ Add-Category 'Environment' '4-create-deployment-environments' "$repoUrl/settings
             default { $manual += 'Review custom environment protection behavior.' }
         }
     }
-    Observation -Missing $missing -Manual $manual -Confirmed "$EnvironmentName allows automatic version-tag deployment."
+    try {
+        $variables=Read-List "$environmentPath/variables" 'variables' 30
+        foreach ($variable in $variables) { Require-Strings $variable @('name') }
+        $accounts=@($variables | Where-Object { $_.name -ieq 'CLC_RUNTIME_ACCOUNT' })
+        if ($accounts.Count) {
+            Require-Fields $accounts[0] @('value')
+            if ($accounts[0].value -isnot [string]) { Uncertain 'Malformed environment variable.' }
+        }
+        if (-not $accounts.Count -or [string]::IsNullOrWhiteSpace($accounts[0].value)) {
+            $missing += 'Set CLC_RUNTIME_ACCOUNT in the target environment.'
+        }
+    } catch [IO.InvalidDataException] {
+        $manual += 'Check CLC_RUNTIME_ACCOUNT in the target environment. ' + $_.Exception.Message
+    }
+    Observation -Missing $missing -Manual $manual -Confirmed "$EnvironmentName allows automatic version-tag deployment and defines CLC_RUNTIME_ACCOUNT."
 }
 
 if ($RunnerGroup) {
@@ -393,6 +446,7 @@ $summary.Add('# GitHub Deployment Setup')
 $summary.Add('')
 foreach ($item in @(@('Repository',$repository),@('Branch',$IntegrationBranch),@('Environment',$EnvironmentName),@('Runner labels',($expectedLabels -join ', ')))) { $summary.Add("$($item[0]): $(Escape-Markdown $item[1])  ") }
 $summary.Add('')
+if ($optInNote) { $summary.Add((Escape-Markdown $optInNote)) }
 $summary.Add("Overall: **$status**  ")
 $summary.Add("Configured: $configured | Needs configuration: $needs | Check manually: $manual")
 $summary.Add('')

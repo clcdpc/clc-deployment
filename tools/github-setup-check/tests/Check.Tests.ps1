@@ -10,11 +10,15 @@ BeforeAll {
             "$base/rulesets?includes_parents=true&targets=tag&per_page=100&page=1" = @(@{id=1;name='release creators';source_type='Repository';source='example-org/example';enforcement='active'},@{id=3;name='immutable release tags';source_type='Repository';source='example-org/example';enforcement='active'})
             "$base/rulesets/1" = @{id=1;target='tag';enforcement='active';bypass_actors=@(@{actor_id=42;actor_type='Team';bypass_mode='always'});conditions=@{ref_name=@{include=@('refs/tags/v*');exclude=@()}};rules=@(@{type='creation'})}
             "$base/rulesets/3" = @{id=3;target='tag';enforcement='active';bypass_actors=@();conditions=@{ref_name=@{include=@('refs/tags/v*');exclude=@()}};rules=@(@{type='update'},@{type='deletion'})}
-            "$base/environments?per_page=100&page=1" = @{total_count=1;environments=@(@{name='example-dev';deployment_branch_policy=$null;protection_rules=@(@{type='branch_policy'})})}
+            "$base/environments?per_page=100&page=1" = @{total_count=1;environments=@(@{name='example-dev';deployment_branch_policy=@{protected_branches=$false;custom_branch_policies=$true};protection_rules=@(@{type='branch_policy'})})}
             '/orgs/example-org/actions/runner-groups?per_page=100&page=1' = @{total_count=1;runner_groups=@(@{id=5;name='example-dev';visibility='selected';allows_public_repositories=$false;restricted_to_workflows=$true;selected_workflows=@('example-org/example/.github/workflows/deploy.yml@refs/heads/master')})}
             '/orgs/example-org/actions/runner-groups/5/repositories?per_page=100&page=1' = @{total_count=1;repositories=@(@{full_name='example-org/example'})}
             "$base/actions/runners?per_page=100&page=1" = @{total_count=1;runners=@(@{status='online';labels=@(@{name='self-hosted'},@{name='Windows'},@{name='X64'},@{name='example-dev'})})}
-            $base = @{private=$true}
+            $base = @{id=123;full_name='example-org/example';private=$true;visibility='private'}
+            "$base/environments/example-dev/deployment-branch-policies?per_page=100&page=1" = @{total_count=2;branch_policies=@(@{type='branch';name='master'},@{type='tag';name='v*.*.*-dev.*'})}
+            "$base/environments/example-production/deployment-branch-policies?per_page=100&page=1" = @{total_count=2;branch_policies=@(@{type='branch';name='master'},@{type='tag';name='v*.*.*'})}
+            "$base/environments/example-dev/variables?per_page=30&page=1" = @{total_count=1;variables=@(@{name='CLC_RUNTIME_ACCOUNT';value='PRIVATE-DO-NOT-PRINT'})}
+            "$base/environments/example-production/variables?per_page=30&page=1" = @{total_count=1;variables=@(@{name='CLC_RUNTIME_ACCOUNT';value='PRIVATE-DO-NOT-PRINT'})}
             "$base/actions/variables?per_page=30&page=1" = @{total_count=4;variables=@(@{name='GROUP';value='example-dev'},@{name='LABELS';value='Windows,example-dev,self-hosted,X64'},@{name='DEPLOYMENT_ENABLED';value='false'},@{name='UNRELATED';value='PRIVATE-DO-NOT-PRINT'})}
             "$base/immutable-releases" = @{enabled=$true;enforced_by_owner=$false}
         }
@@ -36,7 +40,7 @@ BeforeAll {
     }
     function Row($Result,[string] $Name) { @($Result.Summary -split "`n" | Where-Object { $_ -match ('\| \[' + [regex]::Escape($Name) + '\]') })[0] }
     $savedEnvironment = @{}
-    foreach ($name in @('GITHUB_REPOSITORY','GITHUB_SERVER_URL','GITHUB_TOKEN','CLC_INSPECTION_TOKEN','GITHUB_STEP_SUMMARY','GITHUB_OUTPUT')) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }
+    foreach ($name in @('GITHUB_REPOSITORY_ID','CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID','GITHUB_REPOSITORY','GITHUB_SERVER_URL','GITHUB_TOKEN','CLC_INSPECTION_TOKEN','GITHUB_STEP_SUMMARY','GITHUB_OUTPUT')) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }
 }
 AfterAll {
     foreach ($name in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name,$savedEnvironment[$name]) }
@@ -45,9 +49,12 @@ AfterAll {
 
 Describe 'GitHub setup inspection' {
     BeforeEach {
-        $global:GitHubSetupTest = @{Api=(New-ApiFixture);HttpStatus=@{};NextPages=@{};SeenHeaders=[Collections.Generic.List[string]]::new()}
+        $global:GitHubSetupTest = @{Api=(New-ApiFixture);HttpStatus=@{};Errors=@{};NextPages=@{};SeenHeaders=[Collections.Generic.List[string]]::new()}
         $api=$global:GitHubSetupTest.Api; $httpStatus=$global:GitHubSetupTest.HttpStatus
         $nextPages=$global:GitHubSetupTest.NextPages; $seenHeaders=$global:GitHubSetupTest.SeenHeaders
+        $env:GITHUB_REPOSITORY_ID='123'; $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID=''
+        $base='/repos/example-org/example'
+        $tagList="$base/rulesets?includes_parents=true&targets=tag&per_page=100&page=1"
         $env:GITHUB_REPOSITORY='example-org/example'; $env:GITHUB_SERVER_URL='https://github.com'
         $env:GITHUB_TOKEN='DEFAULT-TEST-TOKEN'; $env:CLC_INSPECTION_TOKEN=''
         Mock Invoke-WebRequest {
@@ -58,7 +65,7 @@ Describe 'GitHub setup inspection' {
             $global:GitHubSetupTest.SeenHeaders.Add($Headers.Authorization)
             $path = ([uri]$Uri).PathAndQuery
             $api=$global:GitHubSetupTest.Api; $httpStatus=$global:GitHubSetupTest.HttpStatus; $nextPages=$global:GitHubSetupTest.NextPages
-            if ($httpStatus.Contains($path)) { return @{StatusCode=$httpStatus[$path];Content='PRIVATE-ERROR-DO-NOT-PRINT';Headers=@{}} }
+            if ($httpStatus.Contains($path)) { return @{StatusCode=$httpStatus[$path];Content=($global:GitHubSetupTest.Errors[$path] ?? 'PRIVATE-ERROR-DO-NOT-PRINT');Headers=@{}} }
             if (-not $api.Contains($path)) { throw "Unexpected mocked route: $path" }
             @{StatusCode=200;Content=(ConvertTo-Json -InputObject $api[$path] -Depth 30 -Compress);Headers=@{Link=$(if ($nextPages.Contains($path)) { '<https://api.github.com/unused>; rel="next"' } else { '' })}}
         }
@@ -75,6 +82,73 @@ Describe 'GitHub setup inspection' {
         $result.Summary | Should -Not -Match '\[Commissioning environment\]'
         $result.Summary | Should -Not -Match 'PRIVATE-DO-NOT-PRINT|DEFAULT-TEST-TOKEN|"total_count"|DEPLOYMENT READY'
         Write-Host $result.Summary
+    }
+    It 'reports accepted private exemptions separately from verified controls and unrelated findings' {
+        $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123'
+        $api["$base/branches?per_page=100&page=1"][0].protected=$false
+        $httpStatus[$tagList]=403
+        $global:GitHubSetupTest.Errors[$tagList]='{"message":"Upgrade to GitHub Team or make this repository public to enable this feature."}'
+        $result=Invoke-Check
+        $result.Outputs.needs_configuration_count | Should -Be '0'
+        $result.Outputs.configured_count | Should -Be '3'
+        foreach ($name in 'Branch protection','Tag protection') {
+            Row $result $name | Should -Match '^\| CHECK MANUALLY.*Accepted private repository exemption'
+        }
+        $api["$base/actions/runners?per_page=100&page=1"].runners[0].status='offline'
+        $api["$base/immutable-releases"].enabled=$false
+        $api["$base/environments/example-dev/variables?per_page=30&page=1"]=@{total_count=0;variables=@()}
+        $result=Invoke-Check
+        $result.Outputs.needs_configuration_count | Should -Be '3'
+        Row $result 'Environment' | Should -Match 'NEEDS CONFIGURATION.*RUNTIME'
+        Row $result 'Workflow trigger' | Should -Match 'CHECK MANUALLY'
+        $result.Summary | Should -Not -Match 'PRIVATE-DO-NOT-PRINT'
+    }
+    It 'retains visible enforcement and blockers with opt-in' {
+        $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123'
+        $api["$base/rulesets/1"].bypass_actors=@()
+        $result=Invoke-Check
+        Row $result 'Branch protection' | Should -Match '^\| CONFIGURED'
+        Row $result 'Tag protection' | Should -Match 'NEEDS CONFIGURATION.*blocks all'
+        $api[$tagList]=@()
+        $api["$base/branches?per_page=100&page=1"]=@()
+        $result=Invoke-Check
+        Row $result 'Branch protection' | Should -Match 'NEEDS CONFIGURATION.*does not exist'
+        Row $result 'Tag protection' | Should -Match 'CHECK MANUALLY.*Accepted private'
+    }
+    It 'does not excuse <Case>' -ForEach @(
+        @{Case='public'},@{Case='conflict'},@{Case='wrong ID'},@{Case='metadata denial'},@{Case='no opt-in'}
+    ) {
+        $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123'
+        switch ($Case) {
+            public { $api[$base].private=$false; $api[$base].visibility='public' }
+            conflict { $api[$base].visibility='public' }
+            'wrong ID' { $api[$base].id=456 }
+            'metadata denial' { $httpStatus[$base]=403 }
+            'no opt-in' { $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='' }
+        }
+        $api["$base/branches?per_page=100&page=1"][0].protected=$false
+        $httpStatus["$base/branches/master/protection"]=404
+        $api[$tagList]=@()
+        $result=Invoke-Check
+        $result.Outputs.needs_configuration_count | Should -Be '2'
+        $result.Summary | Should -Not -Match 'Accepted private'
+        if ($Case -eq 'metadata denial') { $result.Summary | Should -Match 'verification failed.*HTTP 403' }
+    }
+    It 'keeps generic tag error <Code> visible on eligible repositories' -ForEach @(@{Code=401},@{Code=403},@{Code=500}) {
+        $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123'
+        $httpStatus[$tagList]=$Code
+        $result=Invoke-Check
+        Row $result 'Tag protection' | Should -Match "CHECK MANUALLY.*HTTP $Code"
+        $result.Summary | Should -Not -Match 'Accepted private|PRIVATE-ERROR'
+    }
+    It 'retains typed environment restrictions and independent variable diagnostics' {
+        $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123'
+        $httpStatus["$base/environments/example-dev/variables?per_page=30&page=1"]=403
+        Row (Invoke-Check) 'Environment' | Should -Match 'CHECK MANUALLY.*HTTP 403'
+        $api["$base/environments/example-dev/deployment-branch-policies?per_page=100&page=1"].branch_policies[1].type='branch'
+        Row (Invoke-Check) 'Environment' | Should -Match 'NEEDS CONFIGURATION.*tag rule.*HTTP 403'
+        $api["$base/environments?per_page=100&page=1"].environments[0].deployment_branch_policy=$null
+        Row (Invoke-Check) 'Environment' | Should -Match 'NEEDS CONFIGURATION.*Select deployment'
     }
     It 'reports missing branch controls: <Control>' -ForEach @(@{Control='checks'},@{Control='force push'},@{Control='deletion'}) {
         $classic = $api['/repos/example-org/example/branches/master/protection']
@@ -276,11 +350,11 @@ Describe 'GitHub setup inspection' {
         $global:GitHubSetupTest.Api=New-ApiFixture; $api=$global:GitHubSetupTest.Api; $api['/repos/example-org/example/rulesets/1'].conditions.ref_name.exclude=@('refs/tags/v1*')
         Row (Invoke-Check) 'Tag protection' | Should -Match 'CHECK MANUALLY'
     }
-    It 'accepts repository-scoped runners without any organization group or variables' {
+    It 'accepts repository-scoped runners without any organization group or repository variables' {
         $result=Invoke-Check
         Row $result 'Runners' | Should -Match '^\| CONFIGURED'
         $result.Summary | Should -Not -Match '\| \[Runner group\]|Actions variables'
-        Should -Invoke Invoke-WebRequest -Times 0 -ParameterFilter { $Uri -match '/orgs/|/variables|/contents/|/collaborators/' }
+        Should -Invoke Invoke-WebRequest -Times 0 -ParameterFilter { $Uri -match '/orgs/|/actions/variables|/contents/|/collaborators/' }
     }
     It 'leaves native Restrict actors and workflow review manual with direct links' {
         $result=Invoke-Check
@@ -324,7 +398,7 @@ Describe 'GitHub setup inspection' {
         $inventory.environments+=@(@{name="$Target-commissioning";deployment_branch_policy=@{protected_branches=$true;custom_branch_policies=$false}})
         $inventory.total_count++
         (Invoke-Check @{Channel=$Channel}).Summary | Should -BeExactly $result.Summary
-        Should -Invoke Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { ([uri]$Uri).AbsolutePath -like '*/environments/*' }
+        Should -Invoke Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { ([uri]$Uri).AbsolutePath -like '*/environments/*-commissioning/*' }
     }
     It 'keeps the ordinary environment manual when <Evidence> is unavailable' -ForEach @(
         @{Evidence='environment inventory';Expected='HTTP 403'},
@@ -377,6 +451,7 @@ Describe 'Workflow and guide contract' {
     It 'uses a fixed own-source commit, hosted infrastructure, read permissions and only four outputs' {
         $workflow=Get-Content -LiteralPath (Join-Path $repositoryRoot '.github/workflows/check-github-setup.yml') -Raw
         $workflow | Should -Match 'workflow_call:'
+        $workflow | Should -Match ([regex]::Escape('          CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}'))
         $workflow | Should -Match 'runs-on: windows-2022'
         $workflow | Should -Match 'repository: clcdpc/clc-deployment\r?\n.*\r?\n\s+ref: [a-f0-9]{40}'
         $workflow | Should -Match 'contents: read\r?\n  actions: read'

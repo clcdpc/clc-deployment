@@ -31,7 +31,16 @@ $configPath = Join-Path $source 'release.json'
 $sourceCommit = 'a' * 40
 function Invoke-FixturePackage([string] $Name, [hashtable] $QualifiedInputs=@{}) {
     [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json))
-    foreach ($body in @(@{protected=$true;commit=@{sha=('b'*40)}}, @{object=@{type='commit';sha=$sourceCommit}})) {
+    $privateFixture=$Name -in 'selected-locks','prequalified-custom'
+    $env:GITHUB_REPOSITORY=$config.repository
+    $env:GITHUB_REPOSITORY_ID='12345'
+    $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID=if ($privateFixture) { '12345' }
+    $responses=@(
+        @{protected=(-not $privateFixture);commit=@{sha=('b'*40)}}
+        if ($privateFixture) { @{id=12345;full_name=$config.repository;private=$true;visibility='private'} }
+        @{object=@{type='commit';sha=$sourceCommit}}
+    )
+    foreach ($body in $responses) {
         $global:ClcReleaseFixtureHttp.Enqueue(200, $null, [Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json)))
     }
     $global:ClcReleaseFixtureHttp.Enqueue(404, $null, [byte[]]::new(0))
