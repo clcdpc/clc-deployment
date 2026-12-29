@@ -6,7 +6,7 @@ $examples=Join-Path $repository 'docs/examples'
 $toolkit=$repository
 $revision=git -C $toolkit rev-parse HEAD
 $consumer=Join-Path $Work 'consumer'
-foreach ($path in '.clc','.github/workflows','src/Example','src/Library','tests/Example.Tests','tests/Integration.Tests') {
+foreach ($path in '.clc','.github/workflows','src/Example/config','src/Library','tests/Example.Tests','tests/Integration.Tests') {
     $null=[IO.Directory]::CreateDirectory((Join-Path $consumer $path))
 }
 function Install-Example($Name,$Destination) {
@@ -19,6 +19,8 @@ Install-Example shared-conventional-build.yml .github/workflows/release.yml
 Install-Example shared-release.json .clc/release.json
 Install-Example Example.csproj src/Example/Example.csproj
 Install-Example Program.cs src/Example/Program.cs
+$configExample=[Text.Encoding]::UTF8.GetBytes('{"Endpoint":"https://example.invalid/"}')
+[IO.File]::WriteAllBytes("$consumer/src/Example/config/example.json",$configExample)
 $verify="$toolkit/tools/release/Test-ClcApplicationIntegration.ps1"
 $common=@{Repository='example-org/example';SourceRoot=$consumer;DotnetPath=$DotnetPath;ToolsRoot=$ToolsRoot}
 function Assert-RejectedExample($Name,$Message,$Options=@{}) {
@@ -106,6 +108,15 @@ $withoutLock=& $verify @common @params -OutputDirectory (Join-Path $Work 'custom
 if (($withoutLock -join ' ') -notlike '*NOT RUN*lock*DLL*revision*') { throw 'Missing custom evidence was not reported.' }
 $params.DependencyLockPath='src/Example/packages.lock.json'
 & $verify @common @params -OutputDirectory (Join-Path $Work 'locked')
+foreach ($case in 'shared-release','locked') {
+    $zip=[IO.Compression.ZipFile]::OpenRead("$Work/$case/$($params.Reference)/qualified/release.zip")
+    try {
+        $entry=$zip.GetEntry('application/config/example.json')
+        if (-not $entry -or -not [Linq.Enumerable]::SequenceEqual[byte]($configExample,(Read-DistEntry $entry))) {
+            throw "$case archive omitted or changed config/example.json."
+        }
+    } finally { $zip.Dispose() }
+}
 $dll=Join-Path $params.QualifiedPublishRoot 'Clc.Deployment.AspNetCore.dll'
 $original=[IO.File]::ReadAllBytes($dll)
 try {
@@ -122,8 +133,6 @@ try {
     Assert-ClcArchiveDependencies (Join-Path $Work 'locked/v1.2.3-dev.1/qualified/release.zip') $evidence ('b'*40) $restore
     throw 'Companion from another commit passed verification.'
 } catch { if ($_.Exception.Message -notlike '*reviewed toolkit revision*') { throw } }
-[IO.File]::WriteAllText((Join-Path $params.QualifiedPublishRoot 'application.json'),'{}')
-Assert-RejectedExample 'leak' '*operational configuration*' $params
 
 # NuGet uses the project alias in the runtime graph and a normalized framework in the lock.
 Install-Example shared-conventional-build.yml .github/workflows/release.yml

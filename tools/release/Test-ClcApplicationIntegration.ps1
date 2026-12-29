@@ -67,13 +67,6 @@ foreach ($tag in $tags) {
                 else { Join-Path (Split-Path $qualified.lockPath) 'obj/project.assets.json' }
         }
     }
-    $publish=$qualified.publishRoot
-    foreach ($file in Get-ChildItem -LiteralPath $publish -File -Force -Recurse) {
-        $relative=[IO.Path]::GetRelativePath($publish,$file.FullName).Replace('\','/')
-        if ($relative -match '(^|/)application\.json$|^(Config|Keys|Logs|Deployment|Inbox)/') {
-            throw 'Keep operational configuration and persistent directories outside the publish root.'
-        }
-    }
     $restore=Read-ClcApplicationRestore $qualified $DotnetPath
     if ($restore) { $qualified.lockHash=$restore.lockHash }
     $null=New-ClcQualifiedArchive $c $source $qualified $directory 1 1

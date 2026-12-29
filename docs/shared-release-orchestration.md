@@ -80,7 +80,9 @@ The [prequalified example](examples/shared-prequalified-build.yml) captures the 
 
 Pass the same captured digest to `New-ClcApplicationPackage.ps1` with the unchanged qualified directory. Standalone packaging can run after the restore files are gone. If the producer has no lock evidence, omit both paths and the digest from verification and omit the digest from packaging. Verification reports which checks did not run.
 
-Keep operational `application.json` files, Config, Keys, Logs, Deployment and Inbox out of the publish tree. The consumer owns further exclusions, validity of external settings and tests that its actual startup checks, anonymous readiness and optional validator behave correctly. Verification does not launch arbitrary published applications or prove live acceptance.
+The consumer decides which application files to publish and must exclude operational configuration, secrets and persistent data. Sanitized examples such as `config/example.json` can ship with the application. Applications that use Clc.Configuration can rely on its applicable publish safeguards. The toolkit applies the same [packaging exclusions](../src/Clc.Deployment/Private/Inventory.ps1) during verification and release.
+
+Check external settings and test startup, anonymous readiness and any optional validator in the consumer. Verification does not launch arbitrary published applications or prove live acceptance.
 
 ## Qualify and release
 
