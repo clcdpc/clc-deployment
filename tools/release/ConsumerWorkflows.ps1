@@ -70,7 +70,9 @@ function Assert-ClcConventionalJobs($Jobs,[string[]] $JobIds,$Event) {
         if ($condition -match "^github\.(event_name|ref_type|ref|ref_name)\s*(==|!=)\s*'([^']*)'$") {
             $expected=$context[$Matches[1]]
             $blocked=if ($Matches[2] -eq '==') { $expected -ne $Matches[3] } else { $expected -eq $Matches[3] }
-        } elseif (-not $blocked -and $condition -and $condition -notin 'success()','github.ref_protected') {
+        } elseif ($condition -eq 'github.ref_protected') {
+            Write-Warning "Job '$id' skips unprotected refs, including opted-in private repositories."
+        } elseif (-not $blocked -and $condition -and $condition -ne 'success()') {
             Write-Warning "Check the condition on '$id' for $Event in GitHub. Consumer verification cannot evaluate it."
             # A status function can override GitHub's implicit success() gate.
             if ($condition -match '\b(always|cancelled|failure|success)\s*\(') { continue }

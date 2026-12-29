@@ -329,7 +329,18 @@ Describe 'Application release GitHub REST responses' {
         $script:handler.RequestUris.Count | Should -Be 0
     }
 
+    It 'refuses repository metadata HTTP <Code> without trusting a response or redirect' -ForEach @(
+        @{Code=401},@{Code=403},@{Code=500},@{Code=301}
+    ) {
+        $script:handler.Enqueue($Code,'https://api.github.com/repos/example/portal/other',[byte[]]::new(0))
+        $message=if ($Code -eq 301) { '*redirect*' } else { "*status $Code*" }
+        { Invoke-ClcReleaseApi $script:repository GET '/repos/example/portal' } | Should -Throw $message
+        $script:handler.RequestUris.Count | Should -Be 1
+    }
+
     It 'refuses paths outside the selected repository before sending' {
+        { Invoke-ClcReleaseApi $script:repository POST '/repos/example/portal' } | Should -Throw '*outside the selected repository*'
+        { Invoke-ClcReleaseApi $script:repository GET '/repos/example/portal2' } | Should -Throw '*outside the selected repository*'
         { Invoke-ClcReleaseApi $script:repository GET '/repos/example/elsewhere/branches/master' } | Should -Throw '*outside the selected repository*'
         $script:handler.RequestUris.Count | Should -Be 0
     }

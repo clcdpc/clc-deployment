@@ -41,6 +41,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHARED_SHA: ${{ job.workflow_sha }}
           SHARED_REF: ${{ job.workflow_ref }}
+          CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}
           REF_PROTECTED: ${{ github.ref_protected }}
           BROAD_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT != '' }}
           BROAD_HTTPS_BINDINGS: ${{ vars.CLC_HTTPS_BINDINGS != '' }}

@@ -14,7 +14,10 @@ $artifactId = 455 + $producerAttempt
 $repo = 'example/portal'
 $sourceCommit = 'a' * 40
 $tag = 'v1.2.3-dev.1'
-$integration = @{protected=$true; commit=@{sha=('b' * 40)}}
+$env:GITHUB_REPOSITORY=$repo
+$env:GITHUB_REPOSITORY_ID='12345'
+$env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID=if ($Scenario -ceq 'private') { '12345' }
+$integration = @{protected=($Scenario -cne 'private'); commit=@{sha=('b' * 40)}}
 $config = @{
     contractVersion=4; requiredToolkitContractVersion=4; applicationId='probe'; repository=$repo
     integrationBranch='master'; devRuntimeEnvironment='Production'; orchestration=@{sharedRevision=$SharedRevision}
@@ -38,6 +41,9 @@ function Add-JsonResponse($Body) {
 }
 function Add-SourceResponses {
     Add-JsonResponse $integration
+    if (-not $integration.protected) {
+        Add-JsonResponse @{full_name=$repo;id=12345;private=$true;visibility='private'}
+    }
     Add-JsonResponse @{object=@{type='commit'; sha=$sourceCommit}}
     $global:ClcReleaseFixtureHttp.Enqueue(404, $null, [byte[]]::new(0))
 }
@@ -170,6 +176,9 @@ try {
         throw 'Missing or incorrect routing outputs.'
     }
     $http=$global:ClcReleaseFixtureHttp
+    if ($Scenario -ceq 'private' -and @($http.RequestUris | Where-Object { $_ -ceq "https://api.github.com/repos/$repo" }).Count -ne 4) {
+        throw 'Package, release, route and deploy must independently verify the current private repository.'
+    }
     $attemptUrl="https://api.github.com/repos/$repo/actions/runs/123/attempts/$producerAttempt"
     $attemptRequests=@($http.RequestUris | Where-Object { $_.Contains('/attempts/') })
     if ($attemptRequests.Count -ne 2*$beginAttempts -or @($attemptRequests | Where-Object { $_ -cnotin @($attemptUrl,"$attemptUrl/jobs?per_page=100&page=1") }).Count) {
