@@ -13,10 +13,17 @@ and what must remain compatible. For substantive changes, map requirements to ev
 acceptance matrix. Resolve material conflicts before changing the affected behavior. Preserve
 unrelated work.
 
+### Design and proportionality
+
+Choose the simplest complete solution. Distinguish required outcomes and explicit constraints
+from suggested approaches, examples and defaults. Use engineering judgment for open choices.
+Justify new abstractions, dependencies, settings and restrictions with a concrete need or credible
+failure. Consider what each consumer and administrator would have to configure, test and maintain.
+
 Keep one owner for each decision. Trace inputs through workflows, PowerShell, package metadata,
-the companion and IIS where relevant. Fix shared causes across affected paths. If successive fixes
-expose new failures in the same operation, reassess state ownership and ordering before adding
-exceptions. Follow local conventions and use braces for control flow, including single statements.
+the companion and IIS where relevant. Fix shared causes across affected paths. When exceptions
+accumulate, revisit ownership and ordering. Simplify affected code where that helps the change
+and defer unrelated cleanup. Use braces for control flow, including single statements.
 
 Keep application policy in the consumer. Keep public commands, schemas, examples, documentation
 and regression tests aligned. Check existing consumers against changed defaults and contracts.
@@ -39,6 +46,19 @@ other consumer repositories requires separate scope.
   source, logs, artifacts and review evidence.
 
 ## Deployment safeguards
+
+### Validation across the toolkit
+
+- Identify the failure a check prevents and the point where reliable evidence is available.
+  Enforce authorization, release identity and safe replacement before the effects they protect.
+  Repeat checks when inputs or trust boundaries change.
+- Prefer platform capabilities and existing parsers. For workflows, builds and commissioning,
+  distinguish known invalid inputs from facts that static inspection cannot establish. Explain
+  verification limits and where the remaining evidence comes from. Missing required proof still
+  blocks the protected operation.
+- Preserve supported variations, including custom producers and operator tuning. Before enforcing
+  an example or default, identify the contract it protects and which valid uses it would exclude.
+  Document any proposed narrowing of support for an explicit decision.
 
 ### Release identity and execution
 
@@ -112,10 +132,11 @@ otherwise. Preserve the checkout, isolate probes and keep feedback private unles
 3. Separate functional conclusions from execution results. Reuse applicable evidence when its
    inputs and assumptions still hold. Run missing or invalidated checks and investigate credible
    concerns. Distinguish fresh results, inspected prior evidence, skips and unverified claims.
-4. For each substantive finding, give severity, location, expected and actual behavior, evidence,
-   baseline comparison, impact, cause and smallest credible correction. Reproduce where practical.
-   Separate unrelated baseline defects and optional improvements. Flag material operational risks
-   for an explicit maintainer decision.
+4. Tie each substantive finding to a requirement, supported behavior or material risk. Give severity,
+   location, expected and actual behavior, evidence, baseline comparison, impact, cause and smallest
+   credible correction. Reproduce where practical. Check whether the change or proposed fix adds
+   needless complexity or excludes valid consumers. Flag material operational risks for an explicit
+   maintainer decision.
 5. Recheck the remote head and target before the verdict. Reconcile changes. Report candidate
    identities, acceptance results, evidence, limitations and remaining work in one verdict.
 
@@ -127,6 +148,8 @@ otherwise. Preserve the checkout, isolate probes and keep feedback private unles
 | Merge readiness | READY / NOT READY |
 
 Withhold readiness for unmet requirements, material introduced or worsened regressions or missing
-required qualification. Identify post-release acceptance separately. Do not block on unrelated
-cleanup or count skipped checks as passes. Consolidate needed fixes into one follow-up Codex task
-in a single fenced text block. Require a commit and push to the existing PR branch and leave it open.
+required qualification. Separate unrelated baseline defects, optional hardening, design preferences
+and proposed scope changes from blockers. Conclude the review when the agreed criteria are met and
+material issues resolved. Identify post-release acceptance separately. Never count skipped checks
+as passes. Consolidate required fixes into one follow-up Codex task in a single fenced text block.
+Require a commit and push to the existing PR branch and leave it open.
