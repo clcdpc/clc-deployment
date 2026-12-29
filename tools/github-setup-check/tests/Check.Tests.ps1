@@ -451,6 +451,7 @@ Describe 'Workflow and guide contract' {
     It 'uses a fixed own-source commit, hosted infrastructure, read permissions and only four outputs' {
         $workflow=Get-Content -LiteralPath (Join-Path $repositoryRoot '.github/workflows/check-github-setup.yml') -Raw
         $workflow | Should -Match 'workflow_call:'
+        $workflow | Should -Match ([regex]::Escape('          CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}'))
         $workflow | Should -Match 'runs-on: windows-2022'
         $workflow | Should -Match 'repository: clcdpc/clc-deployment\r?\n.*\r?\n\s+ref: [a-f0-9]{40}'
         $workflow | Should -Match 'contents: read\r?\n  actions: read'
