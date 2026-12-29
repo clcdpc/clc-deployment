@@ -4,7 +4,7 @@
 
 Use the conventional build for a single framework-dependent .NET 10 web application on win-x64 with in-process IIS hosting. The [example project](examples/Example.csproj) can target `net10.0` or `net10.0-windows`. Include referenced projects as usual. Choose the custom path if you need specialized SQL, browser or accessibility qualification, a different pinned SDK, or a custom publish layout.
 
-1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. Use the matching exact version of the [companion](aspnetcore-integration.md). The beta.21 version is a candidate until published.
+1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. Use the matching exact version of the [companion](aspnetcore-integration.md). The beta.22 version is a candidate until published.
 2. Choose an application ID, independently of the repository name. For repository `clc-api`, ID `api` gives `%ProgramData%\clc-api`, `api-dev` and `api-production`. The same `clc-<application-id>` rule applies everywhere.
 3. Install these files, substituting the repository, ID, project paths, DEV runtime and pin. Record your application checks and prerequisites alongside them.
 
@@ -21,7 +21,7 @@ For a custom producer use the [prequalified configuration](examples/shared-prequ
 
 ## Create and maintain the locks
 
-Use the exact SDK from [sdk.lock.json](../tools/sdk.lock.json) (10.0.405 for beta.21). If the consumer's `global.json` cannot resolve that version, align the pins or use a prequalified producer. Run from the consumer root with the selected SDK. Include each configured test project in `$projects`, or just the application when there are none.
+Use the exact SDK from [sdk.lock.json](../tools/sdk.lock.json) (10.0.405 for beta.22). If the consumer's `global.json` cannot resolve that version, align the pins or use a prequalified producer. Run from the consumer root with the selected SDK. Include each configured test project in `$projects`, or just the application when there are none.
 
 ```powershell
 $projects = 'src/Example/Example.csproj', 'tests/Example.Tests/Example.Tests.csproj'
@@ -49,11 +49,11 @@ The read-only [verification caller](examples/shared-verify.yml) checks the actua
 
 For a conventional producer, use an unfiltered `pull_request` or only `branches: [master]`. Call the verification workflow directly in an unconditional job without `if`, `needs` or `strategy`. This keeps the job reachable for both events. Routine PR verification exercises four routes and builds, tests, packages and reopens a DEV example. Manual dispatch also qualifies stable, beta and RC packages.
 
-The conventional release caller uses a single tag filter `v*` (also accepts `v**` or `v*.*.*`). Run the package and publication jobs once per authorized tag, and commissioning once per protected master dispatch. Publication must depend on the package job alone and consume its three outputs. Put any additional prerequisite checks before packaging or commissioning. They must be able to run on the same event.
+The conventional release caller uses a single tag filter `v*` (also accepts `v**` or `v*.*.*`). Run the package and publication jobs once per authorized tag, and commissioning once per authorized master dispatch. Publication must depend on the package job alone and consume its three outputs. Put any additional prerequisite checks before packaging or commissioning. They must be able to run on the same event.
 
 Keep matrices off these three shared calls. Multiple builds compete for one artifact and producer identity. Repeated publication or commissioning could repeat the same operation. This rule also excludes a single-row or dynamic matrix on those calls. Remove the wrapper or put a test matrix in a prerequisite job.
 
-The verifier follows required dependencies and rejects simple conditions that contradict the trigger, such as a branch-only package job or a PR-only commissioning prerequisite. It checks direct literal comparisons of `github.event_name`, `ref_type`, `ref` and `ref_name`. Guards such as `github.ref_protected` are fine. Review warnings about other expressions in GitHub, including status functions that change how skipped jobs propagate. Local verification cannot prove effective policies or predict arbitrary conditions. [GitHub job dependencies](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds) · [Reusable workflow matrices](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-a-matrix-strategy-with-a-reusable-workflow)
+The verifier follows required dependencies and rejects simple conditions that contradict the trigger, such as a branch-only package job or a PR-only commissioning prerequisite. It checks direct literal comparisons of `github.event_name`, `ref_type`, `ref` and `ref_name`. A `github.ref_protected` guard is valid for protected refs. The verifier warns that it skips unprotected refs. Review warnings about other expressions in GitHub, including status functions that change how skipped jobs propagate. Local verification cannot prove effective policies or predict arbitrary conditions. [GitHub job dependencies](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds) · [Reusable workflow matrices](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-a-matrix-strategy-with-a-reusable-workflow)
 
 Custom producers retain their own trigger filters, job conditions and qualification steps. Verification requires no release tags, secrets or deployment environments. The toolkit itself owns the lifecycle and [native qualification](testing.md).
 
@@ -86,15 +86,15 @@ Check external settings and test startup, anonymous readiness and any optional v
 
 ## Qualify and release
 
-Configure [GitHub access, protections and runners](github-setup.md) and [commission the host](setup-guide.md). Review the exact application commit, workflow pins and checks. Fetch current master, confirm protected history for Production with `git merge-base --is-ancestor <commit> origin/master`, and check that the intended tag is unused locally and on the remote. The authorized actor creates the tag on the reviewed SHA and pushes only that tag. Never move a published tag.
+Configure [GitHub access, protections and runners](github-setup.md) and [commission the host](setup-guide.md). Review the exact application commit, workflow pins and checks. Fetch current master, confirm master ancestry for Production with `git merge-base --is-ancestor <commit> origin/master`, and check that the intended tag is unused locally and on the remote. The authorized actor creates the tag on the reviewed SHA and pushes only that tag. Never move a published tag.
 
 The tagged consumer workflow calls `application-release.yml` after its required qualification and successful package upload. The reusable workflow handles publication, routing and deployment:
 
-1. The GitHub-hosted publication job verifies the protected tag and source, qualified producer job, artifact digest, package digest and compiled identity. It publishes the exact `release.zip` to an immutable GitHub Release. The producer uses the documented GitHub Actions artifact API media type.
-2. The GitHub-hosted routing job reads the published asset metadata and compares its digest with the successful publication job's output. It selects the target from the protected consumer configuration and release channel.
+1. The GitHub-hosted publication job verifies the current tag and source, qualified producer job, artifact digest, package digest and compiled identity. It publishes the exact `release.zip` to an immutable GitHub Release. The producer uses the documented GitHub Actions artifact API media type.
+2. The GitHub-hosted routing job reads the published asset metadata and compares its digest with the successful publication job's output. It selects the target from the verified consumer configuration and release channel.
 3. The dedicated target job checks the same configuration and release digest, downloads `release.zip` from the GitHub Release, and invokes the pinned toolkit with the verified archive and identity. Both the GitHub target queue and the target lock serialize deployment and commissioning as applicable.
 
-The publication digest flows between jobs inside the same pinned reusable workflow. The platform's OIDC job identity binds the caller, run and toolkit revision. Production also requires the stable tag commit to be in protected `master` history. Under the repository's release authorization, the workflow receives its GitHub token and selects the target without checking out consumer code on the elevated runner. Only package code that completed qualification can run as an optional validator or be installed.
+The publication digest flows between jobs inside the same pinned reusable workflow. The platform's OIDC job identity binds the caller, run and toolkit revision. Production also requires the stable tag commit to be in `master` history, including under the [private repository exception](github-setup.md#private-repository-compatibility). Under the repository's release authorization, the workflow receives its GitHub token and selects the target without checking out consumer code on the elevated runner. Only package code that completed qualification can run as an optional validator or be installed.
 
 | Tag | Result |
 | --- | --- |
@@ -106,12 +106,23 @@ Rerun the failed deployment job after correcting a download or preparation error
 
 ## Host commissioning
 
-Use [the commissioning example](examples/shared-host-commissioning.yml) for Preview, Initialize and Validate. Keep both required choices, default to Preview and pass each administrator selection directly to the matching workflow input. Optional adoption and override inputs can be omitted together with their mappings. Dispatch from protected `master`. Select the ordinary target environment and ensure its branch and tag rules admit both commissioning and authorized releases. The target environment supplies `CLC_RUNTIME_ACCOUNT` and any explicit `CLC_HTTPS_BINDINGS` from its own scope.
+Use [the commissioning example](examples/shared-host-commissioning.yml) for Preview, Initialize and Validate. Keep both required choices, default to Preview and pass each administrator selection directly to the matching workflow input. Optional adoption and override inputs can be omitted together with their mappings. Dispatch from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility). Select the ordinary target environment and ensure its branch and tag rules admit both commissioning and authorized releases. The target environment supplies `CLC_RUNTIME_ACCOUNT` and any explicit `CLC_HTTPS_BINDINGS` from its own scope.
 
-The GitHub.com commissioning caller has only contents read permission. The hosted job uses the [caller and job workflow identities](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context) to require a protected master dispatch at the caller commit and a full SHA for the reusable workflow. It reads the repository, application ID and toolkit pin from that revision's configuration before routing. The elevated job checks out only the toolkit and reads that same configuration through the API. No OIDC grant, inherited secrets or consumer script is needed for commissioning. The tagged build and publication retain their OIDC checks. [Reusable workflow permissions and runner access](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations)
+The GitHub.com commissioning caller has only contents read permission. The hosted job uses the [caller and job workflow identities](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context) to require a master dispatch at the caller commit and a full SHA for the reusable workflow. It reads the repository, application ID and toolkit pin from that revision's configuration before routing. The elevated job checks out only the toolkit and reads that same configuration through the API. No OIDC grant, inherited secrets or consumer script is needed for commissioning. The tagged build and publication retain their OIDC checks. [Reusable workflow permissions and runner access](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations)
 
 ## Upgrade a pin
 
 In a consumer PR, change all reusable workflow and custom toolkit checkout references, the configuration revision and the exact PackageReference together. Regenerate the affected locks and review any manual metadata. Run the full consumer check locally against the selected checkout before merging, or dispatch the verification caller on the upgrade branch when available. Confirm normal application tests, validator behavior if enabled and real readiness integration in the consumer. After review, follow the normal DEV release and [acceptance procedure](iis-verification.md) before Production.
 
-Beta.20 users can continue on their published pins. The host records, package and consumer contracts (4), toolkit format (4), readiness and validation (2) remain compatible. Use the matching distribution verifier, which recognizes the shared tag parser in the module inventory. No record reset or repeat commissioning is required for an existing managed target.
+Beta.21 users can continue on their published pins. For beta.22 the conventional workflows need only the normal upgrade above. Protected repositories need no new setting.
+
+For [private compatibility](github-setup.md#private-repository-compatibility), remove consumer conditions that skip unprotected refs. Conventional build, publication, routing, deployment and commissioning read the opt-in directly. Custom producers must also map the repository variable in the step that invokes `New-ClcApplicationPackage.ps1`, as in the [prequalified example](examples/shared-prequalified-build.yml).
+
+```yaml
+env:
+  CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}
+```
+
+The shared publication, routing and deployment jobs independently check the repository and source. A producer cannot grant them an exemption. Synthetic consumer verification needs no opt-in or GitHub settings access.
+
+The host records, package and consumer contracts (4), toolkit format (4), readiness and validation (2) remain compatible. Use the matching distribution verifier, which recognizes the shared tag parser in the module inventory. No record reset or repeat commissioning is required for an existing managed target.
