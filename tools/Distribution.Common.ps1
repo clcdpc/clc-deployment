@@ -87,6 +87,11 @@ function Read-DistJson {
     finally { $document.Dispose() }
     [Text.UTF8Encoding]::new($false,$true).GetString($Bytes) | ConvertFrom-Json -AsHashtable -Depth 32 -DateKind String
 }
+function Open-DistEvidenceFile([string] $Path) {
+    Assert-DistLocalPath $Path
+    Initialize-DistNativePaths
+    return [Clc.Distribution.Paths]::OpenEvidenceFile($Path)
+}
 function Read-DistFileBytes([string] $Path,[long] $Limit=4194304) {
     $stream=[IO.FileStream]::new($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
     try {

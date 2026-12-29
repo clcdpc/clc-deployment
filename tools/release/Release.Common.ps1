@@ -17,6 +17,13 @@ function Assert-ClcCompiledApplicationIdentity {
         -not [string]::Equals($Metadata['Clc.IdentityKind'], 'Release', [StringComparison]::Ordinal)) {
         throw 'Compiled application identity differs from the tagged release.'
     }
+    if ($Metadata.ContainsKey('Clc.ReleaseTag') -or $Metadata.ContainsKey('Clc.TargetId')) {
+        $tag=[Clc.Deployment.Contracts.ReleaseTag]::Parse($Metadata['Clc.ReleaseTag'])
+        if ($tag.ReleaseId -cne $ReleaseId -or -not $Metadata.ContainsKey('Clc.TargetId') -or
+            $tag.Target($ApplicationId) -cne $Metadata['Clc.TargetId']) {
+            throw 'Compiled application tag or target differs from the release.'
+        }
+    }
 }
 
 function Read-ClcConsumerConfiguration {
@@ -30,9 +37,15 @@ function Read-ClcConsumerConfiguration {
     if ($bytes.Length -gt 65536) { throw 'Consumer configuration exceeds its bound.' }
     $document=[Text.Json.JsonDocument]::Parse([ReadOnlyMemory[byte]]$bytes)
     try { $c=ConvertFrom-ClcJsonElement $document.RootElement } finally { $document.Dispose() }
+    if ($c -isnot [Collections.IDictionary]) { Stop-ClcError Clc.InvalidContract }
+    if (-not $c.Contains('integrationBranch')) { $c['integrationBranch']='master' }
+    if (-not $c.Contains('requiredToolkitContractVersion')) { $c['requiredToolkitContractVersion']=4L }
+    if ($c.Contains('project') -and -not $c.Contains('producer')) {
+        $c['producer']=@{workflowPath='.github/workflows/release.yml';job='build';jobName='package / build'}
+    }
     $keys=@('contractVersion','applicationId','repository','integrationBranch','devRuntimeEnvironment','producer','requiredToolkitContractVersion')
     if ($c.Contains('project')) { $keys+='project' }
-    foreach ($optional in @('testProject','orchestration','commissioning','validateConfiguration')) { if ($c.Contains($optional)) { $keys+=$optional } }
+    foreach ($optional in @('testProject','testProjects','orchestration','commissioning','validateConfiguration')) { if ($c.Contains($optional)) { $keys+=$optional } }
     Assert-ClcObject $c $keys
     Assert-ClcInteger $c.contractVersion 4 4
     Assert-ClcId $c.applicationId; Assert-ClcRepository $c.repository
@@ -46,10 +59,18 @@ function Read-ClcConsumerConfiguration {
     if ($c.producer.Contains('jobName')) { Assert-ClcText $c.producer.jobName 128 '^[A-Za-z0-9][A-Za-z0-9 /_,.-]*$' }
     Assert-ClcInteger $c.requiredToolkitContractVersion 4 4
     if ($c.Contains('validateConfiguration')) { Assert-ClcBoolean $c.validateConfiguration }
-    foreach ($projectKey in @('project','testProject')) {
-        if ($c.Contains($projectKey)) {
-            Assert-ClcText $c[$projectKey] 240 '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*\.csproj$'
-            if ($c[$projectKey].Split('/') -contains '..') { throw 'Project path is invalid.' }
+    if ($c.Contains('testProjects') -and ($c.testProjects -isnot [array] -or $c.Contains('testProject'))) {
+        throw 'Specify testProject or a testProjects array, never both.'
+    }
+    $projects=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $paths=@()
+    if ($c.Contains('project')) { $paths+=,$c.project }
+    if ($c.Contains('testProject')) { $paths+=,$c.testProject }
+    if ($c.Contains('testProjects')) { $paths+=$c.testProjects }
+    foreach ($pathValue in $paths) {
+        Assert-ClcText $pathValue 240 '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*\.csproj$'
+        if ($pathValue.Split('/') -contains '..' -or $pathValue.Split('/') -contains '.' -or -not $projects.Add($pathValue)) {
+            throw 'Project paths must be distinct and relative to the consumer root.'
         }
     }
     if ($c.Contains('orchestration')) {
@@ -311,4 +332,16 @@ function Send-ClcApplicationReleaseAsset {
         $response=Send-SharedReleaseHttpRequest -Client $client -Request $request -Repository $Repository -GitHubToken $env:GH_TOKEN -GitHubAuthorization -AllowedRedirectHosts @('uploads.github.com')
         try { if (-not $response.IsSuccessStatusCode) { throw 'Asset upload refused.' } } finally { $response.Dispose() }
     } finally { $request.Dispose(); $client.Dispose() }
+}
+
+function Assert-ClcCommissioningOptions {
+    param($Target,$Operation,[bool] $AdoptExisting,$SiteName,$PoolName,$Bindings)
+    Assert-ClcEnum $Target @('DEV','Production')
+    Assert-ClcEnum $Operation @('Preview','Initialize','Validate')
+    if ($Operation -ceq 'Validate' -and ($AdoptExisting -or $SiteName -or $PoolName -or $Bindings)) {
+        Stop-ClcError Clc.InvalidContract 'Validate uses the recorded host. Clear adoption and all overrides.'
+    }
+    if ($AdoptExisting -and $Bindings) {
+        Stop-ClcError Clc.InvalidContract 'Adoption preserves HTTPS bindings. Clear the binding override.'
+    }
 }

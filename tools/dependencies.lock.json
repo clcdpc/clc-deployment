@@ -50,6 +50,12 @@
     "sha512": "48dd82516cae1296fe8e6e6c0fbeb4a00033951966373bc1e8309ecd1e02f9f344db701dadb2344568d7ae86ef968439a4708fef5df3cf742d207cf585b5bf5e",
     "authority": "https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json"
   },
+  "yaml": {
+    "version": "18.1.2",
+    "url": "https://api.nuget.org/v3-flatcontainer/yamldotnet/18.1.2/yamldotnet.18.1.2.nupkg",
+    "sha256": "96eaebf79675b8a13e6c4add85e1fa1e327adae950aceedcc008fd46d70d33cf",
+    "assemblySha256": "e8540564580cf8cf319dcfe6273a871e27a1a829067180a2495b9688d5863c18"
+  },
   "checkout": {
     "version": "v5.0.0",
     "repository": "actions/checkout",

@@ -35,7 +35,7 @@ try {
     $moduleName='Clc.Deployment'
     if ((Get-DistInventoryHash $record.files) -cne $record.inventorySha256 -or (Get-DistInventoryHash $record.sourceFiles) -cne $record.sourceInventorySha256 -or $entries.Count -ne $record.files.Count+2) { throw 'Distribution inventory differs.' }
     foreach ($file in $record.files) {
-        if ($file.path -cnotmatch ('^('+[regex]::Escape($moduleName)+'\.ps[dm]1|(Private|Public)/[A-Za-z0-9.-]+\.ps1)$')) { throw 'Unexpected module runtime file.' }
+        if ($file.path -cnotmatch ('^('+[regex]::Escape($moduleName)+'\.ps[dm]1|Private/ReleaseTag\.cs|(Private|Public)/[A-Za-z0-9.-]+\.ps1)$')) { throw 'Unexpected module runtime file.' }
         $name=$moduleName+'/'+$file.path
         if (-not $entries.ContainsKey($name)) { throw 'Missing module file.' }
         $bytes=Read-DistEntry $entries[$name]

@@ -1,0 +1,14 @@
+{
+  "contractVersion": 4,
+  "applicationId": "example",
+  "repository": "example-org/example",
+  "devRuntimeEnvironment": "Production",
+  "project": "src/Example/Example.csproj",
+  "orchestration": {
+    "sharedRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "testProjects": [
+    "tests/Example.Tests/Example.Tests.csproj",
+    "tests/Integration.Tests/Integration.Tests.csproj"
+  ]
+}

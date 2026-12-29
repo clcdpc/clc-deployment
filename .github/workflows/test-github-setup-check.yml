@@ -22,15 +22,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP ('github-setup-tests-' + [guid]::NewGuid())
-          [void][IO.Directory]::CreateDirectory($root)
-          $lock = Get-Content -LiteralPath tools/dependencies.lock.json -Raw | ConvertFrom-Json -AsHashtable
-          $lock['actionlint'] = Get-Content -LiteralPath tools/github-setup-check/tests/actionlint.lock.json -Raw | ConvertFrom-Json -AsHashtable
-          foreach ($name in @('powershell','pester','actionlint')) {
-            $archive = Join-Path $root ($name + '.zip')
-            Invoke-WebRequest -Uri $lock[$name].url -OutFile $archive -TimeoutSec 120
-            if ((Get-FileHash -LiteralPath $archive).Hash.ToLowerInvariant() -cne $lock[$name].sha256) { throw 'Test dependency hash mismatch.' }
-            [IO.Compression.ZipFile]::ExtractToDirectory($archive,(Join-Path $root $name))
-          }
+          & tools/Initialize-VerificationTools.ps1 -DestinationRoot $root -Pester -Actionlint
           "CLC_SETUP_TEST_TOOLS=$root" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Offline API fixtures, syntax, workflow YAML, actionlint and documentation links
         shell: pwsh

@@ -61,7 +61,7 @@ try {
     Add-SourceResponses
     $package = & "$ToolkitRoot/tools/release/New-ClcApplicationPackage.ps1" -ConfigurationPath $configPath -SourceRoot $Work `
         -Reference $tag -SourceCommit $sourceCommit -SharedSourceCommit $SharedRevision -RunId 123 -RunAttempt $producerAttempt `
-        -QualifiedPublishRoot $PublishRoot -SdkVersion '10.0.403' -ApplicationEntryPoint 'Probe.dll' -OutputDirectory (Join-Path $Work 'package')
+        -QualifiedPublishRoot $PublishRoot -SdkVersion (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../tools/sdk.lock.json') | ConvertFrom-Json).version -ApplicationEntryPoint 'Probe.dll' -OutputDirectory (Join-Path $Work 'package')
     if ($package.packageContractVersion -ne 4 -or $package.releaseId -cne 'v1-2-3-dev-1') { throw 'Unexpected packaged release identity.' }
 
     $packageOutputs=ConvertFrom-StringData ((Get-Content $env:GITHUB_OUTPUT | Where-Object { $_ -like 'producer_run_*=*' }) -join "`n")

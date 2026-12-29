@@ -1,0 +1,94 @@
+name: Shared host commissioning
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      operation:
+        required: true
+        type: string
+      adopt-existing:
+        type: boolean
+        default: false
+      site-name:
+        type: string
+      pool-name:
+        type: string
+      https-bindings:
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  admit:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    outputs:
+      target-id: ${{ steps.route.outputs.target-id }}
+    steps:
+      - &checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: clcdpc/clc-deployment
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - name: Verify the dispatch and protected consumer configuration
+        id: route
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHARED_SHA: ${{ job.workflow_sha }}
+          SHARED_REF: ${{ job.workflow_ref }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          BROAD_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT != '' }}
+          BROAD_HTTPS_BINDINGS: ${{ vars.CLC_HTTPS_BINDINGS != '' }}
+          TARGET: ${{ inputs.target }}
+          OPERATION: ${{ inputs.operation }}
+          ADOPT: ${{ inputs.adopt-existing }}
+          SITE_NAME: ${{ inputs.site-name }}
+          POOL_NAME: ${{ inputs.pool-name }}
+          CLC_HTTPS_OVERRIDE: ${{ inputs.https-bindings }}
+        run: |
+          . ./tools/release/Workflow.Common.ps1
+          $api = { param($method,$path) Invoke-ClcReleaseApi $env:GITHUB_REPOSITORY $method $path }
+          $target = Get-ClcCommissioningTarget ([Environment]::GetEnvironmentVariables()) $env:RUNNER_TEMP $api
+          "target-id=$target" >> $env:GITHUB_OUTPUT
+
+  host:
+    needs: admit
+    environment:
+      name: ${{ needs.admit.outputs.target-id }}
+      deployment: false
+    runs-on: [self-hosted, Windows, X64, "${{ needs.admit.outputs.target-id }}"]
+    concurrency:
+      group: clc-application-${{ github.repository }}-${{ needs.admit.outputs.target-id }}
+      cancel-in-progress: false
+      queue: max
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - name: Run the pinned host operation
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLC_TARGET: ${{ inputs.target }}
+          CLC_TARGET_ID: ${{ needs.admit.outputs.target-id }}
+          CLC_OPERATION: ${{ inputs.operation }}
+          CLC_ADOPT: ${{ inputs.adopt-existing }}
+          CLC_SITE_NAME: ${{ inputs.site-name }}
+          CLC_POOL_NAME: ${{ inputs.pool-name }}
+          CLC_HTTPS_OVERRIDE: ${{ inputs.https-bindings }}
+          CLC_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT }}
+          CLC_HTTPS_BINDINGS: ${{ vars.CLC_HTTPS_BINDINGS }}
+        run: |
+          $version = $PSVersionTable.PSVersion
+          if ($version.Major -ne 7 -or $version -lt [semver]'7.6.6' -or $version.PreReleaseLabel -or -not [Environment]::Is64BitProcess) {
+            throw 'Select stable x64 PowerShell 7.6.6 or later within 7.x on the runner service PATH.'
+          }
+          . ./tools/release/Workflow.Common.ps1
+          $api = { param($method,$path) Invoke-ClcReleaseApi $env:GITHUB_REPOSITORY $method $path }
+          $selected = Read-ClcConfigurationAtRevision $env:GITHUB_REPOSITORY $env:GITHUB_SHA $env:RUNNER_TEMP $api
+          if (-not $selected.configuration.Contains('orchestration')) { throw 'Missing toolkit pin.' }
+          & ./tools/release/Invoke-ClcHostCommissioning.ps1 -ConfigurationPath $selected.path -Target $env:CLC_TARGET -TargetId $env:CLC_TARGET_ID -Operation $env:CLC_OPERATION -AdoptExisting:([bool]::Parse($env:CLC_ADOPT)) -SiteName $env:CLC_SITE_NAME -ApplicationPoolName $env:CLC_POOL_NAME -HttpsBindingsOverride $env:CLC_HTTPS_OVERRIDE

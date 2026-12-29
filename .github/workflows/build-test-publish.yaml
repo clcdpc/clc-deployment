@@ -52,27 +52,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $lock = Get-Content -LiteralPath tools/dependencies.lock.json -Raw | ConvertFrom-Json -AsHashtable
-          $dependencyRoot = Join-Path $env:RUNNER_TEMP ('clc-foundation-tools-' + [guid]::NewGuid().ToString('D'))
-          [void][IO.Directory]::CreateDirectory($dependencyRoot)
-          $pwshZip = Join-Path $dependencyRoot 'pwsh.zip'
-          $pesterZip = Join-Path $dependencyRoot 'pester.nupkg'
-          Invoke-WebRequest -Uri $lock.powershell.url -OutFile $pwshZip -TimeoutSec 120
-          if ((Get-FileHash -LiteralPath $pwshZip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $lock.powershell.sha256) { throw 'PowerShell distribution digest mismatch' }
-          Invoke-WebRequest -Uri $lock.pester.url -OutFile $pesterZip -TimeoutSec 120
-          if ((Get-FileHash -LiteralPath $pesterZip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $lock.pester.sha256) { throw 'Pester distribution digest mismatch' }
-          $actual512 = [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes($pesterZip)))
-          if ($actual512 -cne $lock.pester.sha512Base64) { throw 'Pester official feed digest mismatch' }
-          $pwshRoot = Join-Path $dependencyRoot 'pwsh'
-          $pesterRoot = Join-Path $dependencyRoot 'pester'
-          [IO.Compression.ZipFile]::ExtractToDirectory($pwshZip,$pwshRoot)
-          [IO.Compression.ZipFile]::ExtractToDirectory($pesterZip,$pesterRoot)
-          "CLC_FOUNDATION_PWSH=$pwshRoot\pwsh.exe" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
-          "CLC_FOUNDATION_PESTER=$pesterRoot\Pester.psd1" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
-          $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
-          $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
-          $env:DOTNET_NOLOGO = '1'
-          $sdk = & tools/Initialize-PinnedSdk.ps1 -DestinationRoot (Join-Path $dependencyRoot 'sdk')
+          $dependencyRoot = Join-Path $env:RUNNER_TEMP ('clc-foundation-tools-' + [guid]::NewGuid())
+          $sdk = & tools/Initialize-VerificationTools.ps1 -DestinationRoot $dependencyRoot -Pester -Actionlint -Sdk
+          "CLC_VERIFICATION_TOOLS=$dependencyRoot" >> $env:GITHUB_ENV
+          "CLC_FOUNDATION_PWSH=$dependencyRoot/powershell/pwsh.exe" >> $env:GITHUB_ENV
+          "CLC_FOUNDATION_PESTER=$dependencyRoot/pester/Pester.psd1" >> $env:GITHUB_ENV
           "CLC_PINNED_DOTNET=$($sdk.dotnetPath)" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
           'DOTNET_GENERATE_ASPNET_CERTIFICATE=false' | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
           'DOTNET_CLI_TELEMETRY_OPTOUT=1' | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
@@ -81,7 +65,7 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         shell: pwsh
         run: |
-          & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tests/Test-PackedCompanion.ps1 -DotnetPath $env:CLC_PINNED_DOTNET -OutputRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'companion')
+          & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tests/Test-PackedCompanion.ps1 -ToolsRoot $env:CLC_VERIFICATION_TOOLS -DotnetPath $env:CLC_PINNED_DOTNET -OutputRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'companion')
           if ($LASTEXITCODE -ne 0) { throw 'Packed companion matrix failed' }
       - name: Qualify conventional and prequalified application packaging
         shell: pwsh

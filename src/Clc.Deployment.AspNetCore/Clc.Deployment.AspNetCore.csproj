@@ -24,6 +24,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../Clc.Deployment/Private/ReleaseTag.cs" Link="ReleaseTag.cs" />
+    <None Include="../Clc.Deployment/Private/ReleaseTag.cs" Pack="true" PackagePath="build/" />
+    <ProjectReference Include="../Clc.Deployment.Metadata/Clc.Deployment.Metadata.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
+    <None Include="../Clc.Deployment.Metadata/bin/$(Configuration)/netstandard2.0/Clc.Deployment.Metadata.dll" Pack="true" PackagePath="build/" />
+    <None Update="Clc.Deployment.AspNetCore.props;Clc.Deployment.AspNetCore.targets" Pack="true" PackagePath="build/" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <None Include="../../docs/aspnetcore-integration.md" Pack="true" PackagePath="README.md" />
   </ItemGroup>

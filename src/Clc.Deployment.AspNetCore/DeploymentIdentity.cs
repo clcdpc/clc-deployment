@@ -23,6 +23,23 @@ public sealed class ClcApplicationIdentity
         IsRelease = isRelease;
     }
 
+    /// <summary>The compiled operational target for a strictly bound release, otherwise null.</summary>
+    public string? TargetId { get; private init; }
+
+    internal static ClcApplicationIdentity ReadApplication(Assembly assembly)
+    {
+        var metadata = ReadMetadata(assembly);
+        var id = metadata.GetValueOrDefault("Clc.ApplicationId");
+        if (id is null) { throw new InvalidOperationException("Missing or duplicate CLC application identity."); }
+        var identity = ReadFromAssembly(assembly, id);
+        if (!identity.IsRelease && (metadata.GetValueOrDefault("Clc.IdentityKind") != "Synthetic" ||
+            metadata.ContainsKey("Clc.ReleaseTag") || metadata.ContainsKey("Clc.TargetId")))
+        {
+            throw new InvalidOperationException("Invalid or artifact-only CLC release identity.");
+        }
+        return identity;
+    }
+
     /// <summary>The expected, application-owned identifier supplied by the consumer.</summary>
     public string ApplicationId { get; }
 
@@ -57,7 +74,22 @@ public sealed class ClcApplicationIdentity
             sourceCommit is not null && SourceCommitPattern.IsMatch(sourceCommit) &&
             !string.Equals(sourceCommit, InvalidSourceCommit, StringComparison.Ordinal);
 
-        return new(expectedApplicationId, releaseId ?? string.Empty, sourceCommit ?? string.Empty, valid);
+        string? target = null;
+        if (metadata.ContainsKey("Clc.ReleaseTag") || metadata.ContainsKey("Clc.TargetId"))
+        {
+            try
+            {
+                var tag = Contracts.ReleaseTag.Parse(metadata.GetValueOrDefault("Clc.ReleaseTag") ?? "");
+                target = tag.Target(expectedApplicationId);
+                valid = valid && tag.ReleaseId == releaseId && target.Length is > 0 and <= 64 &&
+                    target == metadata.GetValueOrDefault("Clc.TargetId");
+            }
+            catch (FormatException) { valid = false; }
+        }
+        return new(expectedApplicationId, releaseId ?? string.Empty, sourceCommit ?? string.Empty, valid)
+        {
+            TargetId = valid ? target : null
+        };
     }
 
     private static Dictionary<string, string?> ReadMetadata(Assembly assembly)
@@ -65,13 +97,13 @@ public sealed class ClcApplicationIdentity
         try
         {
             var values = assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
-                .Where(attribute => attribute.Key is "Clc.ApplicationId" or "Clc.ReleaseId" or "Clc.SourceCommit" or "Clc.IdentityKind")
+                .Where(attribute => attribute.Key is "Clc.ApplicationId" or "Clc.ReleaseId" or "Clc.SourceCommit" or "Clc.IdentityKind" or "Clc.ReleaseTag" or "Clc.TargetId")
                 .GroupBy(attribute => attribute.Key, StringComparer.Ordinal);
             var result = new Dictionary<string, string?>(StringComparer.Ordinal);
             foreach (var group in values)
             {
                 var entries = group.ToArray();
-                if (entries.Length == 1) { result.Add(group.Key, entries[0].Value); }
+                result.Add(group.Key, entries.Length == 1 ? entries[0].Value : null);
             }
             return result;
         }

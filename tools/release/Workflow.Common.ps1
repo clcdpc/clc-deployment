@@ -52,7 +52,7 @@ function Get-ClcDeploymentRoute {
     param($Configuration,$Source)
     if ($Source.identity.channel -ceq 'ArtifactOnly') { return @{targetId=$null} }
     Assert-ClcEnum $Source.identity.channel @('DEV','Production')
-    $id=$Configuration.applicationId+'-'+$Source.identity.channel.ToLowerInvariant()
+    $id=[Clc.Deployment.Contracts.ReleaseTag]::TargetForChannel($Configuration.applicationId,$Source.identity.channel)
     Assert-ClcId $id
     $runtimeEnvironment=if ($Source.identity.channel -ceq 'DEV') {$Configuration.devRuntimeEnvironment} else {'Production'}
     return @{targetId=$id;environment=$id;runtimeEnvironment=$runtimeEnvironment;runnerLabels=@('self-hosted','Windows','X64',$id)}
@@ -74,4 +74,31 @@ function Get-ClcQualifiedPublishInputs {
     # selector. No script, inline command, argument list, or relative path runs.
     Assert-ClcText $ApplicationEntryPoint 240 '^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.dll$'
     return @{publishRoot=$PublishRoot;entryPoint=$ApplicationEntryPoint;sdkVersion=$SdkVersion}
+}
+
+# Only the hosted, environment-free job calls this with GitHub's dispatch context.
+function Get-ClcCommissioningTarget {
+    param($Context,[string] $Directory,[scriptblock] $Api)
+    $repository=$Context.GITHUB_REPOSITORY
+    Assert-ClcRepository $repository
+    Assert-ClcCommit $Context.GITHUB_SHA
+    Assert-ClcCommit $Context.SHARED_SHA
+    if ($Context.GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $Context.GITHUB_REF -cne 'refs/heads/master' -or
+        $Context.REF_PROTECTED -cne 'true' -or $Context.GITHUB_WORKFLOW_SHA -cne $Context.GITHUB_SHA -or
+        $Context.GITHUB_WORKFLOW_REF -cne "$repository/.github/workflows/initialize-deployment.yml@refs/heads/master" -or
+        $Context.SHARED_REF -cne ('clcdpc/clc-deployment/.github/workflows/application-initialize.yml@'+$Context.SHARED_SHA)) {
+        throw 'Dispatch initialize-deployment.yml from protected master using a full toolkit commit.'
+    }
+    $broad=@(
+        if ($Context.BROAD_RUNTIME_ACCOUNT -cne 'false') { 'CLC_RUNTIME_ACCOUNT' }
+        if ($Context.BROAD_HTTPS_BINDINGS -cne 'false') { 'CLC_HTTPS_BINDINGS' }
+    )
+    if ($broad.Count) { throw "Remove repository and organization definitions for $broad. Use only the selected target environment." }
+    Assert-ClcCommissioningOptions $Context.TARGET $Context.OPERATION ([bool]::Parse($Context.ADOPT)) $Context['SITE_NAME'] $Context['POOL_NAME'] $Context['CLC_HTTPS_OVERRIDE']
+    $selected=Read-ClcConfigurationAtRevision $repository $Context.GITHUB_SHA $Directory $Api
+    $c=$selected.configuration
+    if ($c.repository -cne $repository -or -not $c.Contains('orchestration') -or $c.orchestration.sharedRevision -cne $Context.SHARED_SHA) {
+        throw 'Check the repository and immutable toolkit pin in the dispatched .clc/release.json.'
+    }
+    return (Get-ClcDeploymentRoute $c @{identity=@{channel=$Context.TARGET}}).targetId
 }

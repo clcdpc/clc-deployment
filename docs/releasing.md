@@ -2,9 +2,9 @@
 
 The repository uses one version for the PowerShell toolkit and `Clc.Deployment.AspNetCore`. See [Releases](https://github.com/clcdpc/clc-deployment/releases) for versions actually published from this clean-history repository. The release tag is authoritative: for example, `v0.1.0-beta.3` builds both artifacts as `0.1.0-beta.3`, and `v0.1.0` builds both as `0.1.0`. Do not edit `VERSION` or the source module manifest to release; they retain the untagged development fallback.
 
-## Planned v0.1.0-beta.20
+## Preparing v0.1.0-beta.21
 
-Package contract 4 and companion contracts version 2 introduce optional predeployment validation with application-owned diagnostics and exact readiness based on the running release. The deployment engine records cutover when it can first affect IIS and verifies application backups for file recovery. Existing sites and pools can adopt fresh deployment records after the old records are archived. The reusable workflow publishes first and passes the verified digest directly to metadata routing and the dedicated deployment job. [SSRS Web adoption](shared-release-orchestration.md#ssrs-web-adoption)
+After review and merge, confirm the protected master SHA and checks, verify the intended tag and package version are unused and review the publication controls below. A release operator can then push only the reviewed version tag. Verify the release manifest, both asset digests and matching companion on NuGet after signing and indexing. Use the actual release commit in [consumer pins](shared-release-orchestration.md#upgrade-a-pin). The untagged candidate tests exercise the intended version without publishing.
 
 ## Version identity
 
@@ -42,7 +42,7 @@ Maintain these controls and verify them before publishing the toolkit and compan
 - Protect `v*` tags with a repository ruleset: restrict who may create them, prohibit updates/deletion, and apply the organization's required review/bypass policy. Require reviewed changes to the release workflow and version/build metadata on `master`.
 - Verify the repository plan and organization policy support the required environment reviewers and tag rules. The workflow does not create or weaken these settings.
 
-The current repository, toolkit source and companion package use the MIT License, matching the companion package expression. The previously published `0.1.0-beta.2` artifacts came from the predecessor repository and remain licensed under AGPL-3.0-only; their source revision is not part of this repository. Consumer teams own acceptance for their applications. SSRS Web integration and actual Windows Server 2022/IIS commissioning remain **NOT RUN**. [MIT License](../LICENSE) · [IIS acceptance](iis-verification.md)
+The current repository, toolkit source and companion package use the MIT License, matching the companion package expression. The previously published `0.1.0-beta.2` artifacts came from the predecessor repository and remain licensed under AGPL-3.0-only; their source revision is not part of this repository. Consumer teams own acceptance for their applications. Live acceptance for this candidate remains **NOT RUN**. [MIT License](../LICENSE) · [IIS acceptance](iis-verification.md)
 
 ## Publication conflicts and time limits
 

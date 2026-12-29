@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string] $TargetId,
     [Parameter(Mandatory)][ValidateSet('DEV','Production')][string] $Target,
     [Parameter(Mandatory)][ValidateSet('Preview','Initialize','Validate')][string] $Operation,
+    [switch] $AdoptExisting,
     [string] $SiteName,
     [string] $ApplicationPoolName,
     [string] $HttpsBindingsOverride
@@ -24,6 +25,7 @@ try {
     $env:CLC_RUNTIME_PASSWORD=$null
     . "$PSScriptRoot/Release.Common.ps1"
     $canSanitize=$true
+    Assert-ClcCommissioningOptions $Target $Operation $AdoptExisting $SiteName $ApplicationPoolName $HttpsBindingsOverride
     $configuration=Read-ClcConsumerConfiguration $ConfigurationPath
     if ($configuration.repository -cne $env:GITHUB_REPOSITORY -or $TargetId -cne ($configuration.applicationId+'-'+$Target.ToLowerInvariant())) {
         Stop-ClcError Clc.TargetMismatch 'The admitted environment differs from the protected consumer configuration.'
@@ -45,26 +47,40 @@ try {
     } else {
         if ($SiteName) { $parameters.SiteName=$SiteName }
         if ($ApplicationPoolName) { $parameters.ApplicationPoolName=$ApplicationPoolName }
-        if ($configuration.Contains('commissioning')) {
-            foreach ($name in $configuration.commissioning.Keys) { $parameters[$name]=$configuration.commissioning[$name] }
-        }
-        $bindingJson=if ($HttpsBindingsOverride) { $HttpsBindingsOverride } else { $env:CLC_HTTPS_BINDINGS }
-        if ($bindingJson) {
-            try {
-                if ($bindingJson.Length -gt 8192) { throw 'Binding input exceeds its bound.' }
-                $document=[Text.Json.JsonDocument]::Parse($bindingJson)
+        if ($AdoptExisting) {
+            $parameters.AdoptExisting=$true
+        } else {
+            if ($configuration.Contains('commissioning')) {
+                foreach ($name in $configuration.commissioning.Keys) { $parameters[$name]=$configuration.commissioning[$name] }
+            }
+            $bindingJson=if ($HttpsBindingsOverride) { $HttpsBindingsOverride } else { $env:CLC_HTTPS_BINDINGS }
+            if ($bindingJson) {
                 try {
-                    if ($document.RootElement.ValueKind -ne 'Array') { throw 'Binding input must be an array.' }
-                    $parameters.HttpsBindings=ConvertFrom-ClcJsonElement $document.RootElement
-                } finally { $document.Dispose() }
-            } catch { Stop-ClcError Clc.HttpsBinding 'Supply a JSON array of HTTPS binding objects.' }
+                    if ($bindingJson.Length -gt 8192) { throw 'Binding input exceeds its bound.' }
+                    $document=[Text.Json.JsonDocument]::Parse($bindingJson)
+                    try {
+                        if ($document.RootElement.ValueKind -ne 'Array') { throw 'Binding input must be an array.' }
+                        $parameters.HttpsBindings=ConvertFrom-ClcJsonElement $document.RootElement
+                    } finally { $document.Dispose() }
+                } catch { Stop-ClcError Clc.HttpsBinding 'Supply a JSON array of HTTPS binding objects.' }
+            }
         }
         $result=Initialize-ClcDeploymentHost @parameters -Operation $Operation
-        $success=$result.status -cin @('Preview','InitializedNeedsConfiguration','AlreadyInitialized')
+        $success=$result.status -cin @('Preview','InitializedNeedsConfiguration','AlreadyInitialized','Adopted')
     }
     $summary+=@("**Status** $(ConvertTo-ClcSummaryText $result.status)",
         "**Application** $(ConvertTo-ClcSummaryText $result.applicationId) · **Target** $(ConvertTo-ClcSummaryText $result.targetId)")
-    if ($Operation -cne 'Validate' -and $result.status -cin @('Preview','InitializedNeedsConfiguration')) {
+    if ($AdoptExisting -and $result.status -cin @('Preview','Adopted')) {
+        $summary+=@('',"Preserve site $(ConvertTo-ClcSummaryText $result.site) and pool $(ConvertTo-ClcSummaryText $result.applicationPool), bindings, permissions and operational settings.")
+        if ($result.status -ceq 'Preview') {
+            $summary+='### Planned deployment records'
+            $records=$result.planned
+        } else {
+            $summary+='### Created deployment records'
+            $records=$result.created
+        }
+        foreach ($record in $records) { $summary+="- $(ConvertTo-ClcSummaryText $record)" }
+    } elseif ($Operation -cne 'Validate' -and $result.status -cin @('Preview','InitializedNeedsConfiguration')) {
         $preview=$result.status -ceq 'Preview'
         $iis=$result.iis
         $provisioning=if ($result.configurationProvisioned) { 'Completed' } elseif ($result.provisionApplicationConfiguration) { 'Planned' } else { 'Deferred' }

@@ -14,7 +14,8 @@ $repository = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'Distribution.Common.ps1')
 $dotnet = [IO.Path]::GetFullPath($DotnetPath)
 if (-not [IO.File]::Exists($dotnet)) { throw 'The pinned .NET SDK executable was not found.' }
-if ((& $dotnet --version).Trim() -cne '10.0.403' -or $LASTEXITCODE -ne 0) { throw 'The ASP.NET Core companion requires the pinned .NET SDK 10.0.403.' }
+. "$PSScriptRoot/Sdk.Common.ps1"
+Assert-ClcSdkVersion (& $dotnet --version) $LASTEXITCODE
 
 $version = if ($ReleaseVersion) { Assert-DistVersion $ReleaseVersion; $ReleaseVersion } else { Get-DistVersionFromBytes ([IO.File]::ReadAllBytes((Join-Path $repository 'VERSION'))) }
 if (-not $SourceCommit) { $SourceCommit = Get-DistGit $repository @('rev-parse','HEAD') }

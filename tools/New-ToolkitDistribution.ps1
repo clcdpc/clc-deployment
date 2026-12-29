@@ -29,7 +29,7 @@ try {
         if ($entry.FullName -ceq 'VERSION') { $versionBytes=$bytes }
         if ($entry.FullName.StartsWith('src/Clc.Deployment/',[StringComparison]::Ordinal)) {
             $relative=$entry.FullName.Substring(19)
-            if ($relative -cnotmatch '^(Clc\.Deployment\.ps[dm]1|(Private|Public)/[A-Za-z0-9.-]+\.ps1)$') { throw 'Unexpected module runtime dependency.' }
+            if ($relative -cnotmatch '^(Clc\.Deployment\.ps[dm]1|Private/ReleaseTag\.cs|(Private|Public)/[A-Za-z0-9.-]+\.ps1)$') { throw 'Unexpected module runtime dependency.' }
             $module.Add([ordered]@{path=$relative;length=[long]$bytes.Length;sha256=(Get-DistHash $bytes)})
             $payload['Clc.Deployment/'+$relative]=$bytes
         }

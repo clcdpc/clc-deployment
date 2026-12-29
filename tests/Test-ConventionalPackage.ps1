@@ -2,7 +2,8 @@ param([Parameter(Mandatory)][string] $DotnetPath, [Parameter(Mandatory)][string]
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path $PSScriptRoot -Parent
-if ((& $DotnetPath --version) -cne '10.0.403') { throw 'Expected the pinned SDK.' }
+. "$repository/tools/Sdk.Common.ps1"
+Assert-ClcSdkVersion (& $DotnetPath --version) $LASTEXITCODE
 if (Test-Path -LiteralPath $Work) { throw 'Select a new qualification directory.' }
 $env:CLC_PINNED_DOTNET = $DotnetPath
 $env:GH_TOKEN = 'fixture-token'
@@ -72,12 +73,13 @@ try {
     [IO.File]::WriteAllText($props, @'
 <Project>
   <PropertyGroup Condition="'$(Configuration)|$(RuntimeIdentifier)|$(RestoreLockedMode)' == 'Release|win-x64|true'">
-    <NuGetLockFilePath>release.lock.json</NuGetLockFilePath>
+    <NuGetLockFilePath>Dependency Locks/release.lock.json</NuGetLockFilePath>
   </PropertyGroup>
 </Project>
 '@)
     foreach ($project in @('App','Tests')) {
-        $selected = Join-Path $source "$project/release.lock.json"
+        $directory = [IO.Directory]::CreateDirectory((Join-Path $source "$project/Dependency Locks"))
+        $selected = Join-Path $directory.FullName 'release.lock.json'
         $message = if ($project -ceq 'App') { 'Application dependency lock is required.' } else { 'Test project dependency lock is required.' }
         Assert-FixtureFailure "missing-selected-lock-$project" $message
         if ([IO.File]::Exists($selected) -or (Test-Path -LiteralPath (Join-Path $source 'App/obj/project.assets.json'))) {
@@ -88,11 +90,12 @@ try {
     }
     $captureLock = Join-Path $toolkit 'tools/release/Get-ClcDependencyLockSha256.ps1'
     $defaultHash = & $captureLock -SourceRoot $source -RelativePath 'App/packages.lock.json'
-    $selectedHash = & $captureLock -SourceRoot $source -RelativePath 'App/release.lock.json'
+    $selectedLock = Join-Path $source 'App/Dependency Locks/release.lock.json'
+    $selectedHash = (Get-FileHash -LiteralPath $selectedLock).Hash.ToLowerInvariant()
     if ($defaultHash -ceq $selectedHash) { throw 'The custom and default lock fixtures must have different bytes.' }
     Invoke-FixturePackage 'selected-locks'
     Assert-FixtureLock 'selected-locks' $selectedHash
-    $qualified = @{QualifiedPublishRoot=(Join-Path $Work 'selected-locks/publish'); SdkVersion='10.0.403'}
+    $qualified = @{QualifiedPublishRoot=(Join-Path $Work 'selected-locks/publish'); SdkVersion=(Get-ClcSdkPin).version}
     Invoke-FixturePackage 'prequalified-custom' ($qualified + @{DependencyLockSha256=$selectedHash})
     Assert-FixtureLock 'prequalified-custom' $selectedHash
     [IO.File]::Delete($props)
@@ -112,7 +115,14 @@ try {
         }
     }
 
-    $test = Join-Path $source 'Tests/ProbeTests.cs'
+    # Keep a passing project first. Its TRX must never mask the second project.
+    $second=[IO.Directory]::CreateDirectory((Join-Path $source 'Second'))
+    Get-ChildItem -LiteralPath "$fixture/Tests" -File | Copy-Item -Destination $second.FullName
+    $config.Remove('testProject')
+    $config.testProjects=@('Tests/Probe.Tests.csproj','Second/Probe.Tests.csproj')
+    Invoke-FixturePackage 'multiple'
+    Assert-FixtureLock 'multiple' $defaultHash
+    $test = Join-Path $source 'Second/ProbeTests.cs'
     [IO.File]::WriteAllText($test, [IO.File]::ReadAllText($test).Replace('v1-2-3-dev-1','wrong-release'))
     Assert-FixtureFailure 'failing-test' 'Application qualification failed.'
 
@@ -123,19 +133,36 @@ try {
         Assert-FixtureFailure $name 'No application tests passed.'
     }
     [IO.File]::WriteAllText($test, $originalTest)
-    $lock = Join-Path $source 'Tests/packages.lock.json'
+    $lock = Join-Path $source 'Second/packages.lock.json'
     [IO.File]::WriteAllText($lock, [IO.File]::ReadAllText($lock).Replace('net10.0/win-x64','net10.0/linux-x64'))
     Assert-FixtureFailure 'invalid-lock' 'Locked test restore failed.'
 
-    $config.Remove('testProject')
+    $config.Remove('testProjects')
+    [IO.File]::WriteAllText((Join-Path $source 'Directory.Build.targets'), @'
+<Project>
+  <Target Name="ChangeLock" AfterTargets="Publish">
+    <WriteLinesToFile File="$(MSBuildProjectDirectory)/packages.lock.json" Lines="changed" />
+  </Target>
+</Project>
+'@)
+    Assert-FixtureFailure 'modified-lock' 'Qualification changed a selected dependency lock.'
+    [IO.File]::Delete((Join-Path $source 'Directory.Build.targets'))
+    Copy-Item -LiteralPath "$fixture/App/packages.lock.json" -Destination "$source/App/packages.lock.json" -Force
     $namedLock = Join-Path $source 'App/packages.Probe.lock.json'
-    Copy-Item -LiteralPath (Join-Path $source 'App/release.lock.json') -Destination $namedLock
+    Copy-Item -LiteralPath $selectedLock -Destination $namedLock
     $namedHash = & $captureLock -SourceRoot $source -RelativePath 'App/packages.Probe.lock.json'
+    $projectPath=Join-Path $source 'App/Probe.csproj'
+    [IO.File]::WriteAllText($projectPath,[IO.File]::ReadAllText($projectPath).Replace('</PropertyGroup>', @'
+    <AssemblyName Condition="'$(ClcIdentityKind)' == 'Release'">$(MSBuildProjectName).Web</AssemblyName>
+  </PropertyGroup>
+'@))
     Invoke-FixturePackage 'app-only'
+    if (-not [IO.File]::Exists((Join-Path $Work 'app-only/publish/Probe.Web.dll'))) { throw 'Expected the evaluated assembly name.' }
     Assert-FixtureLock 'app-only' $namedHash
     $qualified.QualifiedPublishRoot = Join-Path $Work 'app-only/publish'
+    $qualified.ApplicationEntryPoint = 'Probe.Web.dll'
     # Packaging can run after the producer's restore inputs are gone.
-    foreach ($name in @('packages.lock.json','packages.Probe.lock.json','release.lock.json')) {
+    foreach ($name in @('packages.lock.json','packages.Probe.lock.json','Dependency Locks/release.lock.json')) {
         [IO.File]::Delete((Join-Path $source "App/$name"))
     }
     Invoke-FixturePackage 'prequalified-retained' ($qualified + @{DependencyLockSha256=$namedHash})
@@ -176,9 +203,13 @@ try {
         $libraryHash = (Get-FileHash -LiteralPath $libraryLock).Hash.ToLowerInvariant()
         [IO.File]::WriteAllText((Join-Path $app 'release.lock.json'), [IO.File]::ReadAllText($applicationLock) + [Environment]::NewLine)
         & ([scriptblock]::Create($step.Groups[1].Value))
-        if ((Get-Content -LiteralPath $env:GITHUB_OUTPUT) -cne "lock_sha256=$applicationHash" -or
+        $outputs=@(Get-Content -LiteralPath $env:GITHUB_OUTPUT)
+        $assets=Join-Path $app 'obj/project.assets.json'
+        if ($outputs.Count -ne 3 -or $outputs -cnotcontains "lock_sha256=$applicationHash" -or
+            $outputs -cnotcontains 'lock=src/Example/qualified.lock.json' -or
+            $outputs -cnotcontains "assets=$assets" -or -not [IO.File]::Exists($assets) -or
             $applicationHash -ceq $libraryHash -or (Get-FileHash -LiteralPath $libraryLock).Hash.ToLowerInvariant() -cne $libraryHash) {
-            throw 'The example must record the selected application lock and preserve the referenced project lock.'
+            throw 'The example must record the selected application lock, digest and assets and preserve the referenced project lock.'
         }
         Write-Host 'Prequalified example restored the application and its referenced project with distinct locks.'
     } finally { Pop-Location }

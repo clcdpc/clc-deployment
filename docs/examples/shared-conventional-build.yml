@@ -1,4 +1,4 @@
-# Consumer .github/workflows/build.yml. Replace every synthetic SHA with the
+# Consumer .github/workflows/release.yml. Replace every synthetic SHA with the
 # same reviewed immutable revision and set orchestration.sharedRevision to it.
 name: Application release
 on:
