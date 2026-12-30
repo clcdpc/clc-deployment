@@ -6,9 +6,9 @@ The runner stages the package, runs any application-supplied configuration valid
 
 Use one native ProgramData directory and a dedicated IIS site and one-worker pool per application and server. Keep DEV and Production on separate servers. The toolkit replaces only `Application`. Operational configuration, keys, logs, and other persistent data belong outside that directory. Administrators manage IIS, access, credentials, certificates, and deployment inputs.
 
-Branch and tag protection is the default. See [private repository compatibility](docs/github-setup.md#private-repository-compatibility) for the administrator opt-in when GitHub cannot enforce those rules.
+Start with [IIS application onboarding](docs/github-setup.md#onboard-an-iis-application). CLC provisions GitHub controls through [clc-github-policies](https://github.com/clcdpc/clc-github-policies). Independent provisioning is supported. Keep branch and tag protection wherever available. See [private repository compatibility](docs/github-setup.md#private-repository-compatibility) for the explicit administrator opt-in.
 
-Start with the [consumer files and dependency locks](docs/shared-release-orchestration.md), then follow the [host setup guide](docs/setup-guide.md) and the [deployment and recovery guide](docs/deployment.md). See the [PowerShell contracts](docs/contracts.md), [ASP.NET Core integration](docs/aspnetcore-integration.md), and [GitHub release workflows](docs/shared-release-orchestration.md).
+The [optional GitHub diagnostic](docs/github-setup-check.md) checks settings. [Consumer verification](docs/shared-release-orchestration.md#verify-a-consumer) checks workflow integration and packaging. Follow the [host setup guide](docs/setup-guide.md) and [deployment and recovery guide](docs/deployment.md) for IIS. See the [PowerShell contracts](docs/contracts.md) and [ASP.NET Core integration](docs/aspnetcore-integration.md).
 
 Use an [immutable checkout or verified toolkit distribution](docs/installation.md). Application packages use contract 4. Toolkit distributions use format 4. [Release details](docs/releasing.md)
 
