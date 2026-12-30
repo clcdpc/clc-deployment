@@ -45,7 +45,7 @@ function Require-Strings($Object, [string[]] $Names) {
     Require-Fields $Object $Names
     foreach ($name in $Names) { if ($Object[$name] -isnot [string] -or [string]::IsNullOrWhiteSpace($Object[$name])) { Uncertain 'Malformed string API setting.' } }
 }
-function Read-CapabilityJson([string] $Content) {
+function Read-RunnerJson([string] $Content) {
     # ConvertFrom-Json alone silently accepts the last of two conflicting properties.
     $options = [System.Text.Json.JsonDocumentOptions]@{ AllowDuplicateProperties=$false; MaxDepth=50 }
     [System.Text.Json.JsonDocument]::Parse($Content,$options).Dispose()
@@ -59,7 +59,7 @@ function Read-GitHub([string] $Path) {
     if ($response.StatusCode -ne 200) {
         if ($response.StatusCode -eq 404 -and $response.Content.Length -le 65536 -and
             $Path -cmatch '\A/orgs/[^/]+/actions/runner-groups/[1-9][0-9]*/hosted-runners\?per_page=100&page=1\z') {
-            try { $body = Read-CapabilityJson $response.Content } catch { $body = $null }
+            try { $body = Read-RunnerJson $response.Content } catch { $body = $null }
             if ($body -is [Collections.IDictionary] -and $body['message'] -is [string] -and
                 $body.message.Equals('GitHub hosted runners are not supported for this organization') -and
                 ($body['status'] -is [string] -or $body['status'] -is [long]) -and
@@ -96,7 +96,7 @@ function Read-GitHub([string] $Path) {
     }
     if ($response.Content.Length -gt 4194304) { Uncertain 'API response exceeds inspection bound.' }
     try {
-        if ($Path -ceq "/orgs/$owner") { $data = Read-CapabilityJson $response.Content }
+        if ($Path.StartsWith('/orgs/',[StringComparison]::Ordinal)) { $data = Read-RunnerJson $response.Content }
         else { $data = ConvertFrom-Json -InputObject $response.Content -AsHashtable -NoEnumerate -Depth 50 }
     } catch { Uncertain 'Malformed GitHub JSON response.' }
     @{ Data=$data; Next=([string]($response.Headers['Link'] -join ',') -match 'rel="?next"?') }

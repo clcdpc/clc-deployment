@@ -493,6 +493,7 @@ Describe 'GitHub setup inspection' {
         @{Kind='wrong status';Code=404},@{Kind='missing status';Code=404},@{Kind='array';Code=404},
         @{Kind='duplicate';Code=404},@{Kind='oversize';Code=404},@{Kind='ambiguous';Code=404},
         @{Kind='network';Code=0},@{Kind='conflicting inventory';Code=404},@{Kind='malformed denial';Code=404}
+        @{Kind='duplicate inventory';Code=200},@{Kind='trailing comma';Code=200}
     ) {
         $httpStatus[$hosted]=$Code
         switch ($Kind) {
@@ -508,6 +509,8 @@ Describe 'GitHub setup inspection' {
             ambiguous { $errors[$hosted]=$unsupported.Replace('organization','organization PRIVATE-DETAIL') }
             'conflicting inventory' { $errors[$hosted]=$unsupported.Replace('{','{"total_count":1,') }
             'malformed denial' { $errors[$hosted]=$unsupported.TrimEnd('}') }
+            'duplicate inventory' { $errors[$hosted]='{"total_count":1,"runners":[{"id":4}],"total_count":0,"runners":[]}' }
+            'trailing comma' { $errors[$hosted]='{"total_count":0,"runners":[],}' }
             network { $httpStatus.Remove($hosted); $api.Remove($hosted) }
         }
         $row=Row (Invoke-Check) 'Runner group'
@@ -527,6 +530,7 @@ Describe 'GitHub setup inspection' {
         @{Kind='runner denial';Expected='HTTP 404'},@{Kind='visibility';Expected='Unknown repository'},
         @{Kind='conflict';Expected='visibility'},@{Kind='Windows';Expected='default labels'},
         @{Kind='self-hosted';Expected='default labels'}
+        @{Kind='duplicate runner list';Expected='Malformed GitHub JSON'}
     ) {
         $api[$org].plan=@{name='free'}
         switch ($Kind) {
@@ -535,6 +539,10 @@ Describe 'GitHub setup inspection' {
             'runner denial' { $httpStatus[$members]=404 }
             visibility { $group.visibility='unknown' }
             conflict { $api[$repoAccess].repositories[0].visibility='public' }
+            'duplicate runner list' {
+                $httpStatus[$members]=200
+                $errors[$members]='{"total_count":0,"runners":[],"runners":[]}'
+            }
             default { ($api[$members].runners[0].labels | Where-Object name -eq $Kind).type='custom' }
         }
         Row (Invoke-Check) 'Runner group' | Should -Match "^\| CHECK MANUALLY.*$Expected"
