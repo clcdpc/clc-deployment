@@ -2,9 +2,9 @@
 
 The repository uses one version for the PowerShell toolkit and `Clc.Deployment.AspNetCore`. See [Releases](https://github.com/clcdpc/clc-deployment/releases) for versions actually published from this clean-history repository. The release tag is authoritative: for example, `v0.1.0-beta.3` builds both artifacts as `0.1.0-beta.3`, and `v0.1.0` builds both as `0.1.0`. Do not edit `VERSION` or the source module manifest to release; they retain the untagged development fallback.
 
-## Preparing v0.1.0-beta.22
+## Preparing v0.1.0-beta.23
 
-This candidate adds [private consumer compatibility](github-setup.md#private-repository-compatibility) for repositories without native branch and tag enforcement. The toolkit's own publication controls below stay unchanged. Beta.21 consumer pins remain usable. [Upgrade instructions](shared-release-orchestration.md#upgrade-a-pin)
+Beta.23 moves deployment and commissioning to [two shared organization runner groups](github-setup.md#5-register-deployment-runners). Coordinate the [runner migration](github-setup.md#migrate-repository-runners) with clc-github-policies and consumer owners. The setup diagnostic now derives the group and drops the optional group input. Beta.22 private compatibility and contract 4 remain in place. Existing pins keep their previous routing. [Upgrade instructions](shared-release-orchestration.md#upgrade-a-pin)
 
 After review and merge, confirm the protected master SHA and checks, verify the intended tag and package version are unused and review the publication controls below. A release operator can then push only the reviewed version tag. Verify the release manifest, both asset digests and matching companion on NuGet after signing and indexing. Use the actual release commit in [consumer pins](shared-release-orchestration.md#upgrade-a-pin). The untagged candidate tests exercise the intended version without publishing.
 

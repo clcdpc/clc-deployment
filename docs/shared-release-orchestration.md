@@ -4,7 +4,7 @@
 
 Use the conventional build for a single framework-dependent .NET 10 web application on win-x64 with in-process IIS hosting. The [example project](examples/Example.csproj) can target `net10.0` or `net10.0-windows`. Include referenced projects as usual. Choose the custom path if you need specialized SQL, browser or accessibility qualification, a different pinned SDK, or a custom publish layout.
 
-1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. Use the matching exact version of the [companion](aspnetcore-integration.md). The beta.22 version is a candidate until published.
+1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. Use the matching exact version of the [companion](aspnetcore-integration.md). The beta.23 version is a candidate until published.
 2. Choose an application ID, independently of the repository name. For repository `clc-api`, ID `api` gives `%ProgramData%\clc-api`, `api-dev` and `api-production`. The same `clc-<application-id>` rule applies everywhere.
 3. Install these files, substituting the repository, ID, project paths, DEV runtime and pin. Record your application checks and prerequisites alongside them.
 
@@ -21,7 +21,7 @@ For a custom producer use the [prequalified configuration](examples/shared-prequ
 
 ## Create and maintain the locks
 
-Use the exact SDK from [sdk.lock.json](../tools/sdk.lock.json) (10.0.405 for beta.22). If the consumer's `global.json` cannot resolve that version, align the pins or use a prequalified producer. Run from the consumer root with the selected SDK. Include each configured test project in `$projects`, or just the application when there are none.
+Use the exact SDK from [sdk.lock.json](../tools/sdk.lock.json) (10.0.405 for beta.23). If the consumer's `global.json` cannot resolve that version, align the pins or use a prequalified producer. Run from the consumer root with the selected SDK. Include each configured test project in `$projects`, or just the application when there are none.
 
 ```powershell
 $projects = 'src/Example/Example.csproj', 'tests/Example.Tests/Example.Tests.csproj'
@@ -91,8 +91,8 @@ Configure [GitHub access, protections and runners](github-setup.md) and [commiss
 The tagged consumer workflow calls `application-release.yml` after its required qualification and successful package upload. The reusable workflow handles publication, routing and deployment:
 
 1. The GitHub-hosted publication job verifies the current tag and source, qualified producer job, artifact digest, package digest and compiled identity. It publishes the exact `release.zip` to an immutable GitHub Release. The producer uses the documented GitHub Actions artifact API media type.
-2. The GitHub-hosted routing job reads the published asset metadata and compares its digest with the successful publication job's output. It selects the target from the verified consumer configuration and release channel.
-3. The dedicated target job checks the same configuration and release digest, downloads `release.zip` from the GitHub Release, and invokes the pinned toolkit with the verified archive and identity. Both the GitHub target queue and the target lock serialize deployment and commissioning as applicable.
+2. The GitHub-hosted routing job reads the published asset metadata and compares its digest with the successful publication job's output. It derives the application target and environment from the verified configuration and channel. Commissioning and deployment select the same [runner group](github-setup.md#5-register-deployment-runners) by channel alone, even when DEV uses a Production runtime. Beta and RC stop after hosted routing.
+3. The dedicated target job checks the same configuration and release digest, downloads `release.zip` from the GitHub Release, and invokes the pinned toolkit with the verified archive and identity. Commissioning and deployment share the repository's per-target concurrency queue. GitHub concurrency does not coordinate separate repositories. The single runner service executes one job at a time on the server. The file lock still protects deployment and recovery.
 
 The publication digest flows between jobs inside the same pinned reusable workflow. The platform's OIDC job identity binds the caller, run and toolkit revision. Production also requires the stable tag commit to be in `master` history, including under the [private repository exception](github-setup.md#private-repository-compatibility). Under the repository's release authorization, the workflow receives its GitHub token and selects the target without checking out consumer code on the elevated runner. Only package code that completed qualification can run as an optional validator or be installed.
 
@@ -114,7 +114,7 @@ The GitHub.com commissioning caller has only contents read permission. The hoste
 
 In a consumer PR, change all reusable workflow and custom toolkit checkout references, the configuration revision and the exact PackageReference together. Regenerate the affected locks and review any manual metadata. Run the full consumer check locally against the selected checkout before merging, or dispatch the verification caller on the upgrade branch when available. Confirm normal application tests, validator behavior if enabled and real readiness integration in the consumer. After review, follow the normal DEV release and [acceptance procedure](iis-verification.md) before Production.
 
-Beta.21 users can continue on their published pins. For beta.22 the conventional workflows need only the normal upgrade above. Protected repositories need no new setting.
+Before adopting beta.23 coordinate the [runner cutover](github-setup.md#migrate-repository-runners). Earlier pins require their original label-based routing. No consumer routing settings are needed.
 
 For [private compatibility](github-setup.md#private-repository-compatibility), remove consumer conditions that skip unprotected refs. Conventional build, publication, routing, deployment and commissioning read the opt-in directly. Custom producers must also map the repository variable in the step that invokes `New-ClcApplicationPackage.ps1`, as in the [prequalified example](examples/shared-prequalified-build.yml).
 
