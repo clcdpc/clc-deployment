@@ -11,15 +11,15 @@ BeforeAll {
             "$base/rulesets/1" = @{id=1;target='tag';enforcement='active';bypass_actors=@(@{actor_id=42;actor_type='Team';bypass_mode='always'});conditions=@{ref_name=@{include=@('refs/tags/v*');exclude=@()}};rules=@(@{type='creation'})}
             "$base/rulesets/3" = @{id=3;target='tag';enforcement='active';bypass_actors=@();conditions=@{ref_name=@{include=@('refs/tags/v*');exclude=@()}};rules=@(@{type='update'},@{type='deletion'})}
             "$base/environments?per_page=100&page=1" = @{total_count=1;environments=@(@{name='example-dev';deployment_branch_policy=@{protected_branches=$false;custom_branch_policies=$true};protection_rules=@(@{type='branch_policy'})})}
-            '/orgs/example-org/actions/runner-groups?per_page=100&page=1' = @{total_count=1;runner_groups=@(@{id=5;name='example-dev';visibility='selected';allows_public_repositories=$false;restricted_to_workflows=$true;selected_workflows=@('example-org/example/.github/workflows/deploy.yml@refs/heads/master')})}
-            '/orgs/example-org/actions/runner-groups/5/repositories?per_page=100&page=1' = @{total_count=1;repositories=@(@{full_name='example-org/example'})}
-            "$base/actions/runners?per_page=100&page=1" = @{total_count=1;runners=@(@{status='online';labels=@(@{name='self-hosted'},@{name='Windows'},@{name='X64'},@{name='example-dev'})})}
+            '/orgs/example-org/actions/runner-groups?per_page=100&page=1' = @{total_count=1;runner_groups=@(@{id=5;name='clc-deployment-dev';inherited=$false;visibility='selected';allows_public_repositories=$false})}
+            '/orgs/example-org/actions/runner-groups/5/repositories?per_page=100&page=1' = @{total_count=1;repositories=@(@{id=123;full_name='example-org/example';private=$true})}
+            '/orgs/example-org/actions/runner-groups/5/runners?per_page=100&page=1' = @{total_count=1;runners=@(@{id=7;status='online';busy=$false;os='windows';labels=@(@{name='X64';type='read-only'})})}
+            '/orgs/example-org/actions/runner-groups/5/hosted-runners?per_page=100&page=1' = @{total_count=0;runners=@()}
             $base = @{id=123;full_name='example-org/example';private=$true;visibility='private'}
             "$base/environments/example-dev/deployment-branch-policies?per_page=100&page=1" = @{total_count=2;branch_policies=@(@{type='branch';name='master'},@{type='tag';name='v*.*.*-dev.*'})}
             "$base/environments/example-production/deployment-branch-policies?per_page=100&page=1" = @{total_count=2;branch_policies=@(@{type='branch';name='master'},@{type='tag';name='v*.*.*'})}
             "$base/environments/example-dev/variables?per_page=30&page=1" = @{total_count=1;variables=@(@{name='CLC_RUNTIME_ACCOUNT';value='PRIVATE-DO-NOT-PRINT'})}
             "$base/environments/example-production/variables?per_page=30&page=1" = @{total_count=1;variables=@(@{name='CLC_RUNTIME_ACCOUNT';value='PRIVATE-DO-NOT-PRINT'})}
-            "$base/actions/variables?per_page=30&page=1" = @{total_count=4;variables=@(@{name='GROUP';value='example-dev'},@{name='LABELS';value='Windows,example-dev,self-hosted,X64'},@{name='DEPLOYMENT_ENABLED';value='false'},@{name='UNRELATED';value='PRIVATE-DO-NOT-PRINT'})}
             "$base/immutable-releases" = @{enabled=$true;enforced_by_owner=$false}
         }
     }
@@ -54,6 +54,11 @@ Describe 'GitHub setup inspection' {
         $nextPages=$global:GitHubSetupTest.NextPages; $seenHeaders=$global:GitHubSetupTest.SeenHeaders
         $env:GITHUB_REPOSITORY_ID='123'; $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID=''
         $base='/repos/example-org/example'
+        $groupsPath='/orgs/example-org/actions/runner-groups?per_page=100&page=1'
+        $group=$api[$groupsPath].runner_groups[0]
+        $repoAccess='/orgs/example-org/actions/runner-groups/5/repositories?per_page=100&page=1'
+        $members='/orgs/example-org/actions/runner-groups/5/runners?per_page=100&page=1'
+        $hosted='/orgs/example-org/actions/runner-groups/5/hosted-runners?per_page=100&page=1'
         $tagList="$base/rulesets?includes_parents=true&targets=tag&per_page=100&page=1"
         $env:GITHUB_REPOSITORY='example-org/example'; $env:GITHUB_SERVER_URL='https://github.com'
         $env:GITHUB_TOKEN='DEFAULT-TEST-TOKEN'; $env:CLC_INSPECTION_TOKEN=''
@@ -94,7 +99,7 @@ Describe 'GitHub setup inspection' {
         foreach ($name in 'Branch protection','Tag protection') {
             Row $result $name | Should -Match '^\| CHECK MANUALLY.*Accepted private repository exemption'
         }
-        $api["$base/actions/runners?per_page=100&page=1"].runners[0].status='offline'
+        $api[$members].runners[0].status='offline'
         $api["$base/immutable-releases"].enabled=$false
         $api["$base/environments/example-dev/variables?per_page=30&page=1"]=@{total_count=0;variables=@()}
         $result=Invoke-Check
@@ -350,23 +355,72 @@ Describe 'GitHub setup inspection' {
         $global:GitHubSetupTest.Api=New-ApiFixture; $api=$global:GitHubSetupTest.Api; $api['/repos/example-org/example/rulesets/1'].conditions.ref_name.exclude=@('refs/tags/v1*')
         Row (Invoke-Check) 'Tag protection' | Should -Match 'CHECK MANUALLY'
     }
-    It 'accepts repository-scoped runners without any organization group or repository variables' {
+    It 'checks group membership without repository runner labels, variables or workflow inputs' {
+        $api[$members].runners[0].busy=$true
         $result=Invoke-Check
-        Row $result 'Runners' | Should -Match '^\| CONFIGURED'
-        $result.Summary | Should -Not -Match '\| \[Runner group\]|Actions variables'
-        Should -Invoke Invoke-WebRequest -Times 0 -ParameterFilter { $Uri -match '/orgs/|/actions/variables|/contents/|/collaborators/' }
+        Row $result 'Runner group' | Should -Match '^\| CONFIGURED.*clc-deployment-dev.*online Windows x64'
+        Should -Invoke Invoke-WebRequest -Times 0 -ParameterFilter { $Uri -match '/actions/runners|/actions/variables|/contents/|/collaborators/' }
+        { Invoke-Check @{RunnerGroup='untrusted'} } | Should -Throw
+        { Invoke-Check @{Channel='dev'} } | Should -Throw
     }
     It 'leaves native Restrict actors and workflow review manual with direct links' {
         $result=Invoke-Check
         Row $result 'Restrict actors' | Should -Match 'CHECK MANUALLY.*settings/actions/policies'
         Row $result 'Workflow trigger' | Should -Match 'CHECK MANUALLY.*tagged consumer workflow'
     }
-    It 'accepts optional organization repository access without an exact workflow allowlist' {
-        $group=$api['/orgs/example-org/actions/runner-groups?per_page=100&page=1'].runner_groups[0]
-        $group.restricted_to_workflows=$false; $group.Remove('selected_workflows')
-        Row (Invoke-Check @{RunnerGroup='example-dev'}) 'Runner group' | Should -Match '^\| CONFIGURED'
-        $api['/orgs/example-org/actions/runner-groups/5/repositories?per_page=100&page=1'].repositories=@(); $api['/orgs/example-org/actions/runner-groups/5/repositories?per_page=100&page=1'].total_count=0
-        Row (Invoke-Check @{RunnerGroup='example-dev'}) 'Runner group' | Should -Match '^\| NEEDS CONFIGURATION'
+    It 'reports <Kind> in the channel group' -ForEach @(
+        @{Kind='wrong group';Expected='Missing organization group'}
+        @{Kind='inherited';Expected='organization-owned'}
+        @{Kind='duplicate';Expected='Ambiguous group'}
+        @{Kind='all';Expected='too broad'}
+        @{Kind='private';Expected='too broad'}
+        @{Kind='missing repository';Expected='missing from the group'}
+        @{Kind='public';Expected='blocks this public'}
+        @{Kind='empty';Expected='No self-hosted'}
+        @{Kind='multiple';Expected='ambiguous routing'}
+        @{Kind='hosted';Expected='unexpected GitHub-hosted'}
+        @{Kind='offline';Expected='offline'}
+        @{Kind='linux';Expected='OS is not Windows'}
+        @{Kind='arm';Expected='not x64'}
+    ) {
+        switch ($Kind) {
+            'wrong group' { $group.name='clc-deployment-production' }
+            'inherited' { $group.inherited=$true }
+            'duplicate' { $api[$groupsPath].runner_groups+=@{id=6;name=$group.name}; $api[$groupsPath].total_count++ }
+            'all' { $group.visibility='all' }
+            'private' { $group.visibility='private' }
+            'missing repository' { $api[$repoAccess].repositories[0].full_name='example-org/other' }
+            'public' { $api[$repoAccess].repositories[0].private=$false }
+            'empty' { $api[$members]=@{total_count=0;runners=@()} }
+            'multiple' { $api[$members].runners+=@{id=8;status='offline'}; $api[$members].total_count++ }
+            'hosted' { $api[$hosted]=@{total_count=1;runners=@(@{id=9})} }
+            'offline' { $api[$members].runners[0].status='offline' }
+            'linux' { $api[$members].runners[0].os='linux' }
+            'arm' { $api[$members].runners[0].labels[0].name='ARM64' }
+        }
+        Row (Invoke-Check) 'Runner group' | Should -Match "^\| NEEDS CONFIGURATION.*$Expected"
+    }
+    It 'accepts a selected public repository with public access enabled' {
+        $api[$repoAccess].repositories[0].private=$false
+        $group.allows_public_repositories=$true
+        Row (Invoke-Check) 'Runner group' | Should -Match '^\| CONFIGURED'
+    }
+    It 'keeps known group conflicts despite partial visibility' {
+        $httpStatus[$repoAccess]=403
+        $api[$members].runners[0].status='offline'
+        Row (Invoke-Check) 'Runner group' | Should -Match 'NEEDS CONFIGURATION.*offline.*HTTP 403'
+        $api[$members].runners[0].status='online'
+        Row (Invoke-Check) 'Runner group' | Should -Match 'CHECK MANUALLY.*HTTP 403.*clc-github-policies'
+        $httpStatus.Remove($repoAccess)
+        $api[$repoAccess].repositories[0].private=$false
+        $httpStatus[$members]=404
+        Row (Invoke-Check) 'Runner group' | Should -Match 'NEEDS CONFIGURATION.*public.*HTTP 404'
+    }
+    It 'does not infer architecture from custom labels or access from a stale repository name' {
+        $api[$members].runners[0].labels[0].type='custom'
+        Row (Invoke-Check) 'Runner group' | Should -Match 'CHECK MANUALLY.*architecture'
+        $api[$repoAccess].repositories[0].id=124
+        Row (Invoke-Check) 'Runner group' | Should -Match 'CHECK MANUALLY.*identity'
     }
     It 'reports missing environments, branch restrictions and human gates' -ForEach @(@{Kind='missing'},@{Kind='branch'},@{Kind='reviewer'},@{Kind='timer'}) {
         $environment=$api['/repos/example-org/example/environments?per_page=100&page=1'].environments[0]
@@ -391,10 +445,10 @@ Describe 'GitHub setup inspection' {
     ) {
         $inventory=$api['/repos/example-org/example/environments?per_page=100&page=1']
         $inventory.environments[0].name=$Target
-        $api['/repos/example-org/example/actions/runners?per_page=100&page=1'].runners[0].labels[3].name=$Target
+        $group.name='clc-deployment-'+$Channel.ToLowerInvariant()
         $result=Invoke-Check @{Channel=$Channel}
         Row $result 'Environment' | Should -Match '^\| CONFIGURED.*automatic version-tag deployment'
-        Row $result 'Runners' | Should -Match '^\| CONFIGURED'
+        Row $result 'Runner group' | Should -Match '^\| CONFIGURED'
         $inventory.environments+=@(@{name="$Target-commissioning";deployment_branch_policy=@{protected_branches=$true;custom_branch_policies=$false}})
         $inventory.total_count++
         (Invoke-Check @{Channel=$Channel}).Summary | Should -BeExactly $result.Summary
@@ -411,15 +465,10 @@ Describe 'GitHub setup inspection' {
         Row $result 'Environment' | Should -Match "^\| CHECK MANUALLY.*$Expected"
         $result.Summary | Should -Not -Match 'allows automatic version-tag deployment|PRIVATE-ERROR'
     }
-    It 'requires all labels on one online repository-accessible runner' -ForEach @(@{Kind='offline'},@{Kind='labels'}) {
-        $runner=$api['/repos/example-org/example/actions/runners?per_page=100&page=1'].runners[0]
-        if ($Kind -ceq 'offline') {$runner.status='offline'} else {$runner.labels=@(@{name='self-hosted'},@{name='Linux'})}
-        Row (Invoke-Check) 'Runners' | Should -Match '^\| NEEDS CONFIGURATION'
-    }
     It 'keeps denied read APIs manual without disclosing responses or tokens' -ForEach @(@{Code=401},@{Code=403},@{Code=404}) {
-        $httpStatus['/repos/example-org/example/actions/runners?per_page=100&page=1']=$Code
+        $httpStatus[$groupsPath]=$Code
         $result=Invoke-Check
-        Row $result 'Runners' | Should -Match "CHECK MANUALLY.*HTTP $Code"
+        Row $result 'Runner group' | Should -Match "CHECK MANUALLY.*HTTP $Code"
         $result.Summary | Should -Not -Match 'PRIVATE-ERROR|DEFAULT-TEST-TOKEN'
     }
     It 'uses an optional read-only inspection token without printing it' {
@@ -461,7 +510,7 @@ Describe 'Workflow and guide contract' {
         $example | Should -Match 'workflow_dispatch:'
         $example | Should -Match 'check-github-setup.yml@[a-f0-9]{40}'
         $workflow | Should -Match 'application_id:'
-        $workflow | Should -Not -Match 'expected_workflows:|runner_labels:|runner_group_variable:|additional_variable_names:'
+        $workflow | Should -Not -Match 'expected_workflows:|runner_labels:|runner_group|RunnerGroup|additional_variable_names:'
         $example | Should -Not -Match 'needs:|runs-on:|push:|pull_request:'
     }
     It 'keeps every reported setup-guide anchor valid and retains host and deployment instructions' {

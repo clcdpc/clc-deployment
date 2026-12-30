@@ -12,10 +12,6 @@ on:
       channel:
         type: string
         default: DEV
-      runner_group:
-        description: Optional organization group to inspect; repository runners need no group
-        type: string
-        default: ''
       check_release_immutability:
         type: boolean
         default: true
@@ -66,8 +62,7 @@ jobs:
           CLC_BRANCH: ${{ inputs.integration_branch }}
           CLC_APPLICATION: ${{ inputs.application_id }}
           CLC_CHANNEL: ${{ inputs.channel }}
-          CLC_RUNNER_GROUP: ${{ inputs.runner_group }}
           CLC_IMMUTABILITY: ${{ inputs.check_release_immutability }}
         run: |
           $env:GITHUB_REPOSITORY = $env:CLC_REPOSITORY
-          & ./github-setup-check/tools/github-setup-check/Check-GitHubSetup.ps1 -ApplicationId $env:CLC_APPLICATION -Channel $env:CLC_CHANNEL -IntegrationBranch $env:CLC_BRANCH -RunnerGroup $env:CLC_RUNNER_GROUP -CheckReleaseImmutability ([bool]::Parse($env:CLC_IMMUTABILITY))
+          & ./github-setup-check/tools/github-setup-check/Check-GitHubSetup.ps1 -ApplicationId $env:CLC_APPLICATION -Channel $env:CLC_CHANNEL -IntegrationBranch $env:CLC_BRANCH -CheckReleaseImmutability ([bool]::Parse($env:CLC_IMMUTABILITY))
