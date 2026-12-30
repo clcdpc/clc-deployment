@@ -1,23 +1,23 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $ApplicationId,
-    [ValidateSet('DEV','Production')][string] $Channel = 'DEV',
+    [string] $Channel = 'DEV',
     [ValidateNotNullOrEmpty()][string] $IntegrationBranch = 'master',
-    [string] $RunnerGroup = '',
     [string] $ReleaseTagPattern = 'v*',
     [bool] $CheckReleaseImmutability = $true
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../PrivateRepository.ps1"
+. "$PSScriptRoot/../DeploymentRunner.ps1"
 
 # The reusable workflow supplies repository identity from github.repository.
 if ($env:GITHUB_REPOSITORY -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'Invalid Actions repository context.' }
 if ($env:GITHUB_SERVER_URL -cne 'https://github.com') { throw 'Only GitHub.com is supported.' }
 if ($ApplicationId -cnotmatch '^[a-z0-9][a-z0-9-]{0,52}$' -or $IntegrationBranch -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_/-]{0,99}$' -or
-    $RunnerGroup.Length -gt 128 -or $RunnerGroup -match '[\x00-\x1f\x7f]' -or $ReleaseTagPattern -cne 'v*') { throw 'Invalid setup input.' }
+    $ReleaseTagPattern -cne 'v*') { throw 'Invalid setup input.' }
 $EnvironmentName = $ApplicationId + '-' + $Channel.ToLowerInvariant()
-$expectedLabels = @('self-hosted','Windows','X64',$EnvironmentName)
+$runnerGroup = Get-ClcDeploymentRunnerGroup $Channel
 $repository = $env:GITHUB_REPOSITORY
 $owner = $repository.Split('/')[0]
 $repoPath = '/repos/' + $repository
@@ -31,7 +31,6 @@ $headers = @{ Authorization='Bearer ' + $token; Accept='application/vnd.github+j
 $requestCount = 0
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $rows = [Collections.Generic.List[object]]::new()
-$group = $null
 
 function Uncertain([string] $Message) { throw [IO.InvalidDataException]::new($Message) }
 function Require-Fields($Object, [string[]] $Names) {
@@ -393,34 +392,66 @@ Add-Category 'Environment' '4-create-deployment-environments' "$repoUrl/settings
     Observation -Missing $missing -Manual $manual -Confirmed "$EnvironmentName allows automatic version-tag deployment and defines CLC_RUNTIME_ACCOUNT."
 }
 
-if ($RunnerGroup) {
-    Add-Category 'Runner group' '5-register-deployment-runners' $groupUrl "Organization Settings > Actions > Runner groups > $RunnerGroup > Repository access" 'Optional organization group grants the application repository access; labels select the runner.' {
-        $groups = Read-List "/orgs/$owner/actions/runner-groups" 'runner_groups'
-        foreach ($item in $groups) { Require-Fields $item @('id'); Require-Strings $item @('name') }
-        $found = @($groups | Where-Object { $_.name -ceq $RunnerGroup })
-        if (-not $found.Count) { return Observation -Missing 'Requested optional runner group does not exist.' }
-        if ($found.Count -ne 1 -or [string]$found[0].id -notmatch '^[1-9][0-9]*$') { Uncertain 'Ambiguous runner-group identity.' }
-        $group=$found[0]; Require-Strings $group @('visibility')
-        if ($group.visibility -ceq 'selected') {
-            $repos=Read-List "/orgs/$owner/actions/runner-groups/$($group.id)/repositories" 'repositories'
+Add-Category 'Runner group' '5-register-deployment-runners' $groupUrl "Organization Settings > Actions > Runner groups > $runnerGroup" 'Selected repository access and one online Windows x64 runner. Ask an administrator to verify the clc-github-policies organization audit.' {
+    $groups = Read-List "/orgs/$owner/actions/runner-groups" 'runner_groups'
+    foreach ($item in $groups) { Require-Strings $item @('name') }
+    $found = @($groups | Where-Object { $_.name -ieq $runnerGroup })
+    if (-not $found.Count) { return Observation -Missing "Missing organization group $runnerGroup." }
+    if ($found.Count -ne 1) { return Observation -Missing "Ambiguous group name $runnerGroup. Investigate duplicate groups." }
+    $group = $found[0]
+    Require-Fields $group @('id')
+    Require-Bools $group @('inherited')
+    if ($group.inherited -or $group.name -cne $runnerGroup) { return Observation -Missing "Use the organization-owned group named exactly $runnerGroup." }
+    if ([string]$group.id -cnotmatch '\A[1-9][0-9]*\z') { Uncertain 'Malformed runner group ID.' }
+    $path = "/orgs/$owner/actions/runner-groups/$($group.id)"
+    $missing = @()
+    $manual = @()
+    try {
+        Require-Strings $group @('visibility')
+        if ($group.visibility -cin 'all','private') {
+            $missing += 'Group access is too broad. Select individual repositories.'
+        } elseif ($group.visibility -ceq 'selected') {
+            $repos = Read-List "$path/repositories" 'repositories'
             foreach ($item in $repos) { Require-Strings $item @('full_name') }
-            if (-not @($repos | Where-Object { $_.full_name -ieq $repository }).Count) { return Observation -Missing 'Application repository is not admitted to the optional group.' }
-        } elseif ($group.visibility -cne 'all') { Uncertain 'Review organization runner-group repository access.' }
-        Observation -Confirmed 'Optional organization group grants repository access. No exact workflow allowlist is required by CLC.'
-    }
-}
+            $selected = @($repos | Where-Object { $_.full_name -ieq $repository })
+            if (-not $selected.Count) {
+                $missing += 'Application repository is missing from the group allowlist.'
+            } else {
+                Require-Fields $selected[0] @('id')
+                if ($selected.Count -ne 1 -or [string]$selected[0].id -cne $env:GITHUB_REPOSITORY_ID) { Uncertain 'Confirm selected repository identity.' }
+                Require-Bools $selected[0] @('private')
+                if (-not $selected[0].private) {
+                    Require-Bools $group @('allows_public_repositories')
+                    if (-not $group.allows_public_repositories) { $missing += 'Group blocks this public repository.' }
+                }
+            }
+        } else { Uncertain 'Unknown repository access policy.' }
+    } catch [IO.InvalidDataException] { $manual += 'Check repository access. ' + $_.Exception.Message }
 
-Add-Category 'Runners' '5-register-deployment-runners' "$repoUrl/settings/actions/runners" 'Repository Settings > Actions > Runners (or Organization Settings > Actions > Runners)' "One online repository-accessible runner with labels: $($expectedLabels -join ', '). No runner group or routing variables required." {
-    $runners=Read-List "$repoPath/actions/runners" 'runners'
-    if (-not $runners.Count) { return Observation -Missing 'No repository-accessible deployment runner is registered.' }
-    foreach ($runner in $runners) {
-        Require-Strings $runner @('status'); Require-Fields $runner @('labels')
-        if ($runner.status -cnotin @('online','offline') -or $runner.labels -isnot [array]) { Uncertain 'Malformed runner state.' }
-        foreach ($label in $runner.labels) { Require-Strings $label @('name') }
-        $actual=@($runner.labels | ForEach-Object { $_.name })
-        if ($runner.status -ceq 'online' -and -not @($expectedLabels | Where-Object { $_ -notin $actual }).Count) { return Observation -Confirmed 'An online repository-accessible runner has every derived label.' }
-    }
-    Observation -Missing 'No online repository-accessible runner has all expected labels.'
+    # Group-only routing makes every member eligible, even if it is currently busy or offline.
+    try {
+        $runners = Read-List "$path/runners" 'runners'
+        if (-not $runners.Count) { $missing += 'No self-hosted runner in this group.' }
+        elseif ($runners.Count -gt 1) { $missing += 'Multiple self-hosted runners. Investigate ambiguous routing.' }
+        else {
+            $runner = $runners[0]
+            Require-Strings $runner @('status','os')
+            if ($runner.status -ceq 'offline') { $missing += 'The deployment runner is offline.' }
+            elseif ($runner.status -cne 'online') { $manual += 'Check runner status.' }
+            if ($runner.os -ine 'windows') { $missing += 'Runner OS is not Windows.' }
+            Require-Fields $runner @('labels')
+            if ($runner.labels -isnot [array]) { Uncertain 'Malformed runner labels.' }
+            foreach ($label in $runner.labels) { Require-Strings $label @('name','type') }
+            $arch = @($runner.labels | Where-Object { $_.type -ceq 'read-only' -and $_.name -in 'X64','ARM64','ARM','X86' })
+            if ($arch.Count -ne 1) { $manual += 'Confirm runner architecture. Default architecture evidence is missing or ambiguous.' }
+            elseif ($arch[0].name -ine 'X64') { $missing += 'Runner architecture is not x64.' }
+        }
+    } catch [IO.InvalidDataException] { $manual += 'Check group runners. ' + $_.Exception.Message }
+    try {
+        $hosted = Read-List "$path/hosted-runners" 'runners'
+        if ($hosted.Count) { $missing += 'Investigate unexpected GitHub-hosted runners in this group.' }
+    } catch [IO.InvalidDataException] { $manual += 'Check for additional hosted runners. ' + $_.Exception.Message }
+    Observation -Missing $missing -Manual $manual -Confirmed "$runnerGroup selects this repository and contains one online Windows x64 runner. Confirm effective workflow restrictions separately."
 }
 
 if ($CheckReleaseImmutability) {
@@ -444,7 +475,7 @@ $status = if ($needs) { 'NEEDS CONFIGURATION' } elseif ($manual) { 'CHECK MANUAL
 $summary = [Collections.Generic.List[string]]::new()
 $summary.Add('# GitHub Deployment Setup')
 $summary.Add('')
-foreach ($item in @(@('Repository',$repository),@('Branch',$IntegrationBranch),@('Environment',$EnvironmentName),@('Runner labels',($expectedLabels -join ', ')))) { $summary.Add("$($item[0]): $(Escape-Markdown $item[1])  ") }
+foreach ($item in @(@('Repository',$repository),@('Branch',$IntegrationBranch),@('Environment',$EnvironmentName),@('Runner group',$runnerGroup))) { $summary.Add("$($item[0]): $(Escape-Markdown $item[1])  ") }
 $summary.Add('')
 if ($optInNote) { $summary.Add((Escape-Markdown $optInNote)) }
 $summary.Add("Overall: **$status**  ")

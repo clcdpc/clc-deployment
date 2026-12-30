@@ -45,7 +45,9 @@ Describe 'Commissioning workflow admission and routing' {
     It 'uses the admitted target environment and runner without creating deployment records' {
         $hostJob | Should -Match '(?m)^    needs: admit$'
         $hostJob | Should -Match '(?m)^    environment:\n      name: \$\{\{ needs\.admit\.outputs\.target-id \}\}\n      deployment: false$'
-        $hostJob | Should -Match '(?m)^    runs-on: \[self-hosted, Windows, X64, "\$\{\{ needs\.admit\.outputs\.target-id \}\}"\]$'
+        $admitJob | Should -Match '(?m)^      runner-group: \$\{\{ steps\.route\.outputs\.runner_group \}\}$'
+        $hostJob | Should -Match '(?m)^    runs-on:\n      group: \$\{\{ needs\.admit\.outputs\.runner-group \}\}$'
+        $commissioning | Should -Not -Match 'self-hosted|runner.labels|inputs\.runner|vars\..*runner|labels:'
         $hostJob | Should -Match '(?m)^          CLC_TARGET_ID: \$\{\{ needs\.admit\.outputs\.target-id \}\}$'
         $hostJob | Should -Match '(?m)^          CLC_RUNTIME_ACCOUNT: \$\{\{ vars\.CLC_RUNTIME_ACCOUNT \}\}$'
         $hostJob | Should -Match '(?m)^          CLC_HTTPS_BINDINGS: \$\{\{ vars\.CLC_HTTPS_BINDINGS \}\}$'
@@ -118,7 +120,10 @@ Describe 'Commissioning workflow admission and routing' {
             @{type='file';encoding='base64';sha='f'*40;size=$config.Length;content=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($config))}
         }
         if ($Route) {
-            Get-ClcCommissioningTarget $inputs $TestDrive $api | Should -BeExactly $Route
+            $selected=Get-ClcCommissioningTarget $inputs $TestDrive $api
+            $selected.targetId | Should -BeExactly $Route
+            $selected.environment | Should -BeExactly $Route
+            $selected.runnerGroup | Should -BeExactly ($Route -replace '^example-', 'clc-deployment-')
         } else {
             $message=if ($Rejected) { "*$Rejected*" } else { '*' }
             { Get-ClcCommissioningTarget $inputs $TestDrive $api } | Should -Throw -ExpectedMessage $message
@@ -293,7 +298,13 @@ Describe 'Tag-authoritative consumer release chain' {
         $workflow | Should -Match '(?m)^      archive-sha256: \$\{\{ steps\.publication\.outputs\.archive_sha256 \}\}$'
         $workflow | Should -Match '(?m)^  route:\n    needs: release$'
         $workflow | Should -Match '(?m)^  deploy:\n    needs: \[release, route\]$'
-        $workflow | Should -Match 'runs-on: \$\{\{ fromJSON\(needs.route.outputs.runner-labels\) \}\}'
+        $workflow | Should -Match '(?m)^  release:\n    runs-on: windows-2022$'
+        $workflow | Should -Match '(?m)^  route:\n    needs: release\n    runs-on: windows-2022$'
+        $workflow | Should -Match '(?m)^      runner-group: \$\{\{ steps\.routing\.outputs\.runner_group \}\}$'
+        $workflow | Should -Match "(?m)^    if: needs\.route\.outputs\.deploy == 'true'$"
+        $workflow | Should -Match '(?m)^    environment: \$\{\{ needs\.route\.outputs\.environment \}\}\n    runs-on:\n      group: \$\{\{ needs\.route\.outputs\.runner-group \}\}$'
+        $workflow | Should -Not -Match 'self-hosted|runner.labels|inputs\.runner|vars\..*runner|labels:'
+        (Get-Content "$script:RepositoryRoot/.github/workflows/application-build.yml" -Raw) | Should -Match 'runs-on: windows-2022'
         @([regex]::Matches($workflow,'needs\.release\.outputs\.archive-sha256')).Count | Should -Be 2
     }
 }

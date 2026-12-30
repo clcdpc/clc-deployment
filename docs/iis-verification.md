@@ -4,7 +4,7 @@ The disposable CI runner exercises native commissioning and the IIS lifecycle wi
 
 | Check | Expected evidence |
 | --- | --- |
-| Preview | Correct directory, site and pool. IIS and disk unchanged. |
+| Preview | Expected organization group, server, application environment, directory, site and pool. IIS and disk unchanged. |
 | Initialize | Dedicated stopped site and pool with no workers or automatic startup, except the unbound-site state allowance. Fresh records and expected directory grants. |
 | Existing-host adoption | Matching site, pool, runtime account, bindings and access retained. Fresh deployment records. |
 | First release and upgrade | Exact local HTTPS readiness, successful receipt, one worker and automatic startup. Upgrade backup and persistent configuration, keys and logs retained. |

@@ -13,7 +13,13 @@ $currentAttempt = $producerAttempt
 $artifactId = 455 + $producerAttempt
 $repo = 'example/portal'
 $sourceCommit = 'a' * 40
-$tag = 'v1.2.3-dev.1'
+$tag = switch ($Scenario) {
+    'production' { 'v1.2.3' }
+    'beta' { 'v1.2.3-beta.1' }
+    'rc' { 'v1.2.3-rc.1' }
+    default { 'v1.2.3-dev.1' }
+}
+$releaseId=$tag.Replace('.','-')
 $env:GITHUB_REPOSITORY=$repo
 $env:GITHUB_REPOSITORY_ID='12345'
 $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID=if ($Scenario -ceq 'private') { '12345' }
@@ -29,7 +35,7 @@ $configBytes = [Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json -Depth 6
 Add-Type -TypeDefinition @"
 using System.Reflection;
 [assembly: AssemblyMetadata("Clc.ApplicationId", "probe")]
-[assembly: AssemblyMetadata("Clc.ReleaseId", "v1-2-3-dev-1")]
+[assembly: AssemblyMetadata("Clc.ReleaseId", "$releaseId")]
 [assembly: AssemblyMetadata("Clc.SourceCommit", "$sourceCommit")]
 [assembly: AssemblyMetadata("Clc.IdentityKind", "Release")]
 public sealed class ReleaseProbe {}
@@ -45,7 +51,11 @@ function Add-SourceResponses {
         Add-JsonResponse @{full_name=$repo;id=12345;private=$true;visibility='private'}
     }
     Add-JsonResponse @{object=@{type='commit'; sha=$sourceCommit}}
-    $global:ClcReleaseFixtureHttp.Enqueue(404, $null, [byte[]]::new(0))
+    if ($Scenario -ceq 'production') {
+        Add-JsonResponse @{status='ahead';merge_base_commit=@{sha=$sourceCommit}}
+    } else {
+        $global:ClcReleaseFixtureHttp.Enqueue(404, $null, [byte[]]::new(0))
+    }
 }
 function Add-ProducerResponses {
     $status = if ($currentAttempt -eq $producerAttempt) { 'in_progress' } else { 'completed' }
@@ -68,7 +78,7 @@ try {
     $package = & "$ToolkitRoot/tools/release/New-ClcApplicationPackage.ps1" -ConfigurationPath $configPath -SourceRoot $Work `
         -Reference $tag -SourceCommit $sourceCommit -SharedSourceCommit $SharedRevision -RunId 123 -RunAttempt $producerAttempt `
         -QualifiedPublishRoot $PublishRoot -SdkVersion (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../tools/sdk.lock.json') | ConvertFrom-Json).version -ApplicationEntryPoint 'Probe.dll' -OutputDirectory (Join-Path $Work 'package')
-    if ($package.packageContractVersion -ne 4 -or $package.releaseId -cne 'v1-2-3-dev-1') { throw 'Unexpected packaged release identity.' }
+    if ($package.packageContractVersion -ne 4 -or $package.releaseId -cne $releaseId) { throw 'Unexpected packaged release identity.' }
 
     $packageOutputs=ConvertFrom-StringData ((Get-Content $env:GITHUB_OUTPUT | Where-Object { $_ -like 'producer_run_*=*' }) -join "`n")
     $packageOutputs.artifact_id=$artifactId # actions/upload-artifact output
@@ -82,11 +92,12 @@ try {
     }
     $archiveBytes = [IO.File]::ReadAllBytes($package.archivePath)
     $published = @{
-        id=987; tag_name=$tag; target_commitish=$sourceCommit; draft=$false; immutable=$true; prerelease=$true
+        id=987; tag_name=$tag; target_commitish=$sourceCommit; draft=$false; immutable=$true; prerelease=($Scenario -cne 'production')
         assets=@(@{id=654; name='release.zip'; size=$archiveBytes.Length; state='uploaded'; digest=('sha256:' + $package.archiveSha256)})
     }
     $blob = 'f' * 40
     $stages = switch ($Scenario) {
+        { $_ -cin 'beta','rc','production' } { 'Release','Route' }
         'private' { 'Release','Route','Deploy-environment','Deploy-account','Deploy-mutable','Deploy' }
         'retry-publication' { 'Release-fail','Release','Route' }
         'retry-deployment' { 'Release','Route','Deploy-fail','Deploy' }
@@ -188,9 +199,15 @@ try {
             throw 'The deployment retry did not pass the identical verified archive to the host.'
         }
     }
-    if ($routeOutputs.deploy -cne 'true' -or $routeOutputs.configuration_blob -cne $blob -or
-        $routeOutputs.target_id -cne 'probe-dev' -or $routeOutputs.environment -cne 'probe-dev') {
-        throw 'Missing or incorrect routing outputs.'
+    if ($Scenario -cin 'beta','rc') {
+        if ($routeOutputs.Count -ne 1 -or $routeOutputs.deploy -cne 'false') { throw 'Artifact-only route exposed a deployment.' }
+    } else {
+        $suffix=if ($Scenario -ceq 'production') { 'production' } else { 'dev' }
+        if ($routeOutputs.deploy -cne 'true' -or $routeOutputs.configuration_blob -cne $blob -or
+            $routeOutputs.runner_group -cne "clc-deployment-$suffix" -or $routeOutputs.target_id -cne "probe-$suffix" -or
+            $routeOutputs.environment -cne "probe-$suffix") {
+            throw 'Missing or incorrect routing outputs.'
+        }
     }
     $http=$global:ClcReleaseFixtureHttp
     if ($Scenario -ceq 'private' -and @($http.RequestUris | Where-Object { $_ -ceq "https://api.github.com/repos/$repo" }).Count -ne (1 + $stages.Count)) {

@@ -142,8 +142,20 @@ Describe 'Authenticated consumer runtime configuration and deployment routing' {
         $route=Get-ClcDeploymentRoute $configuration $source
         $route.targetId | Should -BeExactly $Target
         $route.environment | Should -BeExactly $Target
-        ($route.runnerLabels -join ',') | Should -BeExactly "self-hosted,Windows,X64,$Target"
+        $route.runnerGroup | Should -BeExactly ($Target -replace '^ssrs-web-', 'clc-deployment-')
+        $route.Contains('runnerLabels') | Should -BeFalse
         $route.runtimeEnvironment | Should -BeExactly $ExpectedRuntime
+    }
+    It 'refuses malformed deployment channels before selecting a runner' {
+        foreach ($channel in @($null,'','dev','production','DEV ', "DEV`n",'QA',@('DEV'),@('ArtifactOnly','Production'))) {
+            { Get-ClcDeploymentRoute $script:configuration @{identity=@{channel=$channel}} } | Should -Throw
+        }
+        { Get-ClcDeploymentRoute $script:configuration @{identity=@{}} } | Should -Throw
+    }
+    It 'rejects a consumer <Key> override' -ForEach @(@{Key='runnerGroup'},@{Key='runnerLabels'}) {
+        $script:configuration[$Key]='untrusted'
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($script:configuration | ConvertTo-Json -Depth 6))
+        { Read-ClcConsumerConfiguration -Bytes $bytes } | Should -Throw -ErrorId 'Clc.InvalidContract*'
     }
     It 'rejects a DEV runtime of <Case> before qualifying source or artifacts' -ForEach @(
         @{Case='missing';Value=$null},@{Case='null';Value=$null},@{Case='empty';Value=''},
@@ -356,7 +368,9 @@ Describe 'Shared application source eligibility' {
         $source.identity.tag | Should -BeExactly $Tag
         $source.identity.releaseId | Should -BeExactly $Tag.Replace('.','-')
         foreach ($value in $source.identity.Values) { $value | Should -Not -BeNullOrEmpty }
-        (Get-ClcDeploymentRoute $script:configuration $source).targetId | Should -BeNullOrEmpty
+        $route=Get-ClcDeploymentRoute $script:configuration $source
+        $route.targetId | Should -BeNullOrEmpty
+        $route.Contains('runnerGroup') | Should -BeFalse
     }
     It 'rejects annotated tag chains beyond five objects without unbounded API calls' {
         $base='/repos/clcdpc/ssrs-web'; $object='c'*40
