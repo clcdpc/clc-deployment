@@ -238,7 +238,7 @@ if ($env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID) {
             param($method,$path)
             return ,(Read-GitHub $path).Data
         }
-        if (-not $privateExemption) { $optInNote='Strict checks apply. Verify the opt-in ID and current private repository identity.' }
+        if (-not $privateExemption) { $optInNote='Strict checks apply. Verify the opt-in ID and current private repository identity in GitHub or with the clc-github-policies PrivateDeployment audit.' }
     } catch [IO.InvalidDataException] {
         $optInNote='Strict checks apply. Private repository verification failed. ' + $_.Exception.Message
     }
@@ -522,7 +522,7 @@ Add-Category 'Runner group' '5-register-deployment-runners' $groupUrl "Organizat
 }
 
 if ($CheckReleaseImmutability) {
-    Add-Category 'Release immutability' '2-protect-release-tags' "$repoUrl/settings#releases" 'Repository Settings > General > Releases > Release immutability' 'Enable release immutability (or owner-enforced immutability).' {
+    Add-Category 'Release immutability' '2-protect-release-tags' "$repoUrl/settings#releases" 'Repository Settings > General > Releases > Release immutability' 'Verify repository or owner enforcement with the clc-github-policies ImmutableReleases audit or in GitHub.' {
         $setting = (Read-GitHub "$repoPath/immutable-releases").Data
         Require-Bools $setting @('enabled','enforced_by_owner')
         if (-not $setting.enabled -and $setting.enforced_by_owner) { Uncertain 'Contradictory immutability settings.' }

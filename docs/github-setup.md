@@ -6,7 +6,7 @@ CLC uses [clc-github-policies](https://github.com/clcdpc/clc-github-policies#rea
 
 1. Choose the consumer repository, unique application ID and authorized channels. Add an `IisDeployment` entry to the [policy inventory](https://github.com/clcdpc/clc-github-policies/blob/master/inventory.json) with `Repository` and `ApplicationName`. Use `DevOnly: true` to withhold Production access.
 2. Review `TagCreator` and `RequiredChecks` for this repository. Run a representative PR before requiring new checks. For scoped Actions policies, make the actual producer path available in `.clc/release.json` on `master`. Review workflow code and public or fork exposure before granting runner access.
-3. [Audit and preview](#policy-commands) the repository. Resolve conflicts and incomplete reads. Apply only approved changes, then re-audit master, required checks, both tag rulesets, environment refs and actor restrictions. Verify any [private opt-in](#private-repository-compatibility) and [release immutability](#2-protect-release-tags) separately.
+3. [Audit and preview](#policy-commands) the repository. Resolve conflicts and incomplete reads. Apply only approved changes, then re-audit master, required checks, both tag rulesets, environment refs, actor restrictions, any [private opt-in](#private-repository-compatibility) and [release immutability](#2-protect-release-tags).
 4. Reconcile [runner group access](#5-register-deployment-runners) from the complete inventory. Configure [target variables](#4-create-deployment-environments) and [prepare the host](setup-guide.md). Install a shared runner only for a new server. Re-audit after registration.
 5. [Verify the consumer](shared-release-orchestration.md#verify-a-consumer), including immutable pins, dependency locks and application-specific gates. Run the [read-only GitHub diagnostic](github-setup-check.md) per channel. Resolve findings and verify anything the token cannot inspect.
 6. Dispatch **Preview** from `master` and check the actual machine, runner, environment and target. For a new target, **Initialize**, [complete host provisioning](setup-guide.md#complete-application-provisioning), then **Validate**. For a managed target, go directly from Preview to **Validate**. [Adoption](setup-guide.md#adopt-an-existing-host) is a separate decision for existing unmanaged resources.
@@ -32,9 +32,9 @@ $groups = @{ Inventory = './inventory.json'; Area = 'RunnerGroups' }
 & $policy @groups -Audit
 ```
 
-The repository profile covers `Branch,Tags,Environments,Actions`. For a focused audit use, for example, `& $policy @app -Area Actions -Audit`. An audit can report drift or manual work even when reads succeed. See [permissions and results](https://github.com/clcdpc/clc-github-policies#audit-preview-and-apply) and [group reconciliation](https://github.com/clcdpc/clc-github-policies#audit-and-reconcile).
+The [IIS profile](https://github.com/clcdpc/clc-github-policies#iis-repository-setup-for-clcdeployment-beta23) covers `Branch`, `Tags`, `Environments`, `Actions`, `PrivateDeployment` and `ImmutableReleases`, including for DEV-only applications. For a focused audit use `& $policy @app -Area Actions -Audit` or `& $policy @app -Area PrivateDeployment,ImmutableReleases -Audit`. Keep the same `-Area` selection for preview, approved apply and verification.
 
-**Pending in [policy PR #6](https://github.com/clcdpc/clc-github-policies/pull/6)** — `PrivateDeployment` and `ImmutableReleases` are absent from policy master. On a revision containing that change, the IIS profile also creates or corrects eligible private opt-ins and enables disabled immutable releases, including for DEV-only applications. To manage just these settings, add `-Area PrivateDeployment,ImmutableReleases` to the repository audit, preview, approved apply and re-audit commands. Until then, use the manual settings below. Never place policy administration credentials in consumer workflows.
+An audit can report drift or manual work even when reads succeed. See [permissions and results](https://github.com/clcdpc/clc-github-policies#audit-preview-and-apply) and [group reconciliation](https://github.com/clcdpc/clc-github-policies#audit-and-reconcile). Never place policy administration credentials in consumer workflows.
 
 ## 1. Restrict GitHub Actions
 
@@ -46,9 +46,9 @@ Keep an active **Restrict actors** policy across all workflows. Policy automatio
 
 Keep branch and tag protection wherever available. When GitHub licensing prevents enforcement in a private consumer, an administrator can accept the missing master protection and release tag creation, update and deletion restrictions. First review who can change Actions variables, workflows and application code, push tags or use privileged runners. Trust every such contributor with releases and runner access. Private visibility alone cannot isolate a runner.
 
-The policy audit recognizes an explicit licensing denial on each private ruleset read. **Exempt** records missing enforcement. A generic denial is unresolved. The proposed `PrivateDeployment` area requires both branch and tag exemptions and unprotected `master` before provisioning the exact decimal repository ID.
+The policy audit recognizes an explicit licensing denial on each private ruleset read. **Exempt** records missing enforcement. A generic denial is unresolved. With both branch and tag exemptions and verified unprotected `master`, [PrivateDeployment](https://github.com/clcdpc/clc-github-policies#privatedeployment) can create or correct the repository variable `CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID` using the exact decimal repository ID. Review this trust decision before applying. No ID belongs in inventory.
 
-For manual provisioning, obtain the ID with `gh api repos/OWNER/REPO --jq .id` and set `CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID` to that exact value under **Settings → Secrets and variables → Actions → Variables**. Reserve the name for repository scope. GitHub's `vars` context supplies an effective value without its scope. Keep the [target environments](#4-create-deployment-environments), runner restrictions, immutable releases and every available protection. No extra deployment token is required.
+For independent provisioning, obtain the ID with `gh api repos/OWNER/REPO --jq .id` and set the variable under **Settings → Secrets and variables → Actions → Variables**. Reserve the name for repository scope. GitHub's `vars` context supplies an effective value without its scope. Keep the [target environments](#4-create-deployment-environments), runner restrictions, immutable releases and every available protection. No extra deployment token is required.
 
 When GitHub reports an unprotected master, the workflow compares the opt-in to the [Actions repository ID](https://docs.github.com/en/actions/reference/workflows-and-actions/variables) and reads [current repository metadata](https://docs.github.com/en/rest/repos/repos#get-a-repository) with its existing token. Both the ID and full name must match Actions, with Boolean `private: true` and visibility `private`. Missing evidence, API failures and public or internal visibility cannot grant the exception. The administrator confirms the licensing limitation. Deployment does not query plan or ruleset APIs.
 
@@ -56,7 +56,9 @@ Restore the rules in sections 2 and 3 and delete the variable to return to stric
 
 ## 2. Protect release tags
 
-Restrict `v*` creation to approved release operators or authorized workflows. Independently block updates, force pushes and deletion without creator bypass. Review inherited rules and overlapping scopes. Before publication, enable [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases) under **Settings → General → Releases** or verify owner enforcement. This applies to private repositories and prereleases too. Enabling it later cannot repair a mutable publication.
+Restrict `v*` creation to approved release operators or authorized workflows. Independently block updates, force pushes and deletion without creator bypass. Review inherited rules and overlapping scopes.
+
+[ImmutableReleases](https://github.com/clcdpc/clc-github-policies#immutablereleases) accepts owner enforcement and can enable disabled repository settings on approved apply. For independent provisioning, enable [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases) under **Settings → General → Releases** or verify owner enforcement before publication. This applies to private repositories and prereleases too. Enabling it later cannot repair a mutable publication.
 
 ## 3. Protect master
 
