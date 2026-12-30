@@ -4,6 +4,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'Release.Common.ps1')
+. (Join-Path $PSScriptRoot '../DeploymentRunner.ps1')
 function Assert-ClcWorkflowClaims {
     param($Claims,[string] $Repository,[ValidateSet('build','release')][string] $Workflow)
     Assert-ClcRepository $Repository
@@ -50,12 +51,12 @@ function Assert-ClcWorkflowSource {
 
 function Get-ClcDeploymentRoute {
     param($Configuration,$Source)
-    if ($Source.identity.channel -ceq 'ArtifactOnly') { return @{targetId=$null} }
-    Assert-ClcEnum $Source.identity.channel @('DEV','Production')
+    if ($Source.identity.channel -is [string] -and $Source.identity.channel.Equals('ArtifactOnly')) { return @{targetId=$null} }
+    $group=Get-ClcDeploymentRunnerGroup $Source.identity.channel
     $id=[Clc.Deployment.Contracts.ReleaseTag]::TargetForChannel($Configuration.applicationId,$Source.identity.channel)
     Assert-ClcId $id
     $runtimeEnvironment=if ($Source.identity.channel -ceq 'DEV') {$Configuration.devRuntimeEnvironment} else {'Production'}
-    return @{targetId=$id;environment=$id;runtimeEnvironment=$runtimeEnvironment;runnerLabels=@('self-hosted','Windows','X64',$id)}
+    return @{targetId=$id;environment=$id;runtimeEnvironment=$runtimeEnvironment;runnerGroup=$group}
 }
 
 function Get-ClcQualifiedPublishInputs {
@@ -104,5 +105,5 @@ function Get-ClcCommissioningTarget {
     if ($c.repository -cne $repository -or -not $c.Contains('orchestration') -or $c.orchestration.sharedRevision -cne $Context.SHARED_SHA) {
         throw 'Check the repository and immutable toolkit pin in the dispatched .clc/release.json.'
     }
-    return (Get-ClcDeploymentRoute $c @{identity=@{channel=$Context.TARGET}}).targetId
+    return Get-ClcDeploymentRoute $c @{identity=@{channel=$Context.TARGET}}
 }

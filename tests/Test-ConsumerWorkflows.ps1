@@ -182,7 +182,7 @@ try {
             if (-not $case['Failure'] -or $_.Exception.Message -notlike $case.Failure -or [IO.File]::ReadAllText($output)) { throw }
             continue
         }
-        if ($case['Failure'] -or [IO.File]::ReadAllText($output).TrimEnd() -cne "target-id=$($case.Expected)") { throw 'Unexpected admission result.' }
+        if ($case['Failure'] -or ([IO.File]::ReadAllLines($output) -join ',') -cne "target-id=$($case.Expected),runner_group=$($case.Expected.Replace('example-', 'clc-deployment-'))") { throw 'Unexpected admission result.' }
     }
 } finally {
     Pop-Location

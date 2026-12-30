@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       target-id: ${{ steps.route.outputs.target-id }}
+      runner-group: ${{ steps.route.outputs.runner_group }}
     steps:
       - &checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -54,15 +55,17 @@ jobs:
         run: |
           . ./tools/release/Workflow.Common.ps1
           $api = { param($method,$path) Invoke-ClcReleaseApi $env:GITHUB_REPOSITORY $method $path }
-          $target = Get-ClcCommissioningTarget ([Environment]::GetEnvironmentVariables()) $env:RUNNER_TEMP $api
-          "target-id=$target" >> $env:GITHUB_OUTPUT
+          $route = Get-ClcCommissioningTarget ([Environment]::GetEnvironmentVariables()) $env:RUNNER_TEMP $api
+          "target-id=$($route.targetId)" >> $env:GITHUB_OUTPUT
+          "runner_group=$($route.runnerGroup)" >> $env:GITHUB_OUTPUT
 
   host:
     needs: admit
     environment:
       name: ${{ needs.admit.outputs.target-id }}
       deployment: false
-    runs-on: [self-hosted, Windows, X64, "${{ needs.admit.outputs.target-id }}"]
+    runs-on:
+      group: ${{ needs.admit.outputs.runner-group }}
     concurrency:
       group: clc-application-${{ github.repository }}-${{ needs.admit.outputs.target-id }}
       cancel-in-progress: false

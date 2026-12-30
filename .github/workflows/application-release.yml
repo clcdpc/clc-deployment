@@ -81,7 +81,7 @@ jobs:
     outputs:
       deploy: ${{ steps.routing.outputs.deploy }}
       environment: ${{ steps.routing.outputs.environment }}
-      runner-labels: ${{ steps.routing.outputs.runner_labels }}
+      runner-group: ${{ steps.routing.outputs.runner_group }}
       target-id: ${{ steps.routing.outputs.target_id }}
       configuration-blob: ${{ steps.routing.outputs.configuration_blob }}
     steps:
@@ -108,7 +108,8 @@ jobs:
     if: needs.route.outputs.deploy == 'true'
     timeout-minutes: 45
     environment: ${{ needs.route.outputs.environment }}
-    runs-on: ${{ fromJSON(needs.route.outputs.runner-labels) }}
+    runs-on:
+      group: ${{ needs.route.outputs.runner-group }}
     concurrency:
       group: clc-application-${{ github.repository }}-${{ needs.route.outputs.target-id }}
       cancel-in-progress: false

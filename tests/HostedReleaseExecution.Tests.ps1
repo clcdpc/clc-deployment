@@ -63,7 +63,7 @@ Describe 'Hosted NTFS scratch selection' {
 
 Describe 'Hosted application release execution' {
     It 'packages and verifies publication and routing on NTFS for <Scenario>' -ForEach @(
-        @{Scenario='initial'}, @{Scenario='private'}, @{Scenario='retry-publication'}, @{Scenario='retry-deployment'}, @{Scenario='full-rerun'}
+        @{Scenario='initial'}, @{Scenario='production'}, @{Scenario='beta'}, @{Scenario='rc'}, @{Scenario='private'}, @{Scenario='retry-publication'}, @{Scenario='retry-deployment'}, @{Scenario='full-rerun'}
     ) {
         $work = New-ClcHostedScratchDirectory -RunnerTemp $TestDrive
         $fixtureRepo = Join-Path $work 'repo'

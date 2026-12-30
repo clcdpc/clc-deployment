@@ -63,7 +63,7 @@ if ($Action -ceq 'Route') {
     Write-WorkflowOutput deploy true
     Write-WorkflowOutput configuration_blob $trusted.blob
     Write-WorkflowOutput environment $route.environment
-    Write-WorkflowOutput runner_labels ($route.runnerLabels | ConvertTo-Json -Compress)
+    Write-WorkflowOutput runner_group $route.runnerGroup
     Write-WorkflowOutput target_id $route.targetId
     return
 }
