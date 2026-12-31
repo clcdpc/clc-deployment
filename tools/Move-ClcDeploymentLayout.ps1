@@ -56,7 +56,12 @@ $module=Import-Module "$PSScriptRoot/../src/Clc.Deployment/Clc.Deployment.psd1" 
     function Assert-MigrationTree {
         param($Layout,$Plan,$RecordName)
         $tree=Get-ClcTreeInventory $Layout.root -Migration -HeldLock $Layout.lock
-        if (-not $tree.files.Remove("application/Deployment/$RecordName") -or (Get-ClcTreeHash $tree) -cne $Plan.hash) {
+        $name="application/Deployment/$RecordName"
+        if ($RecordName -ceq 'host.json' -and
+            (-not $tree.files.ContainsKey($name) -or $tree.files[$name].sha256 -cne (Get-ClcBytesHash (Get-MigrationHostBytes $Plan $Layout)))) {
+            Stop-ClcError Clc.TargetMismatch 'The live host record differs from the verified migration pair.'
+        }
+        if (-not $tree.files.Remove($name) -or (Get-ClcTreeHash $tree) -cne $Plan.hash) {
             Stop-ClcError Clc.BackupInvalid 'The protected backup and live tree differ. Preserve both and reconcile the evidence before retrying.'
         }
     }
@@ -145,14 +150,15 @@ $module=Import-Module "$PSScriptRoot/../src/Clc.Deployment/Clc.Deployment.psd1" 
         if ($interrupted) {
             $recordName=$marker
             $allowed=@($flat.application,$standard.application)
-        } else {
-            Assert-ClcStoragePath $source.hostRecord
-            if ([IO.FileInfo]::new($source.hostRecord).Length -gt $script:ClcLimits.Json -or
-                (Get-ClcBytesHash ([IO.File]::ReadAllBytes($source.hostRecord))) -cne (Get-ClcBytesHash (Get-MigrationHostBytes $plan $source))) {
-                Stop-ClcError Clc.TargetMismatch 'The live host record differs from the verified migration pair.'
-            }
         }
         Assert-MigrationTree $source $plan $recordName
+        # The parked record must be writable in place. Check before changing the directory or IIS.
+        try {
+            $probe=[IO.File]::Open((Join-Path $source.deployment $recordName),'Open','ReadWrite','ReadWrite, Delete')
+            $probe.Dispose()
+        } catch {
+            Stop-ClcError Clc.InsufficientAccess 'Verify write access, attributes and sharing on the host record before migration.'
+        }
         $manager=Open-ClcIis
         try { $null=Assert-MigrationIis $manager $plan $allowed }
         finally { $manager.Dispose() }

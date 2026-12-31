@@ -130,7 +130,8 @@ Describe 'Explicit migration with real NTFS and simulated IIS' {
             Write-TestJson $flat.state $state
             [IO.File]::WriteAllBytes($flat.lock,@())
         } else { $resources.pool.ProcessModel.IdentityType='ApplicationPoolIdentity' }
-        Copy-Item -LiteralPath $flat.root -Destination $backup -Recurse
+        & "$([Environment]::SystemDirectory)\robocopy.exe" $flat.root $backup /E /COPY:DAT /DCOPY:DAT /XJ /SL /R:0 /W:0 /NFL /NDL /NP | Out-Null
+        $LASTEXITCODE | Should -Be 1
         $before=Get-TestTreeHashes $flat.root
         $previous=(Get-Acl $flat.root).AreAccessRulesProtected
         $acl=(Get-Acl $flat.keys).Sddl
@@ -163,7 +164,7 @@ Describe 'Explicit migration with real NTFS and simulated IIS' {
         $layout.root | Should -Not -Exist
     }
 
-    It 'rejects <Case> before parking the host' -ForEach @('busy','worker','conflict','identity','pending','backup','link','overlap','hardlink','unsafe access' | ForEach-Object { @{Case=$_} }) {
+    It 'rejects <Case> before parking the host' -ForEach @('readonly','busy','worker','conflict','identity','pending','backup','link','overlap','hardlink','unsafe access' | ForEach-Object { @{Case=$_} }) {
         if ($Case -eq 'pending') {
             $state.pending=@{attemptId=$attempt;release=$release;startedUtc='2026-01-01T00:00:00Z';backupSha256=$null
                 previousIis=@{siteState='Stopped';poolState='Stopped';siteAutoStart=$false;poolAutoStart=$false}}
@@ -171,9 +172,10 @@ Describe 'Explicit migration with real NTFS and simulated IIS' {
         }
         Copy-Item $flat.root $backup -Recurse
         $lock=$null
-        $codes=@{busy='DeploymentLocked';worker='IisStateUnknown';conflict='ExistingResources';identity='IisConflict'
+        $codes=@{readonly='InsufficientAccess';busy='DeploymentLocked';worker='IisStateUnknown';conflict='ExistingResources';identity='IisConflict'
             pending='InvalidState';backup='BackupInvalid';link='UnsafePath';hardlink='UnsafePath';overlap='IisConflict';'unsafe access'='InsufficientAccess'}
         switch ($Case) {
+            readonly { [IO.File]::SetAttributes($flat.hostRecord,'ReadOnly') }
             busy { $lock=Invoke-TestPrivate Open-ClcDeploymentLock @($flat) }
             worker { $runtime.workerCount=1 }
             conflict { $null=[IO.Directory]::CreateDirectory($layout.root) }
@@ -185,11 +187,13 @@ Describe 'Explicit migration with real NTFS and simulated IIS' {
             overlap { $manager.Sites=@(@{Name='other';Applications=@(@{ApplicationPoolName='other';Path='/';VirtualDirectories=@(@{PhysicalPath=$layout.keys;Path='/'})})}) }
         }
         try {
+            { & $move @inputs -Operation Preview } | Should -Throw -ErrorId "Clc.$($codes[$Case])*"
             { & $move @inputs -Operation Apply -MaintenanceConfirmed } | Should -Throw -ErrorId "Clc.$($codes[$Case])*"
             $flat.hostRecord | Should -Exist
             $manager.commits | Should -Be 0
             $directory.PhysicalPath | Should -BeExactly $flat.application
         } finally {
+            if ($Case -eq 'readonly' -and [IO.File]::Exists($flat.hostRecord)) { [IO.File]::SetAttributes($flat.hostRecord,'Normal') }
             if ($lock) { $lock.Dispose() }
             if ($Case -eq 'link') { [IO.Directory]::Delete("$($flat.root)\alias") }
         }
