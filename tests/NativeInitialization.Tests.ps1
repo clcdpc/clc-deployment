@@ -126,6 +126,7 @@ Describe 'Disposable IIS commissioning and deployment' {
                     $observed.poolState | Should -Be Stopped
                     (Test-ClcDeploymentHost @standard -Hostname $dns).ready | Should -BeFalse
                     if ($id -eq $fresh) {
+                        [IO.File]::WriteAllText($standardLayout.config,'{"Portal":{"Diagnostics":{"ShowDetailsInBrowser":false}}}')
                         $automatic=New-NativeTestPackage $standard 4 ('d'*40)
                         $installed=Invoke-ClcIisDeployment @automatic -Hostname $hostname
                         $installed.readiness["https://$hostname/health/ready"] | Should -Be Verified
