@@ -52,11 +52,17 @@ BeforeAll {
         $handler.UseProxy=$false
         $handler.AllowAutoRedirect=$false
         $client=[Net.Http.HttpClient]::new($handler)
+        $clock=[Diagnostics.Stopwatch]::StartNew()
         try {
-            $client.Timeout=[TimeSpan]::FromSeconds(15)
+            # A started pool can still be provisioning its first worker and user profile.
+            $client.Timeout=[TimeSpan]::FromSeconds(120)
             $client.DefaultRequestHeaders.Host=$Hostname
             $client.GetStringAsync('http://127.0.0.1/challenge.txt').GetAwaiter().GetResult() | Should -BeExactly $Id
-        } finally { $client.Dispose() }
+        } finally {
+            $client.Dispose()
+            $state=Invoke-TestPrivate Get-ClcLiveIisState @($context)
+            Write-Host "HTTP challenge elapsed $($clock.ElapsedMilliseconds) ms. Site $($state.siteState), pool $($state.poolState), workers $($state.workerCount)."
+        }
         $manager=Invoke-TestPrivate Open-ClcIis
         try {
             $binding=$manager.Sites[$Id].Bindings | Where-Object Protocol -eq 'https'
