@@ -53,12 +53,29 @@ BeforeAll {
         $handler.AllowAutoRedirect=$false
         $client=[Net.Http.HttpClient]::new($handler)
         $clock=[Diagnostics.Stopwatch]::StartNew()
+        $deadline=[Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(120))
         try {
             # A started pool can still be provisioning its first worker and user profile.
-            $client.Timeout=[TimeSpan]::FromSeconds(120)
+            $client.Timeout=[Threading.Timeout]::InfiniteTimeSpan
             $client.DefaultRequestHeaders.Host=$Hostname
-            $client.GetStringAsync('http://127.0.0.1/challenge.txt').GetAwaiter().GetResult() | Should -BeExactly $Id
+            $client.DefaultRequestHeaders.CacheControl=[Net.Http.Headers.CacheControlHeaderValue]::Parse('no-cache')
+            $attempt=0
+            do {
+                $attempt++
+                $response=$client.GetAsync('http://127.0.0.1/challenge.txt',$deadline.Token).GetAwaiter().GetResult()
+                try {
+                    $body=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    if ($attempt -le 3 -or $attempt % 10 -eq 0) {
+                        Write-Host "Challenge request $attempt returned HTTP $([int]$response.StatusCode) with $($response.Content.Headers.ContentLength) bytes."
+                    }
+                    $response.StatusCode | Should -Be OK
+                } finally { $response.Dispose() }
+                if ($body.Length) { break }
+                Start-Sleep -Milliseconds 500
+            } while (-not $deadline.IsCancellationRequested)
+            $body | Should -BeExactly $Id
         } finally {
+            $deadline.Dispose()
             $client.Dispose()
             $state=Invoke-TestPrivate Get-ClcLiveIisState @($context)
             Write-Host "HTTP challenge elapsed $($clock.ElapsedMilliseconds) ms. Site $($state.siteState), pool $($state.poolState), workers $($state.workerCount)."
