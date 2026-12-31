@@ -39,6 +39,49 @@ BeforeAll {
             ExpectedSourceCommit=$Commit;ExpectedRepository=$metadata.source.repository}
     }
 
+    function Test-ManualCommissioning($Id,$Layout,$Hostname,$Certificate) {
+        $target=Get-Content -LiteralPath $Layout.hostRecord -Raw | ConvertFrom-Json -AsHashtable
+        $context=@{target=$target;siteId=$target.siteId;iisStopSeconds=60}
+        # Simulate the administrator and external provisioner, without DNS or ACME traffic.
+        Invoke-TestPrivate Invoke-ClcIisChange @($context,'StartPool')
+        Invoke-TestPrivate Invoke-ClcIisChange @($context,'StartSite')
+        $null=Invoke-TestPrivate Wait-ClcIisState @($context,'Started')
+        $handler=[Net.Http.HttpClientHandler]::new()
+        $handler.UseProxy=$false
+        $handler.AllowAutoRedirect=$false
+        $client=[Net.Http.HttpClient]::new($handler)
+        $listener=[Net.HttpListener]::new()
+        try {
+            # Match win-acme self-hosting. HTTP.sys routes this more specific prefix to
+            # the external provisioner while IIS keeps the hostname binding on port 80.
+            $prefix='/.well-known/acme-challenge/'
+            $listener.Prefixes.Add("http://${Hostname}:80$prefix")
+            $listener.Start()
+            $client.Timeout=[TimeSpan]::FromSeconds(30)
+            $client.DefaultRequestHeaders.Host=$Hostname
+            $request=$listener.GetContextAsync()
+            $download=$client.GetStringAsync("http://127.0.0.1$prefix$Id")
+            $challenge=$request.WaitAsync([TimeSpan]::FromSeconds(30)).GetAwaiter().GetResult()
+            $challenge.Request.UserHostName | Should -BeExactly $Hostname
+            $challenge.Request.RawUrl | Should -BeExactly "$prefix$Id"
+            $challenge.Response.Close([Text.Encoding]::ASCII.GetBytes($Id),$false)
+            $download.GetAwaiter().GetResult() | Should -BeExactly $Id
+            $state=Invoke-TestPrivate Get-ClcLiveIisState @($context)
+            $state.siteState | Should -Be Started
+            $state.poolState | Should -Be Started
+            [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,443,$Hostname) | Should -BeFalse
+        } finally {
+            $listener.Close()
+            $client.Dispose()
+        }
+        $netsh=Join-Path ([Environment]::SystemDirectory) 'netsh.exe'
+        $null=& $netsh http add sslcert "hostnameport=${Hostname}:443" "certhash=$($Certificate.Thumbprint)" 'certstorename=MY' 'appid={4dc3e181-e14b-4a21-b022-59fc669b0914}'
+        $LASTEXITCODE | Should -Be 0
+        [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,443,$Hostname) | Should -BeTrue
+        Invoke-TestPrivate Stop-ClcApplication @($context)
+        Write-Host 'Started IIS with unassigned SNI, verified the exact self-hosted challenge on shared port 80, assigned the external certificate and stopped IIS.'
+    }
+
     function Remove-NativeTestTarget($Inputs,$Layout) {
         $target=@{siteName=$Inputs.ApplicationId;applicationPoolName=$Inputs.ApplicationId;applicationRoot=$Layout.application}
         $manager=Invoke-TestPrivate Open-ClcIis
@@ -88,10 +131,129 @@ Describe 'Disposable IIS commissioning and deployment' {
         try {
             $user=New-LocalUser -Name $name -Password $password -Description 'Disposable CLC IIS qualification'
             Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $user
-            $cert=New-SelfSignedCertificate -DnsName $dns -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddDays(1)
+            $fresh="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
+            $deferred="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
+            $httpOnly="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
+            $cert=New-SelfSignedCertificate -DnsName @($dns,"$fresh.invalid","$deferred.invalid","$httpOnly.invalid") -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddDays(1)
             $trust.Open('ReadWrite')
             $trust.Add($cert)
             $trustAdded=$true
+            $manual="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
+            $complete="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
+            foreach ($id in $manual,$complete,$fresh,$deferred,$httpOnly) {
+                $late=$null
+                $standard=$inputs.Clone()
+                $standard.ApplicationId=$id
+                $standard.TargetId="$id-dev"
+                $standardLayout=Invoke-TestPrivate Get-ClcHostLayout @($id)
+                $hostname="$id.invalid"
+                $credential=[pscredential]::new($inputs.ExpectedRuntimeAccount,$password)
+                $preview=Initialize-ClcDeploymentHost @standard -Operation Preview -Hostname $hostname
+                $preview.status | Should -Be Preview -Because ($preview.findings | ConvertTo-Json)
+                $preview.iis.bindings.bindingInformation | Should -Be @("*:80:$hostname","*:443:$hostname")
+                if ($id -in $manual,$complete) {
+                    $preview.https.validation | Should -Be Deferred
+                    $preview.administratorActions -join ' ' | Should -Match 'win-acme'
+                } else { $preview.https.certificateThumbprint | Should -BeExactly $cert.Thumbprint }
+                $standardLayout.root | Should -Not -Exist
+                try {
+                    if ($id -notin $deferred,$httpOnly) {
+                        $bound=Initialize-ClcDeploymentHost @standard -Operation Initialize -Hostname $hostname -RuntimeCredential $credential
+                    } else {
+                        $null=Initialize-ClcDeploymentHost @standard -Operation Initialize -RuntimeCredential $credential
+                        if ($id -eq $httpOnly) {
+                            $manager=Invoke-TestPrivate Open-ClcIis
+                            try {
+                                $null=$manager.Sites[$id].Bindings.Add("*:80:$hostname",'http')
+                                $manager.CommitChanges()
+                            } finally { $manager.Dispose() }
+                        }
+                        $before=Get-TestTreeHashes $standardLayout.deployment
+                        $acl=(Get-Acl $standardLayout.application).Sddl
+                        $plan=Initialize-ClcDeploymentHost @standard -Operation Preview -Hostname $hostname
+                        $plan.https.action | Should -Be Create
+                        (Get-TestTreeHashes $standardLayout.deployment) | Should -BeExactly $before
+                        $bound=Initialize-ClcDeploymentHost @standard -Operation ConfigureHttps -Hostname $hostname
+                        (Get-Acl $standardLayout.application).Sddl | Should -BeExactly $acl
+                    }
+                    $bound.https.action | Should -Be Created
+                    $bound.https.httpAction | Should -Be $(if ($id -eq $httpOnly) { 'Preserve' } else { 'Created' })
+                    $manager=Invoke-TestPrivate Open-ClcIis
+                    try {
+                        $site=$manager.Sites[$id]
+                        $site.ServerAutoStart | Should -BeFalse
+                        $manager.ApplicationPools[$id].AutoStart | Should -BeFalse
+                        $site.Bindings.Count | Should -Be 2
+                        ($site.Bindings | Where-Object Protocol -eq 'http').BindingInformation | Should -BeExactly "*:80:$hostname"
+                        $tls=$site.Bindings | Where-Object Protocol -eq 'https'
+                        $tls.BindingInformation | Should -BeExactly "*:443:$hostname"
+                        [int]$tls.SslFlags | Should -Be 1
+                        if ($id -in $manual,$complete) {
+                            $bound.https.validation | Should -Be Deferred
+                            $bound.administratorActions -join ' ' | Should -Match 'win-acme'
+                            $tls.CertificateHash | Should -BeNullOrEmpty
+                            [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,443,$hostname) | Should -BeFalse
+                            Write-Host 'Reloaded HTTP and unassigned SNI HTTPS without an HTTP.sys certificate registration.'
+                        } else { [Convert]::ToHexString($tls.CertificateHash) | Should -BeExactly $cert.Thumbprint }
+                    } finally { $manager.Dispose() }
+                    if ($id -in $manual,$complete) {
+                        $invalid=Test-ClcDeploymentHost @standard -Hostname $hostname
+                        $invalid.ready | Should -BeFalse
+                        $invalid.findings.code | Should -Contain 'Clc.HttpsBinding'
+                        if ($id -eq $manual) {
+                            $blocked=New-NativeTestPackage $standard 5 ('e'*40)
+                            $before=(Get-FileHash $standardLayout.state).Hash
+                            { Invoke-ClcIisDeployment @blocked -Hostname $hostname } | Should -Throw '*Host preflight*unassigned*'
+                            (Get-FileHash $standardLayout.state).Hash | Should -BeExactly $before
+                            Get-ChildItem $standardLayout.deployment -Filter 'attempt-*' | Should -BeNullOrEmpty
+                        }
+                        (Initialize-ClcDeploymentHost @standard -Operation ConfigureHttps -Hostname $hostname).status | Should -Be AlreadyInitialized
+                        $late=New-SelfSignedCertificate -DnsName $hostname -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddDays(1)
+                        $trust.Add($late)
+                        if ($id -eq $manual) {
+                            Test-ManualCommissioning $id $standardLayout $hostname $late
+                        } else {
+                            (Initialize-ClcDeploymentHost @standard -Operation ConfigureHttps -Hostname $hostname).https.certificateAction | Should -Be Assigned
+                        }
+                        $verified=Test-ClcDeploymentHost @standard -Hostname $hostname
+                        $verified.ready | Should -BeTrue -Because ($verified.findings | ConvertTo-Json)
+                        $verified.https.certificateThumbprint | Should -BeExactly $late.Thumbprint
+                        $manager=Invoke-TestPrivate Open-ClcIis
+                        try {
+                            $bindings=$manager.Sites[$id].Bindings
+                            $bindings.Count | Should -Be 2
+                            $bindings.Remove(($bindings | Where-Object Protocol -eq 'http'))
+                            $manager.CommitChanges()
+                        } finally { $manager.Dispose() }
+                        (Test-ClcDeploymentHost @standard -Hostname $hostname).ready | Should -BeTrue
+                        $paired=Initialize-ClcDeploymentHost @standard -Operation ConfigureHttps -Hostname $hostname
+                        $paired.https.httpAction | Should -Be Created
+                        $paired.https.certificateAction | Should -Be Preserve
+                        $paired.https.certificateThumbprint | Should -BeExactly $late.Thumbprint
+                    }
+                    (Initialize-ClcDeploymentHost @standard -Operation ConfigureHttps -Hostname $hostname).https.action | Should -Be Preserve
+                    $observed=Test-ClcDeploymentHost @standard -Hostname $hostname
+                    $observed.ready | Should -BeTrue -Because ($observed.findings | ConvertTo-Json)
+                    $observed.siteState | Should -Be Stopped
+                    $observed.poolState | Should -Be Stopped
+                    (Test-ClcDeploymentHost @standard -Hostname $dns).ready | Should -BeFalse
+                    if ($id -eq $fresh) {
+                        [IO.File]::WriteAllText($standardLayout.config,'{"Portal":{"Diagnostics":{"ShowDetailsInBrowser":false}}}')
+                        $automatic=New-NativeTestPackage $standard 4 ('d'*40)
+                        $installed=Invoke-ClcIisDeployment @automatic -Hostname $hostname
+                        $installed.readiness["https://$hostname/health/ready"] | Should -Be Verified
+                    }
+                } finally {
+                    try { Remove-NativeTestTarget $standard $standardLayout }
+                    finally {
+                        if ($late) {
+                            $trust.Remove($late)
+                            Remove-Item -LiteralPath "Cert:\LocalMachine\My\$($late.Thumbprint)" -ErrorAction Stop
+                            $late.Dispose()
+                        }
+                    }
+                }
+            }
             $port=Get-NativeTestPort
             $parameters=@{RuntimeCredential=[pscredential]::new($inputs.ExpectedRuntimeAccount,$password);
                 HttpsBindings=@(@{hostname=$dns;address='127.0.0.1';port=$port;certificateThumbprint=$cert.Thumbprint})}

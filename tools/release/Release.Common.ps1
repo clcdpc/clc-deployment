@@ -345,11 +345,43 @@ function Send-ClcApplicationReleaseAsset {
 function Assert-ClcCommissioningOptions {
     param($Target,$Operation,[bool] $AdoptExisting,$SiteName,$PoolName,$Bindings)
     Assert-ClcEnum $Target @('DEV','Production')
-    Assert-ClcEnum $Operation @('Preview','Initialize','Validate')
-    if ($Operation -ceq 'Validate' -and ($AdoptExisting -or $SiteName -or $PoolName -or $Bindings)) {
-        Stop-ClcError Clc.InvalidContract 'Validate uses the recorded host. Clear adoption and all overrides.'
+    Assert-ClcEnum $Operation @('Preview','Initialize','ConfigureHttps','Validate')
+    if ($Operation -cin 'Validate','ConfigureHttps' -and ($AdoptExisting -or $SiteName -or $PoolName -or $Bindings)) {
+        Stop-ClcError Clc.InvalidContract "$Operation uses the recorded host. Clear adoption and all overrides."
     }
     if ($AdoptExisting -and $Bindings) {
         Stop-ClcError Clc.InvalidContract 'Adoption preserves HTTPS bindings. Clear the binding override.'
     }
+}
+
+function ConvertFrom-ClcWorkflowBindings {
+    param([string] $Json)
+    if (-not $Json) { return ,@() }
+    try {
+        if ($Json.Length -gt 8192) { throw 'Binding input exceeds its bound.' }
+        $document=[Text.Json.JsonDocument]::Parse($Json)
+        try {
+            if ($document.RootElement.ValueKind -ne 'Array') { throw 'Binding input must be an array.' }
+            return ConvertFrom-ClcJsonElement $document.RootElement
+        } finally { $document.Dispose() }
+    } catch { Stop-ClcError Clc.HttpsBinding 'Supply a JSON array of HTTPS binding objects.' }
+}
+
+function Assert-ClcWorkflowHostname {
+    param([string] $Override)
+    if (-not $env:CLC_HOSTNAME) { return }
+    # A dispatch override must not conceal a conflicting environment setting.
+    foreach ($json in $env:CLC_HTTPS_BINDINGS,$Override) {
+        if ($json -and (ConvertFrom-ClcWorkflowBindings $json).Count) {
+            Stop-ClcError Clc.HttpsBinding 'Choose CLC_HOSTNAME or CLC_HTTPS_BINDINGS (including dispatch overrides), never both.'
+        }
+    }
+}
+
+function Format-ClcHttpsSummary {
+    param($Https)
+    # Only canonical DNS names, normalized certificate data and toolkit constants.
+    $certificate=if ($Https.validation -eq 'Deferred') { 'Certificate unassigned. Manual provisioning required.' }
+        else { "LocalMachine\$($Https.certificateStore) $($Https.certificateThumbprint) expires $($Https.expiresUtc)" }
+    return "HTTPS mode $($Https.mode) · $($Https.action) $($Https.address):$($Https.port):$($Https.hostname) (SNI $($Https.sni)) · expected $($Https.expectedHostname) · hostname and certificate validation $($Https.validation) · $certificate · $($Https.readinessUrl)"
 }

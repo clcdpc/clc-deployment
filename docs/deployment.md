@@ -9,6 +9,12 @@
 
 The workflow logs staging, optional application validation, shutdown, backup, installation, startup and readiness. It reports known errors without copying raw validator output, application configuration, or secrets into the log. The successful receipt in `Deployment\state.json` records the tag, source commit, archive digest, build run and attempt, toolkit identity, timestamp and backup attempt.
 
+## HTTPS checks and renewal
+
+With `CLC_HOSTNAME`, Validate and deployment preflight check the [standard binding](setup-guide.md#choose-https-settings) and the certificate currently bound to the recorded site. An unassigned or unsuitable certificate blocks both operations. HTTP may remain or be removed by the administrator. It never satisfies readiness. During startup only `https://<hostname>/health/ready` can establish readiness. The TLS name and HTTP Host stay intact while the connection uses a local address. A healthy alias cannot satisfy this check. Verify public DNS and the client route separately.
+
+Renewal and IIS assignment remain external, for example through administrator-managed win-acme. Validate, deployment and recovery never replace certificates. A newer certificate in the store alone has no effect. Any compliant replacement is accepted without changing GitHub or deployment records. For an expired, missing or untrusted certificate, check the bound hash in IIS and HTTP.sys, private key, dates, DNS SAN and local chain. Correct the binding or environment setting, run Validate and retry the published release.
+
 ## Retry and recovery
 
 | Last operation | What to do |
@@ -22,7 +28,7 @@ For HTTPS failures, `TlsFailure` warrants checking the hostname, certificate cha
 
 ### Restore application files
 
-Use elevated PowerShell on the affected server with the pinned toolkit and the inputs used for Validate. Read the unresolved attempt ID from the state record or deployment failure. Confirm that the previous application works with the current persistent data and dependencies. Then run:
+Use elevated PowerShell on the affected server with the pinned toolkit and the identity and runtime inputs used for Validate. Omit `Hostname` from the restore splat so a changed environment setting cannot block recovery. Restore retains local binding discovery and exact prior-release readiness. A repair-forward is a deployment and takes `Hostname` as usual. Read the unresolved attempt ID from the state record or deployment failure. Confirm that the previous application works with the current persistent data and dependencies. Then run:
 
 ```powershell
 Restore-ClcIisDeployment @hostInputs -AttemptId '<attempt-id>' -Reason 'INC-123'

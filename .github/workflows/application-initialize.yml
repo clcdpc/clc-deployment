@@ -45,6 +45,7 @@ jobs:
           CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}
           REF_PROTECTED: ${{ github.ref_protected }}
           BROAD_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT != '' }}
+          BROAD_HOSTNAME: ${{ vars.CLC_HOSTNAME != '' }}
           BROAD_HTTPS_BINDINGS: ${{ vars.CLC_HTTPS_BINDINGS != '' }}
           TARGET: ${{ inputs.target }}
           OPERATION: ${{ inputs.operation }}
@@ -84,6 +85,7 @@ jobs:
           CLC_SITE_NAME: ${{ inputs.site-name }}
           CLC_POOL_NAME: ${{ inputs.pool-name }}
           CLC_HTTPS_OVERRIDE: ${{ inputs.https-bindings }}
+          CLC_HOSTNAME: ${{ vars.CLC_HOSTNAME }}
           CLC_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT }}
           CLC_HTTPS_BINDINGS: ${{ vars.CLC_HTTPS_BINDINGS }}
         run: |

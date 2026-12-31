@@ -4,7 +4,7 @@ Import the module from a [verified distribution or immutable checkout](installat
 
 | Command | Required inputs |
 | --- | --- |
-| `Initialize-ClcDeploymentHost` | `Operation` (`Preview` or `Initialize`), `ApplicationId`, and `TargetId`. Use `-AdoptExisting` and `ExpectedRuntimeAccount` to adopt the existing dedicated IIS resources. |
+| `Initialize-ClcDeploymentHost` | `Operation` (`Preview`, `Initialize` or `ConfigureHttps`), `ApplicationId`, and `TargetId`. Use `-AdoptExisting` and `ExpectedRuntimeAccount` to adopt the existing dedicated IIS resources. |
 | `Test-ClcDeploymentHost` | `ApplicationId`, `TargetId`, `ExpectedRuntimeAccount`, and `RuntimeEnvironment`. |
 | `New-ClcRelease` | `PublishRoot`, `MetadataPath`, and a new `OutputPath`. |
 | `Test-ClcRelease` | `ArchivePath` or `ReleaseTag`. |
@@ -16,6 +16,10 @@ Use canonical lowercase IDs of at most 64 characters. The `RuntimeEnvironment` i
 ## Host initialization
 
 Site and pool names default to the application ID. Supply `SiteName` and `ApplicationPoolName` for other existing names. Fresh Preview reports the requested site, pool, directories, and administrative work. Initialize creates the resources without automatic startup. A bound site reports stopped, and the new pool reports stopped with zero workers. An explicitly unbound fresh site can lack a runtime state.
+
+Use `-Hostname` with `Initialize-ClcDeploymentHost`, `Test-ClcDeploymentHost` and `Invoke-ClcIisDeployment` for the [standard HTTPS configuration](setup-guide.md#choose-https-settings). The workflows pass `CLC_HOSTNAME` explicitly. Local commands use only their arguments. Omit `HttpsBindings` or pass an empty array with `Hostname`. A successful hostname check adds an `https` object with the action, binding, certificate, expiration, validation and readiness URL to command output. Host record v3 and state v2 retain their existing schemas and contain no hostname or certificate pin.
+
+`ConfigureHttps` requires `Hostname` and matching records. It completes the standard HTTP and SNI HTTPS pair on a stopped, undeployed target, preserving matching bindings and a valid assigned certificate. Preview reports `https.httpAction`, `https.action` (HTTPS) and `https.certificateAction`. If selection is deferred, `validation` is `Deferred`, the thumbprint and expiration are null and there is no verified endpoint. Only commissioning can defer. A subsequent ConfigureHttps can assign an eligible certificate. It returns `HttpsConfigured` for a change or `AlreadyInitialized` for a no-op. Initialize continues to return `AlreadyInitialized` without applying it.
 
 Fresh initialization accepts an expected runtime account, an optional local `PSCredential`, and a `RuntimeEnvironment` for the new pool. An administrator can set credentials later in IIS Manager. `HttpsBindings` accepts explicit `hostname` and `certificateThumbprint` values, with optional `port` (443), `address` (all unassigned), `sni` (true), and `certificateStore` (LocalMachine My). Use `ApplicationConfigurationPath` to copy a reviewed UTF-8 JSON object to a new `Config\application.json`.
 

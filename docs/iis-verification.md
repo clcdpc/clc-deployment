@@ -6,6 +6,8 @@ The disposable CI runner exercises native commissioning and the IIS lifecycle wi
 | --- | --- |
 | Preview | Expected organization group, server, application environment, directory, site and pool. IIS and disk unchanged. |
 | Initialize | Dedicated stopped site and pool with no workers or automatic startup, except the unbound-site state allowance. Fresh records and expected directory grants. |
+| Hostname commissioning | Verify HTTP 80 and SNI HTTPS 443 on the approved name. Check the certificate and expiration or the deferred warning. ConfigureHttps preserves records and credentials, leaves IIS stopped and is a no-op on repeat. |
+| Deferred certificate | Verify unassigned SNI, manually start the site, run win-acme, confirm assignment and stop the site and pool. Retain HTTP. Validate and deploy require the requested HTTPS hostname. |
 | Existing-host adoption | Matching site, pool, runtime account, bindings and access retained. Fresh deployment records. |
 | First release and upgrade | Exact local HTTPS readiness, successful receipt, one worker and automatic startup. Upgrade backup and persistent configuration, keys and logs retained. |
 | Preparation failure | Reported reason, intact prior application, and a normal retry after correction. |

@@ -2,7 +2,7 @@
 function Initialize-ClcDeploymentHost {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][ValidateSet('Preview','Initialize')][string] $Operation,
+        [Parameter(Mandatory)][ValidateSet('Preview','Initialize','ConfigureHttps')][string] $Operation,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string] $ApplicationId,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string] $TargetId,
         [ValidateNotNullOrEmpty()][string] $SiteName = $ApplicationId,
@@ -20,33 +20,45 @@ function Initialize-ClcDeploymentHost {
         [Nullable[bool]] $ApplicationInitializationEnabled,
         [object[]] $HttpsBindings = @(),
         [switch] $AdoptExisting,
-        [string] $ApplicationConfigurationPath
+        [string] $ApplicationConfigurationPath,
+        [string] $Hostname
     )
     Assert-ClcId $TargetId
     Assert-ClcSiteName $SiteName
     Assert-ClcCode $ApplicationPoolName 64
     Assert-ClcId $ApplicationId
     if ($RuntimeEnvironment) { $RuntimeEnvironment=if ($RuntimeEnvironment -ieq 'Staging') { 'Staging' } else { 'Production' } }
-    if ($AdoptExisting -and (@('AnonymousAuthentication','AncmShutdownSeconds','LockAncmShutdown','PoolShutdownSeconds',
+    $deferredAction='Manual certificate provisioning required. After binding creation, start the site manually, run win-acme, verify HTTPS assignment, then stop the site and pool before Validate. Retain HTTP.'
+    $configure=$Operation -eq 'ConfigureHttps'
+    if (($configure -or $AdoptExisting) -and (@('AnonymousAuthentication','AncmShutdownSeconds','LockAncmShutdown','PoolShutdownSeconds',
         'PoolIdleSeconds','PoolStartMode','PreloadEnabled','ApplicationInitializationEnabled') | Where-Object { $PSBoundParameters.ContainsKey($_) })) {
-        Stop-ClcError Clc.InvalidContract 'Set IIS tuning separately from existing-host adoption.'
+        Stop-ClcError Clc.InvalidContract 'Set IIS tuning separately from adoption or ConfigureHttps.'
     }
     $PoolStartMode=if ($PoolStartMode -ieq 'AlwaysRunning') { 'AlwaysRunning' } else { 'OnDemand' }
-    $manager=$null; $mutex=$null; $held=$false; $mutating=$false
+    $lock=$null; $manager=$null; $mutex=$null; $held=$false; $mutating=$false
     $result=[ordered]@{status='Preview';applicationId=$ApplicationId;targetId=$TargetId;root=$null;site=$SiteName;applicationPool=$ApplicationPoolName;
         planned=@();created=@();present=@();findings=@();administratorActions=@()}
     try {
+        $Hostname=Resolve-ClcHostname $Hostname $HttpsBindings
+        if ($configure -and (-not $Hostname -or $AdoptExisting -or $RuntimeCredential -or $ApplicationConfigurationPath)) {
+            Stop-ClcError Clc.InvalidContract 'ConfigureHttps requires CLC_HOSTNAME and an initialized host. Clear adoption, credentials and configuration overrides.'
+        }
         Assert-ClcPlatform
         $layout=Get-ClcHostLayout $ApplicationId
         $result.root=$layout.root
         $target=[ordered]@{schemaVersion=3;recordKind='host';applicationId=$ApplicationId;targetId=$TargetId;
             siteName=$SiteName;applicationPoolName=$ApplicationPoolName;applicationRoot=$layout.application;siteId=0}
-        if ($Operation -eq 'Initialize') {
+        if ($Operation -ne 'Preview') {
             $mutex=[Threading.Mutex]::new($false,'Global\Clc.Deployment.Initialize')
             try { $held=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held=$true }
             if (-not $held) { Stop-ClcError Clc.DeploymentLocked 'Another initialization is running on this server.' }
         }
         $rootExists=Test-ClcStorageEntry $layout.root
+        if ($configure) {
+            $null=Read-ClcTarget $layout $ApplicationId $TargetId
+            Assert-ClcStoragePath $layout.deployment -Directory
+            $lock=Open-ClcDeploymentLock $layout
+        }
         $manager=Open-ClcIis
         $null=Get-ClcHostingRuntime $manager
         if ($rootExists) {
@@ -77,13 +89,49 @@ function Initialize-ClcDeploymentHost {
             if ($resources.site.Id -ne $existing.siteId) { Stop-ClcError Clc.IisConflict 'The existing IIS site ID differs from the recorded initialization.' }
             Assert-ClcStoragePath $layout.application -Directory
             Assert-ClcPersistentIsolation $layout
+            if ($Hostname -and $Operation -eq 'Preview') { Open-ClcDeploymentLock $layout -Probe }
             $state=Read-ClcLocalRecord $layout.state state
             if ($state.applicationId -cne $ApplicationId -or $state.targetId -cne $TargetId) { Stop-ClcError Clc.InvalidState }
             $result.status='AlreadyInitialized'
             $result.present+=@($layout.hostRecord,$layout.state)
             $result.administratorActions=@('Run Test-ClcDeploymentHost to inspect the current configuration and deployment state.')
+            if ($Hostname) {
+                if (-not $configure -and ($null -ne $state.current -or $null -ne $state.pending -or $AdoptExisting)) {
+                    # Already deployed targets and adoption only inspect the canonical HTTPS endpoint.
+                    $result.https=Get-ClcExistingHttps $manager $resources.site $Hostname
+                } else {
+                    Assert-ClcInitialBindingState $manager $resources $state
+                    $plan=Get-ClcBindingPlan $manager $target.siteName $Hostname -Site $resources.site
+                    $result.https=$plan.snapshot.https
+                    if ($configure -and $plan.changes) {
+                        $mutating=$true
+                        Add-ClcPlannedBindings $resources.site $plan $existing $Hostname $state
+                        $manager.CommitChanges()
+                        $manager.Dispose(); $manager=$null
+                        $manager=Open-ClcIis
+                        $resources=Get-ClcIisResources $manager $existing
+                        Assert-ClcIisOwnership $manager $existing $resources
+                        Assert-ClcIisPhysicalIsolation $manager $existing
+                        if ($resources.site.Id -ne $existing.siteId) { Stop-ClcError Clc.IisConflict 'The recorded IIS site ID changed.' }
+                        $result.https=Get-ClcExistingHttps $manager $resources.site $Hostname $plan
+                        Assert-ClcInitialBindingState $manager $resources $state
+                        if ($result.https.httpAction -eq 'Created') { $result.created+=$plan.bindings[0].BindingInformation }
+                        if ($result.https.action -eq 'Created') { $result.created+=$plan.bindings[1].BindingInformation }
+                        $result.status='HttpsConfigured'
+                        $result.administratorActions=@('Complete provisioning and run Validate before the first deployment.')
+                    } elseif ($plan.changes) {
+                        $result.administratorActions=@('Use ConfigureHttps to apply the planned changes to the recorded site.')
+                    }
+                    if ($result.https.validation -eq 'Deferred') {
+                        if ($configure -or -not $plan.changes) { $result.administratorActions=@() }
+                        if ($configure) { Write-Warning $deferredAction }
+                        $result.administratorActions+=@($deferredAction)
+                    }
+                }
+            }
             return [pscustomobject]$result
         }
+        if ($configure) { Stop-ClcError Clc.NotInitialized 'ConfigureHttps requires completed initialization records.' }
         if ($AdoptExisting) {
             if (-not $rootExists -or $null -eq $resources.site -or $null -eq $resources.pool) {
                 Stop-ClcError Clc.ExistingResources 'Adoption requires the existing application namespace, dedicated site and pool.'
@@ -100,6 +148,7 @@ function Initialize-ClcDeploymentHost {
             }
             Assert-ClcStoragePath $layout.application -Directory
             Assert-ClcPersistentIsolation $layout
+            if ($Hostname) { $result.https=Get-ClcExistingHttps $manager $resources.site $Hostname }
             $deploymentExists=Test-ClcStorageEntry $layout.deployment
             if ($deploymentExists) {
                 Assert-ClcStoragePath $layout.deployment -Directory
@@ -141,12 +190,14 @@ function Initialize-ClcDeploymentHost {
             Stop-ClcError Clc.RuntimeCredential 'Supply a nonempty credential for the same Windows account as ExpectedRuntimeAccount.'
         }
         $configuration=if ($ApplicationConfigurationPath) { Read-ClcCommissioningConfiguration $ApplicationConfigurationPath }
-        $bindings=@(Get-ClcCommissioningBinding $HttpsBindings)
-        $plannedBindingSnapshot=$null
-        if ($bindings.Count) {
-            $plannedBindingSnapshot=Get-ClcIisBindingSnapshot $manager @{Name=$target.siteName;Bindings=$bindings} -Planning
-            if ($plannedBindingSnapshot.findings.Count) { Stop-ClcError Clc.HttpsBinding ($plannedBindingSnapshot.findings.message -join ' ') }
-            foreach ($binding in $bindings) { Assert-ClcTlsRegistrationAvailable $binding }
+        $bindings=@()
+        if ($Hostname -or $HttpsBindings.Count) {
+            $plan=Get-ClcBindingPlan $manager $target.siteName $Hostname $HttpsBindings
+            $bindings=$plan.bindings
+            if ($Hostname) {
+                $result.https=$plan.snapshot.https
+                if ($result.https.validation -eq 'Deferred') { $result.administratorActions+=@($deferredAction) }
+            }
         }
 
         # Preview uses the same in-memory configuration, without a password write or TLS registration.
@@ -189,8 +240,8 @@ function Initialize-ClcDeploymentHost {
             applicationInitializationEnabled=$ApplicationInitializationEnabled}
         $result.iis.bindings=@(foreach ($binding in $bindings) {
             $address=if ($binding.BindingInformation.StartsWith('*:',[StringComparison]::Ordinal)) { '*' } else { $binding.EndPoint.Address.ToString() }
-            [ordered]@{hostname=$binding.Host;bindingInformation=$binding.BindingInformation;address=$address;port=$binding.EndPoint.Port;sni=$binding.SslFlags -eq 1;
-                certificateThumbprint=[Convert]::ToHexString($binding.CertificateHash);certificateStore=$binding.CertificateStoreName}
+            [ordered]@{protocol=$binding.Protocol;hostname=$binding.Host;bindingInformation=$binding.BindingInformation;address=$address;port=$binding.EndPoint.Port;sni=$binding.SslFlags -eq 1;
+                certificateThumbprint=$(if ($binding.CertificateHash) { [Convert]::ToHexString($binding.CertificateHash) });certificateStore=$binding.CertificateStoreName}
         })
         Set-ClcIisCommissioning $manager $resources $result.iis
         if ($null -ne $RuntimeCredential) {
@@ -220,14 +271,11 @@ function Initialize-ClcDeploymentHost {
             $result.configurationProvisioned=$true
         }
         try {
-            foreach ($binding in $bindings) {
-                Assert-ClcTlsRegistrationAvailable $binding
-                $null=$resources.site.Bindings.Add($binding.BindingInformation,$binding.CertificateHash,$binding.CertificateStoreName,$binding.SslFlags)
-            }
+            if ($bindings.Count) { Add-ClcPlannedBindings $resources.site $plan $target $Hostname }
             if ($null -eq $RuntimeCredential) { $manager.CommitChanges() }
             elseif (-not [Clc.Commissioning.Native]::CommitIisWithCredential($manager)) { throw 'IIS credential commit failed.' }
         } catch {
-            if ($_.FullyQualifiedErrorId -like 'Clc.HttpsBinding,*') { throw }
+            if ($_.FullyQualifiedErrorId -like 'Clc.*') { throw }
             Stop-ClcError Clc.IisInitializationFailed 'IIS refused the stopped site or pool configuration. Inspect local IIS diagnostics.'
         }
         $manager.Dispose(); $manager=$null
@@ -239,9 +287,11 @@ function Initialize-ClcDeploymentHost {
             Stop-ClcError Clc.IisInitializationFailed 'Could not verify the newly initialized IIS site binding count.'
         }
         $unbound=$bindings.Count -eq 0
-        if (-not $unbound) {
+        if ($Hostname) {
+            $result.https=Get-ClcExistingHttps $manager $resources.site $Hostname $plan
+        } elseif (-not $unbound) {
             $observed=Get-ClcIisBindingSnapshot $manager $resources.site
-            if ($observed.findings.Count -or $observed.valid -ne $plannedBindingSnapshot.valid) {
+            if ($observed.findings.Count -or $observed.valid -ne $plan.snapshot.valid) {
                 Stop-ClcError Clc.HttpsBinding 'Could not verify the IIS bindings and selected certificates after commit.'
             }
         }
@@ -274,6 +324,7 @@ function Initialize-ClcDeploymentHost {
         $target.siteId=[long]$resources.site.Id
         Write-ClcInitializationRecords $layout $target
         $result.status='InitializedNeedsConfiguration'
+        if ($Hostname -and $result.https.validation -eq 'Deferred') { Write-Warning $deferredAction }
         $result.created=$result.planned
         $result.planned=@()
         return [pscustomobject]$result
@@ -288,11 +339,15 @@ function Initialize-ClcDeploymentHost {
             if ($finding.code -ceq 'Clc.OperationFailed') {
                 $finding=@{code='Clc.IisInitializationFailed';message='Could not verify the committed IIS configuration.'}
             }
+            if ($configure) {
+                Stop-ClcError $finding.code ($finding.message+' Inspect the retained site binding, stopped state and HTTP.sys before retrying ConfigureHttps. Preserve host records.')
+            }
             $finding.message+=' Preserve and inspect the partial scaffold locally using the failed initialization procedure in the setup guide.'
         }
         Stop-ClcError $finding.code $finding.message
     } finally {
         if ($null -ne $manager) { $manager.Dispose() }
+        if ($null -ne $lock) { $lock.Dispose() }
         if ($held) { $mutex.ReleaseMutex() }
         if ($null -ne $mutex) { $mutex.Dispose() }
     }

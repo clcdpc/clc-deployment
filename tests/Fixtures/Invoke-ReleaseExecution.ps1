@@ -7,6 +7,7 @@ if (Get-Command Assert-ClcPathComponent -ErrorAction SilentlyContinue) {
     throw 'Packaging must start without consumer-side private helpers.'
 }
 $env:GH_TOKEN = 'fixture-token'
+$env:GITHUB_STEP_SUMMARY=Join-Path $Work 'summary.md'
 $env:GITHUB_OUTPUT = Join-Path $Work 'outputs.txt'
 $producerAttempt = if ($Scenario -ceq 'full-rerun') { 2 } else { 1 }
 $currentAttempt = $producerAttempt
@@ -98,7 +99,7 @@ try {
     $blob = 'f' * 40
     $stages = switch ($Scenario) {
         { $_ -cin 'beta','rc','production' } { 'Release','Route' }
-        'private' { 'Release','Route','Deploy-environment','Deploy-account','Deploy-mutable','Deploy' }
+        'private' { 'Release','Route-broad','Route','Deploy-environment','Deploy-account','Deploy-mutable','Deploy' }
         'retry-publication' { 'Release-fail','Release','Route' }
         'retry-deployment' { 'Release','Route','Deploy-fail','Deploy' }
         default { 'Release','Route','Deploy' }
@@ -119,6 +120,10 @@ try {
             job_workflow_sha=$SharedRevision; job_workflow_ref="clcdpc/clc-deployment/.github/workflows/application-release.yml@$SharedRevision"
             run_id='123'; run_attempt=[string]$currentAttempt
         }
+        $env:BROAD_HOSTNAME=if ($stage -eq 'Route-broad') { 'true' } else { 'false' }
+        $env:CLC_HOSTNAME=if ($action -eq 'Deploy' -and $Scenario -eq 'private') { 'private.example.org' }
+        $env:CLC_HTTPS_BINDINGS=$null
+        $env:CLC_FIXTURE_EXPECTED_HOSTNAME=$env:CLC_HOSTNAME
         $parameters=@{}
         if ($action -ceq 'Release') {
             $beginAttempts++
@@ -132,6 +137,7 @@ try {
         # Exercise private admission with valid source evidence but a different
         # OIDC environment, missing target variable or mutable publication.
         $expectedRejection=switch ($stage) {
+            'Route-broad' { '*CLC_HOSTNAME*' }
             'Deploy-environment' { $claims.environment='probe-production'; '*lacks the authorized configuration*' }
             'Deploy-account' { $parameters.ExpectedRuntimeAccount=''; '*lacks the authorized configuration*' }
             'Deploy-mutable' { '*needs an immutable published GitHub release*' }
@@ -210,6 +216,9 @@ try {
         }
     }
     $http=$global:ClcReleaseFixtureHttp
+    if ($Scenario -ceq 'private' -and [IO.File]::ReadAllText($env:GITHUB_STEP_SUMMARY) -notlike '*Preserve*https://private.example.org/health/ready*') {
+        throw 'Deployment summary did not report the configured endpoint.'
+    }
     if ($Scenario -ceq 'private' -and @($http.RequestUris | Where-Object { $_ -ceq "https://api.github.com/repos/$repo" }).Count -ne (1 + $stages.Count)) {
         throw 'Package, release, route and deploy must independently verify the current private repository.'
     }

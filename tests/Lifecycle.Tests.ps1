@@ -49,7 +49,7 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
             } -PassThru
         }
         Mock Get-ClcIisResources -ModuleName Clc.Deployment {
-            @{site=@{Id=1};pool=@{ProcessModel=@{IdentityType='SpecificUser';UserName='test-worker';ShutdownTimeLimit=[TimeSpan]::FromSeconds(30)}}}
+            @{site=@{Id=1;Bindings=@()};pool=@{ProcessModel=@{IdentityType='SpecificUser';UserName='test-worker';ShutdownTimeLimit=[TimeSpan]::FromSeconds(30)}}}
         }
         Mock Assert-ClcIisOwnership -ModuleName Clc.Deployment {}
         Mock Assert-ClcIisPhysicalIsolation -ModuleName Clc.Deployment {}
@@ -92,6 +92,30 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
     }
 
     AfterEach { Remove-Variable -Name ClcLifecycle -Scope Global -ErrorAction SilentlyContinue }
+
+    It 'reports hostname validation on success without pinning it in the receipt' {
+        Mock Get-ClcIisBindingSnapshot -ModuleName Clc.Deployment -ParameterFilter { $Hostname -ceq 'app.example.org' } {
+            @{findings=@();configured=1;valid=1;https=@{hostname=$Hostname;certificateThumbprint='F'*40}}
+        }
+        $candidate=New-LifecycleRelease 1
+        $result=Invoke-ClcIisDeployment @candidate -Hostname app.example.org
+        $result.https.hostname | Should -BeExactly 'app.example.org'
+        (Get-Content $layout.state -Raw) | Should -Not -Match 'app.example.org|certificateThumbprint'
+    }
+
+    It 'blocks hostname drift before staging, validation, intent or IIS shutdown' {
+        Mock Get-ClcIisBindingSnapshot -ModuleName Clc.Deployment -ParameterFilter { $Hostname -ceq 'app.example.org' } {
+            @{findings=@(@{code='Clc.HttpsBinding';message='Missing configured hostname.'});configured=1;valid=0;https=$null}
+        }
+        $candidate=New-LifecycleRelease 1 -Validate
+        $before=(Get-FileHash $layout.state).Hash
+        (Test-ClcDeploymentHost @hostInput -Hostname APP.example.org).ready | Should -BeFalse
+        { Invoke-ClcIisDeployment @candidate -Hostname APP.example.org } | Should -Throw '*Host preflight*Missing configured hostname*'
+        (Get-FileHash $layout.state).Hash | Should -Be $before
+        Get-ChildItem $layout.deployment -Filter 'attempt-*' | Should -BeNullOrEmpty
+        Should -Invoke Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -Times 0 -Exactly
+        Should -Invoke Invoke-ClcIisChange -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
 
     It 'installs without validation, backs up the actual edited application on upgrade and preserves persistent data' {
         $first=New-LifecycleRelease 1
