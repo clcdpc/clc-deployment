@@ -10,6 +10,8 @@ Start with [IIS application onboarding](docs/github-setup.md#onboard-an-iis-appl
 
 The [optional GitHub diagnostic](docs/github-setup-check.md) checks settings. [Consumer verification](docs/shared-release-orchestration.md#verify-a-consumer) checks workflow integration and packaging. Follow the [host setup guide](docs/setup-guide.md) and [deployment and recovery guide](docs/deployment.md) for IIS. See the [PowerShell contracts](docs/contracts.md) and [ASP.NET Core integration](docs/aspnetcore-integration.md).
 
+Set the optional [CLC_HOSTNAME](docs/setup-guide.md#choose-https-settings) in each GitHub target environment to commission a standard HTTPS binding from an installed certificate and use that name for deployment readiness. Existing explicit bindings and deferred commissioning remain supported.
+
 Use an [immutable checkout or verified toolkit distribution](docs/installation.md). Application packages use contract 4. Toolkit distributions use format 4. [Release details](docs/releasing.md)
 
 The SSRS Web pilot completed managed DEV deployments [dev.3](https://github.com/clcdpc/ssrs-web/actions/runs/48892177537) and [dev.4](https://github.com/clcdpc/ssrs-web/actions/runs/51609135729) on earlier pins. Beta.24 live host, recovery and consumer acceptance are **NOT RUN**.

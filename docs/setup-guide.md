@@ -10,9 +10,29 @@ Select an [immutable toolkit revision or a verified distribution](installation.m
 
 Keep other IIS content roots separate from the managed `Application` directory. The overlap check resolves drive paths, local administrative drive shares, and named local SMB shares with optional paths beneath them. It recognizes `localhost`, `127.0.0.1`, literal IP addresses assigned to active local interfaces, the Windows computer name, and the locally configured DNS host name and fully qualified name. Administrators must verify separation for content configured through custom aliases, DFS, or other remote paths.
 
+## Choose HTTPS settings
+
+Set the variables independently in each approved GitHub deployment environment. For example, `api-dev` could use the following values.
+
+```text
+CLC_RUNTIME_ACCOUNT=clcdpc\clc-api
+CLC_HOSTNAME=devapi.clcohio.org
+```
+
+| Settings | Behavior |
+| --- | --- |
+| Neither variable for HTTPS | Initialize an unbound site and configure HTTPS separately. Existing deployments retain normal local binding discovery. |
+| `CLC_HOSTNAME` | Use one all-unassigned `*:443:<hostname>` HTTPS binding with SNI and the Local Computer Personal store (`LocalMachine\My`). |
+| `CLC_HTTPS_BINDINGS` | Provide explicit fresh-site bindings, including thumbprints, alternate stores, addresses, ports or SNI options. |
+| Both | Block the operation. Clear one setting. A dispatch override cannot hide a conflicting environment setting. |
+
+An absent or empty string is unset. `[]` means no explicit bindings. A nonempty override array also conflicts with `CLC_HOSTNAME`. Supply one fully qualified ASCII DNS name, at most 253 characters with labels of 1–63 letters, digits or internal hyphens. Uppercase becomes lowercase. Omit whitespace, trailing dots, wildcards, IP addresses, schemes, ports and paths. The runtime environment and application ID never determine this name.
+
+For a new binding, Preview and the write operation check installed certificates independently. The certificate must be in date, have a private key and match a DNS subject alternative name under .NET TLS rules. For example, `*.example.org` covers `api.example.org` but neither `example.org` nor `api.dev.example.org`. The machine chain must pass server authentication with downloads disabled and the existing offline revocation policy. Latest expiration wins, then latest start date, then the ordinally smallest uppercase thumbprint. Inspect the proposed name, certificate, expiration and readiness URL before proceeding.
+
 ## Preview and initialize
 
-From the pinned checkout or distribution, import `Clc.Deployment.psd1`. Set the application and target, runtime account, environment, and any explicit HTTPS bindings. For example:
+From the pinned checkout or distribution, import `Clc.Deployment.psd1`. Set the application and target, runtime account, environment, and the selected HTTPS option. For example, use the following for a new site with an installed certificate.
 
 ```powershell
 $hostInputs = @{
@@ -20,24 +40,33 @@ $hostInputs = @{
     TargetId = 'example-dev'
     ExpectedRuntimeAccount = $approvedRuntimeAccount
     RuntimeEnvironment = 'Production'
+    Hostname = 'portal.example.org'
 }
 Initialize-ClcDeploymentHost -Operation Preview @hostInputs
 Initialize-ClcDeploymentHost -Operation Initialize @hostInputs
 ```
 
-For GitHub commissioning, dispatch **Preview** from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility) using the [commissioning workflow](shared-release-orchestration.md#host-commissioning). Verify routing and the planned target. For `AlreadyInitialized`, keep the records and [Validate](#validate-and-deploy). Run **Initialize** for a new namespace with unused site and pool names or for [explicit adoption](#adopt-an-existing-host). If initialization stops partway, preserve the scaffold and original findings. Have the host owner reconcile the resources independently before retrying.
+For GitHub commissioning, dispatch **Preview** from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility) using the [commissioning workflow](shared-release-orchestration.md#host-commissioning). Verify routing and the planned target. For `AlreadyInitialized`, keep the records and [check the planned binding](#enable-https-on-a-managed-host). Run **Initialize** for a new namespace with unused site and pool names or for [explicit adoption](#adopt-an-existing-host). If initialization stops partway, preserve the scaffold and original findings. Have the host owner reconcile the resources independently before retrying.
 
 The toolkit creates one native ProgramData root `clc-<application-id>` with `Application`, `Config`, `Keys`, `Logs`, `Inbox`, and `Deployment`. The new pool and any bound site are stopped with automatic startup disabled. Verify these states before provisioning. Use the [recommended ACLs](contracts.md#runtime-access-policy) when granting or maintaining runtime access.
 
+## Enable HTTPS on a managed host
+
+After the [pin upgrade](shared-release-orchestration.md#upgrade-a-pin), set the approved hostname, clear explicit binding settings and dispatch **Preview** without adoption or overrides.
+
+- **Create** on an initialized but unbound site calls for a separate **ConfigureHttps** dispatch, or `Initialize-ClcDeploymentHost @hostInputs -Operation ConfigureHttps`. The site must match its recorded ID, pool and physical root, with no current release or pending attempt. Disable automatic startup and keep the pool and site stopped with zero workers. An unbound site may report `Unavailable`. Complete provisioning and Validate afterward.
+- **Preserve** on an already compliant site needs only **Validate**, including after deployment. Additional bindings can stay in place for normal deployment. ConfigureHttps only accepts an empty site or a single compliant binding in the initial stopped state.
+- **Blocked** requires inspection. Check the selected environment, local certificate store, site bindings and HTTP.sys registrations (including centralized certificates). After an uncertain commit, inspect the stored binding, listener, pool and site state, then repeat Preview. Preserve all files and records. A retry preserves a compliant binding. An administrator must resolve unexpected bindings or partial registrations.
+
 ## Complete application provisioning
 
-Set the pool's approved SpecificUser credentials in IIS Manager or supply a local `PSCredential` to the initializer. Ensure the runtime account has the effective Batch or Service logon right required by IIS. Configure each HTTPS hostname, port, SNI policy and trusted Local Computer certificate with its private key. Confirm the bound site stays stopped. A fresh commissioning binding array can look like this, using an actual installed certificate thumbprint.
+Set the pool's approved SpecificUser credentials in IIS Manager or supply a local `PSCredential` to the initializer. Ensure the runtime account has the effective Batch or Service logon right required by IIS. For manually managed HTTPS, configure each hostname, port, SNI policy and trusted Local Computer certificate with its private key. Confirm the bound site stays stopped. A fresh commissioning binding array can look like this, using an actual installed certificate thumbprint.
 
 ```json
 [{"hostname":"portal.example.org","port":443,"sni":true,"certificateThumbprint":"0123456789ABCDEF0123456789ABCDEF01234567"}]
 ```
 
-Use the environment binding array or replace the entire list for this dispatch. Leave both blank for deferred binding. Give the runtime account access to the application resources it needs.
+Use the environment binding array or replace the entire list for this dispatch. For deferred binding, also leave `CLC_HOSTNAME` unset. Give the runtime account access to the application resources it needs.
 
 Supply the consumer's external configuration, normally at `Config\application.json`, and provision its keys and dependencies. Application and database owners manage database provisioning, migrations, external service credentials and runtime grants separately. Keep persistent resources outside `Application` and `Deployment`. Redirects within `Config`, `Keys`, and `Logs` must resolve to separate local storage. The toolkit checks nested redirects and refuses targets that contain or overlap either managed directory. Use the consumer's instructions for its configuration, secrets and startup prerequisites.
 
@@ -50,7 +79,7 @@ Initialize-ClcDeploymentHost -Operation Preview @hostInputs -AdoptExisting
 Initialize-ClcDeploymentHost -Operation Initialize @hostInputs -AdoptExisting
 ```
 
-Pass `SiteName` and `ApplicationPoolName` when the existing names differ from the application ID. For GitHub, check **Adopt existing** during both Preview and Initialize. Leave the HTTPS override empty. Fresh tuning and environment bindings do not apply to adoption. Review the plan and verify the `Adopted` status and the new host and state records. Leave adoption unchecked and clear overrides for Validate. If the host already has matching managed records, keep them in place and use Validate for routine upgrades.
+Pass `SiteName` and `ApplicationPoolName` when the existing names differ from the application ID. For GitHub, check **Adopt existing** during both Preview and Initialize. Leave the HTTPS override empty. Adoption ignores fresh tuning and explicit environment bindings. If supplied, `Hostname` must match the existing standard binding. Review the plan and verify the `Adopted` status and the new host and state records. Leave adoption unchecked and clear overrides for Validate. If the host already has matching managed records, keep them in place and use Validate for routine upgrades.
 
 ## Validate and deploy
 
