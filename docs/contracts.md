@@ -13,6 +13,21 @@ Import the module from a [verified distribution or immutable checkout](installat
 
 Use canonical lowercase IDs of at most 64 characters. The `RuntimeEnvironment` is `Production` or `Staging`. Stable releases require `Production`. The [release workflow](shared-release-orchestration.md) supplies the trusted digest, tag, repository, source commit, and target. `Test-ClcRelease` verifies internal package integrity. Obtain the expected digest independently before deploying.
 
+## Storage identity
+
+The trusted machine ProfileList value selects CommonApplicationData. The only standard namespace is `<CommonApplicationData>\clc\<application-id>`. Use the validated ID unchanged, including any `clc-` prefix. Windows reserved device names cannot serve as directory components. Application overrides, environment variables and release metadata cannot choose an elevated root. If writing a new package under ProgramData, supply an explicit path inside a standard application namespace. Prefer a separate build workspace.
+
+| Relative path | Responsibility |
+| --- | --- |
+| `Application\` | IIS physical root and replaceable binaries |
+| `Config\application.json` | Operator configuration and explicit validator input |
+| `Deployment\host.json`, `state.json` and `deployment.lock` | Ownership v3, state v2 and exclusive target lock |
+| `Deployment\attempt-<id>\` | Staging and verified `backup\` |
+| `Inbox\` | Operator transfer storage |
+| `Keys\`, `Logs\` and application-owned data | Persistent resources, including independent `Logs\Worker\` |
+
+An existing `clc-<application-id>` entry blocks standard operations for that ID. Keep the previous pin or use the [checkout migration utility](programdata-migration.md). No fallback, dual writes or automatic adoption. Host v3 records the absolute Application path. State and historical receipts are layout independent.
+
 ## Host initialization
 
 Site and pool names default to the application ID. Supply `SiteName` and `ApplicationPoolName` for other existing names. Fresh Preview reports the requested site, pool, directories, and administrative work. Initialize creates the resources without automatic startup. A bound site reports stopped, and the new pool reports stopped with zero workers. An explicitly unbound fresh site can lack a runtime state.
@@ -37,10 +52,12 @@ Run the deployment under an enabled elevated local Administrators token. The inf
 
 | Resource | Administrators and SYSTEM | Configured IIS worker |
 | --- | --- | --- |
-| Namespace | Full Control | Traverse |
+| Shared parent and namespace | Full Control | Traverse and ReadAttributes on each directory only |
 | Application and Config | Full Control | Inheritable Read and Execute |
 | Keys and Logs | Full Control | Inheritable Modify |
 | Inbox and Deployment | Full Control | No default grant |
+
+Fresh directories start protected. On existing storage only additive traversal grants are made during commissioning or migration. Check the shared parent owner and writers before use. The toolkit accepts SYSTEM, local Administrators and the current administrator for ownership and write access. Prefer Administrators or SYSTEM across administrator and runner accounts. Other writers could replace a sibling directory. Review incompatible grants or denies separately. The checks do not calculate group membership or effective access.
 
 New binaries inherit from the destination directory. Replacement preserves the existing file's Windows access list when its path is retained. Verify application runtime permissions through startup and acceptance. Diagnose staging, backup, and publication errors against the path and operation reported by Windows.
 

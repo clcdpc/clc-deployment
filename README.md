@@ -4,7 +4,9 @@ Clc.Deployment packages qualified ASP.NET Core applications and deploys them to 
 
 The runner stages the package, runs any application-supplied configuration validator, stops IIS and verifies worker exit, backs up the installed application, and replaces the binaries. It records success after the expected application, release, commit, and runtime environment report ready over local HTTPS.
 
-Use one native ProgramData directory and a dedicated IIS site and one-worker pool per application and server. Keep DEV and Production on separate servers. The toolkit replaces only `Application`. Operational configuration, keys, logs, and other persistent data belong outside that directory. Administrators manage IIS, access, credentials, certificates, and deployment inputs.
+Use one native ProgramData directory (`clc\<application-id>`) and a dedicated IIS site and one-worker pool per application and server. Keep DEV and Production on separate servers. The toolkit replaces only `Application`. Operational configuration, keys, logs, and other persistent data belong outside that directory. Administrators manage IIS, access, credentials, certificates, and deployment inputs.
+
+**Upgrading an existing server?** Keep each flat installation on its original toolkit and consumer pins until its [coordinated storage migration](docs/programdata-migration.md). This revision uses only the lowercase nested path, including `clc\clc-api` for ID `clc-api`. Adoption does not move files or convert history.
 
 Start with [IIS application onboarding](docs/github-setup.md#onboard-an-iis-application). CLC provisions GitHub controls through [clc-github-policies](https://github.com/clcdpc/clc-github-policies). Independent provisioning is supported. Keep branch and tag protection wherever available. See [private repository compatibility](docs/github-setup.md#private-repository-compatibility) for the explicit administrator opt-in.
 

@@ -12,6 +12,8 @@ Run the foundation under the exact pinned version of PowerShell and supply a ver
 
 The lifecycle suite uses real NTFS and simulated IIS. It covers the read-only deployment directory access check, effective hosting checks during Validate, validation and staging retries, target locking, external configuration updates, verified backups, replacement, shutdown when state is unreadable, prior-release restore, repair-forward, and release ordering. Archive tests also check the in-process hosting declaration. Windows process tests verify helper and child cleanup on exit, timeout, output overflow, and cancellation, including from inside a containing job. TLS tests use local test-owned peers and exercise certificate rejection, local address selection, and the expected readiness response.
 
+[Layout tests](../tests/Layout.Tests.ps1) use isolated NTFS trees and simulated IIS to exercise mixed layouts, runtime grants, backup comparison, migration of both host states, busy locks, unresolved attempts, links, interrupted moves and IIS commits, retry and rollback. The disposable runner also converts a new stopped fixture to the flat baseline, migrates it, rolls back, reapplies and checks hostname commissioning and exact readiness.
+
 Release fixtures exercise source and producer checks, transport media types and exact artifact digests, immutable publication, metadata-only routing, and retries from the published release. Run `tools/Test-ClcDeploymentAspNetCore.ps1` to validate the candidate package through an isolated NuGet restore and exact lock. Run `tools/Test-Candidate.ps1` from committed source to confirm distribution reproducibility and the exported API.
 
 ## Disposable IIS
