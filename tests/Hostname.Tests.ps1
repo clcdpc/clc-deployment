@@ -247,10 +247,12 @@ Describe 'Binding-only commissioning on a recorded target' {
         $app=@{Path='/';ApplicationPoolName='probe';VirtualDirectories=@{'/'=@{PhysicalPath=$layout.application;Path='/'}}}
         $site=@{Name='probe';Id=1;Bindings=[Collections.ArrayList]::new();Applications=@{'/'=$app}}
         Add-Member ScriptMethod Add {
-            param($info,$protocol)
+            param($info,$protocol,$store,$flags=0)
+            $hash=if ($store) { $protocol }
+            if ($store) { $protocol='https' }
             if (-not $global:ClcBindingTest.Contains('added')) { $global:ClcBindingTest.added=@() }
             $global:ClcBindingTest.added+=@{BindingInformation=$info;Host=$info.Split(':')[2];Protocol=$protocol
-                CertificateHash=$null;CertificateStoreName=$null;SslFlags=0;EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,[int]$info.Split(':')[1])}
+                CertificateHash=[byte[]]$hash;CertificateStoreName=$store;SslFlags=$flags;EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,[int]$info.Split(':')[1])}
             return $global:ClcBindingTest.added[-1]
         } -InputObject $site.Bindings -Force
         $global:ClcBindingTest=@{site=$site;commits=0;fail=$false}
@@ -272,6 +274,11 @@ Describe 'Binding-only commissioning on a recorded target' {
         Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment { [ipaddress]::Loopback }
         Mock Assert-ClcTlsRegistrationAvailable -ModuleName Clc.Deployment {}
         Mock Resolve-ClcHttpsCertificate -ModuleName Clc.Deployment { @{thumbprint='A'*40;expires=[DateTime]::UtcNow.AddDays(10)} }
+        Mock Register-ClcSniCertificate -ModuleName Clc.Deployment {
+            $tls=$site.Bindings | Where-Object Protocol -eq 'https'
+            $tls.CertificateHash=$Binding.CertificateHash
+            $tls.CertificateStoreName=$Binding.CertificateStoreName
+        }
         $runtime=@{siteAutoStart=$false;poolAutoStart=$false;workerCount=0;poolState='Stopped';siteState='Unavailable'}
         Mock Get-ClcIisState -ModuleName Clc.Deployment {
             if (-not $UnboundInitialization) { $runtime.siteState='Stopped' }
@@ -339,6 +346,17 @@ Describe 'Binding-only commissioning on a recorded target' {
         [Convert]::ToHexString($site.Bindings[1].CertificateHash) | Should -BeExactly ('A'*40)
         (Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps).https.certificateAction | Should -Be Preserve
         $global:ClcBindingTest.commits | Should -Be 2
+        Should -Invoke Register-ClcSniCertificate -ModuleName Clc.Deployment -Times 1 -Exactly
+    }
+
+    It 'fails closed if completing an unassigned SNI registration has no effect' {
+        $tls=New-TestBinding
+        $tls.CertificateHash=$null
+        $site.Bindings.AddRange(@((New-TestHttp),$tls))
+        Mock Register-ClcSniCertificate -ModuleName Clc.Deployment {}
+        { Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps } | Should -Throw '*differs*HTTP.sys*'
+        $tls.CertificateHash | Should -BeNullOrEmpty
+        $site.Bindings.Count | Should -Be 2
     }
 
     It 'refuses <Condition> without changing IIS' -ForEach @(

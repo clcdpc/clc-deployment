@@ -269,22 +269,43 @@ function Add-ClcPlannedBindings {
         } finally { $live.Dispose() }
         if ($expected.httpAction -eq 'Create') { $null=$Site.Bindings.Add($Plan.bindings[0].BindingInformation,'http') }
         $tls=$Plan.bindings[1]
-        if ($expected.action -eq 'Create') {
-            $binding=$Site.Bindings.Add($tls.BindingInformation,'https')
-            $binding.SslFlags=$tls.SslFlags
-        } else {
-            $binding=$Site.Bindings | Where-Object Protocol -eq 'https'
-        }
         if ($expected.certificateAction -eq 'Assign') {
             Assert-ClcTlsRegistrationAvailable $tls
-            $binding.CertificateStoreName=$tls.CertificateStoreName
-            $binding.CertificateHash=$tls.CertificateHash
+            if ($expected.action -eq 'Create') {
+                $null=$Site.Bindings.Add($tls.BindingInformation,$tls.CertificateHash,$tls.CertificateStoreName,$tls.SslFlags)
+            } else {
+                Register-ClcSniCertificate $tls
+            }
+        } elseif ($expected.action -eq 'Create') {
+            $binding=$Site.Bindings.Add($tls.BindingInformation,'https')
+            $binding.SslFlags=$tls.SslFlags
         }
         return
     }
     foreach ($binding in $Plan.bindings) {
         Assert-ClcTlsRegistrationAvailable $binding
         $null=$Site.Bindings.Add($binding.BindingInformation,$binding.CertificateHash,$binding.CertificateStoreName,$binding.SslFlags)
+    }
+}
+
+function Register-ClcSniCertificate {
+    param($Binding)
+    # Setting certificate properties on a persisted binding can leave HTTP.sys unchanged.
+    # Add only, using the IIS application ID. A competing registration must never be updated.
+    $netsh=Join-Path ([Environment]::SystemDirectory) 'netsh.exe'
+    $options=@(
+        if ($Binding.SslFlags -band 4) { 'disablehttp2=enable' }
+        if ($Binding.SslFlags -band 8) { 'disableocspstapling=enable' }
+        if ($Binding.SslFlags -band 16) { 'disablequic=enable' }
+        if ($Binding.SslFlags -band 32) { 'disabletls13=enable' }
+        if ($Binding.SslFlags -band 64) { 'disablelegacytls=enable' }
+    )
+    try {
+        $hash=[Convert]::ToHexString($Binding.CertificateHash)
+        $null=& $netsh http add sslcert "hostnameport=$($Binding.Host):443" "certhash=$hash" 'certstorename=MY' 'appid={4dc3e181-e14b-4a21-b022-59fc669b0914}' @options 2>&1
+        if ($LASTEXITCODE -ne 0) { throw 'Registration failed.' }
+    } catch {
+        Stop-ClcError Clc.HttpsBinding "Could not add the HTTP.sys SNI registration for '$($Binding.Host)' on port 443. Check netsh access, the private key and listener ownership."
     }
 }
 

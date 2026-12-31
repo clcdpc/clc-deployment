@@ -74,13 +74,10 @@ BeforeAll {
             $listener.Close()
             $client.Dispose()
         }
-        $manager=Invoke-TestPrivate Open-ClcIis
-        try {
-            $binding=$manager.Sites[$Id].Bindings | Where-Object Protocol -eq 'https'
-            $binding.CertificateStoreName='My'
-            $binding.CertificateHash=$Certificate.GetCertHash()
-            $manager.CommitChanges()
-        } finally { $manager.Dispose() }
+        $netsh=Join-Path ([Environment]::SystemDirectory) 'netsh.exe'
+        $null=& $netsh http add sslcert "hostnameport=${Hostname}:443" "certhash=$($Certificate.Thumbprint)" 'certstorename=MY' 'appid={4dc3e181-e14b-4a21-b022-59fc669b0914}'
+        $LASTEXITCODE | Should -Be 0
+        [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,443,$Hostname) | Should -BeTrue
         Invoke-TestPrivate Stop-ClcApplication @($context)
         Write-Host 'Started IIS with unassigned SNI, verified the exact self-hosted challenge on shared port 80, assigned the external certificate and stopped IIS.'
     }

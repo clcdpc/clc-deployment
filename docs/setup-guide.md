@@ -75,7 +75,7 @@ A deferred standard certificate leaves both hostname bindings in IIS, with SNI e
 4. Stop the site and pool, confirm zero workers and leave automatic startup disabled.
 5. [Complete application provisioning](#complete-application-provisioning), run **Validate** and proceed with an authorized deployment only after it passes.
 
-HTTP is intentionally retained after assignment. The toolkit adds no redirect or cleanup rules. Certificate issuance and [renewal](deployment.md#https-checks-and-renewal) remain externally managed. If an administrator instead installs a certificate without assigning it, repeat Preview and use ConfigureHttps on the stopped, undeployed host.
+HTTP is intentionally retained after assignment. The toolkit adds no redirect or cleanup rules. Certificate issuance and [renewal](deployment.md#https-checks-and-renewal) remain externally managed. If an administrator instead installs a certificate without assigning it, repeat Preview and use ConfigureHttps on the stopped, undeployed host. For an existing unassigned binding it uses Windows `netsh http add sslcert` to add the missing HTTP.sys registration and verifies the result after reloading IIS. It never updates or deletes a registration.
 
 ## Complete application provisioning
 
