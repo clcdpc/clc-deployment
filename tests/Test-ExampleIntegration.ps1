@@ -161,7 +161,7 @@ try {
     [IO.File]::WriteAllText($evidence.assets,($broken | ConvertTo-Json -Depth 64))
     Assert-RejectedExample 'different-framework' '*restore framework*' $params
     $broken=$assets | ConvertFrom-Json -AsHashtable
-    $broken.targets['net10.0-windows/win-x64'].Remove('Clc.Deployment.AspNetCore/0.1.0-beta.23')
+    $broken.targets['net10.0-windows/win-x64'].Remove('Clc.Deployment.AspNetCore/0.1.0-beta.24')
     [IO.File]::WriteAllText($evidence.assets,($broken | ConvertTo-Json -Depth 64))
     Assert-RejectedExample 'no-runtime-companion' '*matching application lock*' $params
 } finally {

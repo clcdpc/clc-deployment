@@ -65,6 +65,56 @@ try {
     }
 }
 
+Describe 'Trusted validation directories' {
+    It 'resolves the same machine layout in a fresh process with misleading inherited paths' {
+        $probe=Join-Path $TestDrive 'layout.ps1'
+        [IO.File]::WriteAllText($probe,@'
+param($ModulePath,$Expected)
+$ErrorActionPreference='Stop'
+Import-Module $ModulePath
+$layout=& (Get-Module Clc.Deployment) { Get-ClcHostLayout example }
+if ($layout.programData -cne $Expected) { exit 1 }
+'@)
+        $expected=Invoke-TestPrivate Get-ClcProgramDataRoot
+        $start=[Diagnostics.ProcessStartInfo]::new($shell)
+        $start.UseShellExecute=$false
+        $start.CreateNoWindow=$true
+        $start.Environment['ProgramData']=$TestDrive
+        $start.Environment['ALLUSERSPROFILE']=$TestDrive
+        $start.Environment['SystemDrive']=$TestDrive
+        foreach ($value in '-NoLogo','-NoProfile','-NonInteractive','-File',$probe,$script:ModulePath,$expected) {
+            $start.ArgumentList.Add($value)
+        }
+        $process=[Diagnostics.Process]::Start($start)
+        try {
+            if (-not $process.WaitForExit(15000)) { $process.Kill($true); throw 'Layout probe timed out.' }
+            $process.ExitCode | Should -Be 0
+        } finally { $process.Dispose() }
+    }
+
+    It 'rejects missing, unresolved, malformed or inaccessible machine settings without disclosing their contents' {
+        Mock Get-ClcProgramDataSetting -ModuleName Clc.Deployment { $global:ClcDataSetting }
+        try {
+            foreach ($setting in $null,'','relative','%ProgramData%','%untrusted%\fixture-secret',
+                "$TestDrive`0EXTRA=fixture-secret","$TestDrive\missing","$TestDrive\..",$helper) {
+                $global:ClcDataSetting=$setting
+                $failure={ Invoke-TestPrivate Get-ClcHostLayout @('example') } |
+                    Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*machine ProgramData*' -PassThru
+                $failure.Exception.Message | Should -Not -Match 'fixture-secret'
+            }
+        } finally { Remove-Variable -Scope Global -Name ClcDataSetting }
+    }
+
+    It 'rejects an absent or injected ProgramData before launching the validator' {
+        $manifest=@{validateConfiguration=$true;entryPoint='example.dll'}
+        foreach ($value in $null,'relative',"$TestDrive`0EXTRA=fixture-secret") {
+            $context=@{dotnet=$shell;environment='Production';layout=@{programData=$value;config=$helper}}
+            { Invoke-TestPrivate Invoke-ClcApplicationValidation @($context,$manifest,$TestDrive) } |
+                Should -Throw -ErrorId 'Clc.UnsafePath*' -ExpectedMessage '*prepare the validator environment*'
+        }
+    }
+}
+
 Describe 'Windows helper process lifetime' {
     BeforeEach {
         $root=[IO.Directory]::CreateTempSubdirectory('clc-process-fixture-').FullName
@@ -115,7 +165,7 @@ Describe 'Windows helper process lifetime' {
     It 'waits for process cleanup on cancellation' {
         $cancel=[Threading.CancellationTokenSource]::new()
         try {
-            $run=[Clc.Lifecycle.V2.NativeProcess]::RunAsync($shell,(Get-FixtureArguments 'cancel'),8192,12000,$cancel.Token)
+            $run=[Clc.Lifecycle.V2.NativeProcess]::RunValidationAsync($shell,(Get-FixtureArguments 'cancel'),$root,8192,12000,$cancel.Token)
             $clock=[Diagnostics.Stopwatch]::StartNew()
             while (-not [IO.File]::Exists($childIdPath) -and -not $run.IsCompleted -and $clock.Elapsed.TotalSeconds -lt 8) {
                 Start-Sleep -Milliseconds 20

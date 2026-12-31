@@ -1,6 +1,6 @@
 # Integrate an ASP.NET Core application
 
-Use a .NET 10 Web SDK project, the exact published companion version and the corresponding reviewed toolkit commit. The examples use the intended beta.23 package version. Before publication the toolkit tests use a private temporary feed populated by the candidate build. [Caller files and locks](shared-release-orchestration.md)
+Use a .NET 10 Web SDK project, the exact published companion version and the corresponding reviewed toolkit commit. The examples use the intended beta.24 package version. Before publication the toolkit tests use a private temporary feed populated by the candidate build. [Caller files and locks](shared-release-orchestration.md)
 
 ## Minimal integration
 
@@ -11,7 +11,7 @@ In the web project, add the application ID and a direct reference. [Complete pro
   <ClcApplicationId>example</ClcApplicationId>
 </PropertyGroup>
 <ItemGroup>
-  <PackageReference Include="Clc.Deployment.AspNetCore" Version="[0.1.0-beta.23]" />
+  <PackageReference Include="Clc.Deployment.AspNetCore" Version="[0.1.0-beta.24]" />
 </ItemGroup>
 ```
 
@@ -74,4 +74,6 @@ if (ClcDeploymentValidator.TryRun(args, request =>
 
 The runner invokes the verified application DLL with `--validate-deployment --configuration-path <absolute path> --environment <Production|Staging>`. Malformed validator switches exit unsuccessfully before the callback. Return null or a fixed, nonsecret diagnostic code such as `Diagnostics.BrowserDetails.MustBeFalse`. Write nothing else to standard output. [Validation contract 2](../schemas/application-validation.schema.json)
 
-The validator runs elevated. Bound all reads, use the expected external configuration location, and keep the callback free of side effects. The runner limits execution and captured output and ends the helper process tree. Application startup and acceptance own business rules, keys, database access, logging and external dependencies.
+The validator runs elevated before IIS shutdown. The toolkit supplies only `ProgramData`, `SystemRoot` and `WINDIR`. It inherits no runner credentials, search path, application settings or environment selectors. Use `request.RuntimeEnvironment` and the explicit `request.ConfigurationPath`. Bound all reads and keep the callback free of side effects. The runner limits execution and captured output and ends the helper process tree. IIS startup uses the worker's own identity and environment. Verify runtime access, keys, databases and logging there.
+
+For conventional `Clc.Configuration` lookups, `Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)` should resolve to the same machine directory used for `clc-<application-id>\Config\application.json`. If it is empty or relative, check the toolkit pin first. Beta.23 omitted `ProgramData` during validation. For `Clc.UnsafePath` during ProgramData resolution, check the Windows ProfileList setting and local NTFS storage. Changing the runner's environment cannot override this location.

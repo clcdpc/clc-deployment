@@ -96,13 +96,16 @@ function Invoke-ClcApplicationValidation {
     try {
         $dll=Join-Path $Stage $Manifest.entryPoint
         $arguments=[string[]]@($dll,'--validate-deployment','--configuration-path',$Context.layout.config,'--environment',$Context.environment)
-        $run=[Clc.Lifecycle.V2.NativeProcess]::RunAsync($Context.dotnet,$arguments,8192,30000,$cancel.Token)
+        $run=[Clc.Lifecycle.V2.NativeProcess]::RunValidationAsync($Context.dotnet,$arguments,$Context.layout.programData,8192,30000,$cancel.Token)
         while (-not $run.IsCompleted) { Start-Sleep -Milliseconds 50 }
         $output=$run.GetAwaiter().GetResult()
         if ($output.Overflow) { throw 'Validator output exceeded its limit.' }
         $validation=Read-ClcJson $output.Bytes 'application-validation'
     } catch [Management.Automation.PipelineStoppedException] { throw }
     catch {
+        if ($null -eq $run) {
+            Stop-ClcError Clc.UnsafePath 'Could not prepare the validator environment. Check the Windows and machine ProgramData directories.'
+        }
         Stop-ClcError Clc.ConfigurationInvalid "The optional validator '$($Manifest.entryPoint)' could not run safely or did not return a valid result within 30 seconds. Check application validation and '$($Context.layout.config)'."
     } finally {
         try {

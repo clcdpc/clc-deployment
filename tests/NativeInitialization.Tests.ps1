@@ -154,9 +154,20 @@ Describe 'Disposable IIS commissioning and deployment' {
             } finally { [IO.File]::Delete($fileRedirect) }
 
             $stateBefore=(Get-FileHash -LiteralPath $layout.state).Hash
+            $filesBefore=Get-TestTreeHashes $layout.application
+            $iisBefore=(Get-FileHash -LiteralPath $configPath).Hash
+            $target=Get-Content -LiteralPath $layout.hostRecord -Raw | ConvertFrom-Json -AsHashtable
+            $context=@{target=$target;siteId=$target.siteId}
+            $running=Invoke-TestPrivate Get-ClcLiveIisState @($context)
             [IO.File]::WriteAllText($layout.config,'{"Portal":{"Diagnostics":{"ShowDetailsInBrowser":true}}}')
             { Invoke-ClcIisDeployment @second } | Should -Throw -ErrorId 'Clc.ConfigurationInvalid*' -ExpectedMessage '*Portal.Diagnostics.ShowDetailsInBrowser*'
             (Get-FileHash -LiteralPath $layout.state).Hash | Should -BeExactly $stateBefore
+            (Get-TestTreeHashes $layout.application) | Should -BeExactly $filesBefore
+            (Get-FileHash -LiteralPath $configPath).Hash | Should -BeExactly $iisBefore
+            $unchanged=Invoke-TestPrivate Get-ClcLiveIisState @($context)
+            $unchanged.siteState | Should -BeExactly 'Started'
+            $unchanged.poolState | Should -BeExactly 'Started'
+            $unchanged.workerIds | Should -Be $running.workerIds
 
             [IO.File]::WriteAllText($layout.config,'{"Portal":{"Diagnostics":{"ShowDetailsInBrowser":false}}}')
             $upgraded=Invoke-ClcIisDeployment @second
