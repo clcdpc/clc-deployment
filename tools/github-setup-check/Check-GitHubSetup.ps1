@@ -45,12 +45,31 @@ function Require-Strings($Object, [string[]] $Names) {
     Require-Fields $Object $Names
     foreach ($name in $Names) { if ($Object[$name] -isnot [string] -or [string]::IsNullOrWhiteSpace($Object[$name])) { Uncertain 'Malformed string API setting.' } }
 }
+function Read-RunnerJson([string] $Content) {
+    # ConvertFrom-Json alone silently accepts the last of two conflicting properties.
+    $options = [System.Text.Json.JsonDocumentOptions]@{ AllowDuplicateProperties=$false; MaxDepth=50 }
+    [System.Text.Json.JsonDocument]::Parse($Content,$options).Dispose()
+    ConvertFrom-Json -InputObject $Content -AsHashtable -NoEnumerate -Depth 50
+}
 function Read-GitHub([string] $Path) {
     if (++$script:requestCount -gt 100 -or $clock.Elapsed.TotalSeconds -gt 240) { Uncertain 'API inspection request/time budget reached.' }
     try {
         $response = Invoke-WebRequest -Uri ('https://api.github.com' + $Path) -Method Get -Headers $headers -ConnectionTimeoutSeconds 20 -OperationTimeoutSeconds 20 -MaximumRedirection 0 -SkipHttpErrorCheck
     } catch { Uncertain 'GitHub request failed or timed out; response details are withheld.' }
     if ($response.StatusCode -ne 200) {
+        if ($response.StatusCode -eq 404 -and $response.Content.Length -le 65536 -and
+            $Path -cmatch '\A/orgs/[^/]+/actions/runner-groups/[1-9][0-9]*/hosted-runners\?per_page=100&page=1\z') {
+            try { $body = Read-RunnerJson $response.Content } catch { $body = $null }
+            if ($body -is [Collections.IDictionary] -and $body['message'] -is [string] -and
+                $body.message.Equals('GitHub hosted runners are not supported for this organization') -and
+                ($body['status'] -is [string] -or $body['status'] -is [long]) -and
+                ([string]$body.status).Equals('404') -and !$body.Contains('errors') -and
+                !$body.Contains('runners') -and !$body.Contains('total_count')) {
+                $failure = [IO.InvalidDataException]::new('GitHub HTTP 404 contradicts the organization plan. Verify hosted runner support.')
+                $failure.Data['HostedUnsupported'] = $true
+                throw $failure
+            }
+        }
         # Only the first tag inventory request can establish a plan restriction.
         # A denied detail or later page must retain any visible blockers.
         if ($response.StatusCode -eq 403 -and $privateExemption -and
@@ -67,13 +86,34 @@ function Read-GitHub([string] $Path) {
             401 { 'authentication denied' }
             403 { 'permission denied or rate limited' }
             404 { 'not found or concealed by permissions; absence is not established' }
+            429 { 'rate limited. Retry after the limit resets' }
             default { 'API error or unsupported request' }
         }
-        Uncertain "GitHub HTTP $($response.StatusCode): $reason."
+        $failure = [IO.InvalidDataException]::new("GitHub HTTP $($response.StatusCode): $reason.")
+        $failure.Data['AuthOrRateLimit'] = $response.StatusCode -in 401,429 -or
+            ($response.StatusCode -eq 403 -and ($response.Headers['Retry-After'] -or $response.Headers['X-RateLimit-Remaining'] -eq '0'))
+        throw $failure
     }
     if ($response.Content.Length -gt 4194304) { Uncertain 'API response exceeds inspection bound.' }
-    try { $data = ConvertFrom-Json -InputObject $response.Content -AsHashtable -NoEnumerate -Depth 50 } catch { Uncertain 'Malformed GitHub JSON response.' }
+    try {
+        if ($Path.StartsWith('/orgs/',[StringComparison]::Ordinal)) { $data = Read-RunnerJson $response.Content }
+        else { $data = ConvertFrom-Json -InputObject $response.Content -AsHashtable -NoEnumerate -Depth 50 }
+    } catch { Uncertain 'Malformed GitHub JSON response.' }
     @{ Data=$data; Next=([string]($response.Headers['Link'] -join ',') -match 'rel="?next"?') }
+}
+function Get-HostedCapability {
+    try { $org = (Read-GitHub "/orgs/$owner").Data }
+    catch [IO.InvalidDataException] {
+        if ($_.Exception.Data['AuthOrRateLimit']) { throw }
+        return 'Unknown'
+    }
+    if ($org -isnot [Collections.IDictionary] -or $org['login'] -isnot [string] -or
+        !$org.login.Equals($owner,[StringComparison]::OrdinalIgnoreCase) -or
+        $org['type'] -isnot [string] -or !$org.type.Equals('Organization') -or
+        $org['plan'] -isnot [Collections.IDictionary] -or $org.plan['name'] -isnot [string]) { return 'Unknown' }
+    if ($org.plan.name.Equals('free',[StringComparison]::OrdinalIgnoreCase)) { return 'Free' }
+    if ($org.plan.name -in 'team','business','enterprise') { return 'Available' }
+    return 'Unknown'
 }
 function Read-List([string] $Path, [string] $Key = '', [int] $PageSize = 100) {
     $items = [Collections.Generic.List[object]]::new()
@@ -106,9 +146,9 @@ function Read-List([string] $Path, [string] $Key = '', [int] $PageSize = 100) {
     }
     Uncertain 'API pagination exceeds ten pages; inspect the complete list in GitHub.'
 }
-function Observation([string[]] $Missing = @(), [string[]] $Manual = @(), [string] $Confirmed) {
+function Observation([string[]] $Missing = @(), [string[]] $Manual = @(), [string] $Confirmed, [string[]] $Evidence = @()) {
     $status = if ($Missing.Count) { 'NEEDS CONFIGURATION' } elseif ($Manual.Count) { 'CHECK MANUALLY' } else { 'CONFIGURED' }
-    $details = @($Missing) + @($Manual)
+    $details = @($Missing) + @($Manual) + @($Evidence)
     @{ Status=$status; Details=$(if ($details.Count) { $details -join ' ' } else { $Confirmed }) }
 }
 function Add-Category([string] $Name, [string] $Anchor, [string] $Url, [string] $Navigation, [string] $Expected, [scriptblock] $Inspect) {
@@ -198,7 +238,7 @@ if ($env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID) {
             param($method,$path)
             return ,(Read-GitHub $path).Data
         }
-        if (-not $privateExemption) { $optInNote='Strict checks apply. Verify the opt-in ID and current private repository identity.' }
+        if (-not $privateExemption) { $optInNote='Strict checks apply. Verify the opt-in ID and current private repository identity in GitHub or with the clc-github-policies PrivateDeployment audit.' }
     } catch [IO.InvalidDataException] {
         $optInNote='Strict checks apply. Private repository verification failed. ' + $_.Exception.Message
     }
@@ -320,8 +360,8 @@ Add-Category 'Tag protection' '2-protect-release-tags' "$repoUrl/settings/rules"
     Observation -Missing $missing -Manual ($manual + $notes)
 }
 
-Add-Category 'Restrict actors' '1-restrict-github-actions' "$repoUrl/settings/actions/policies" 'Repository Settings > Actions > Policies > New policy > Restrict actors' 'Active repository-wide native Restrict actors policy covers all workflows, admits authorized release developers and has no event restrictions.' {
-    Observation -Manual 'Read-only APIs do not reliably expose this repository-wide policy. Review Restrict actors in GitHub; do not create a second application allowlist.'
+Add-Category 'Restrict actors' '1-restrict-github-actions' "$repoUrl/settings/actions/policies" 'Repository Settings > Actions > Policies > Restrict actors' 'An active policy covers all workflows. Allow release pushes and commissioning dispatches for an eligible human operator.' {
+    Observation -Manual 'Review effective Restrict actors policies in GitHub or run the clc-github-policies Actions audit.'
 }
 
 Add-Category 'Workflow trigger' '6-configure-the-release-workflow' "$repoUrl/tree/$IntegrationBranch/.github/workflows" 'Repository > Code > .github/workflows > application release workflow' 'Version-tag push only; qualify and package before calling the pinned publication and deployment workflow; caller runs at the tag, including unmerged DEV commits.' {
@@ -406,6 +446,7 @@ Add-Category 'Runner group' '5-register-deployment-runners' $groupUrl "Organizat
     $path = "/orgs/$owner/actions/runner-groups/$($group.id)"
     $missing = @()
     $manual = @()
+    $evidence = @()
     try {
         Require-Strings $group @('visibility')
         if ($group.visibility -cin 'all','private') {
@@ -420,6 +461,14 @@ Add-Category 'Runner group' '5-register-deployment-runners' $groupUrl "Organizat
                 Require-Fields $selected[0] @('id')
                 if ($selected.Count -ne 1 -or [string]$selected[0].id -cne $env:GITHUB_REPOSITORY_ID) { Uncertain 'Confirm selected repository identity.' }
                 Require-Bools $selected[0] @('private')
+                if ($selected[0].Contains('visibility')) {
+                    Require-Strings $selected[0] @('visibility')
+                    if ($selected[0].visibility -cnotin 'private','public' -or
+                        $selected[0].private -ne ($selected[0].visibility -ceq 'private')) {
+                        Uncertain 'Confirm selected repository visibility.'
+                    }
+                }
+                $evidence += "$runnerGroup selects this repository."
                 if (-not $selected[0].private) {
                     Require-Bools $group @('allows_public_repositories')
                     if (-not $group.allows_public_repositories) { $missing += 'Group blocks this public repository.' }
@@ -431,7 +480,7 @@ Add-Category 'Runner group' '5-register-deployment-runners' $groupUrl "Organizat
     # Group-only routing makes every member eligible, even if it is currently busy or offline.
     try {
         $runners = Read-List "$path/runners" 'runners'
-        if (-not $runners.Count) { $missing += 'No self-hosted runner in this group.' }
+        if (-not $runners.Count) { $missing += 'No self-hosted runner in this group. Register one Windows x64 service on the designated server.' }
         elseif ($runners.Count -gt 1) { $missing += 'Multiple self-hosted runners. Investigate ambiguous routing.' }
         else {
             $runner = $runners[0]
@@ -439,27 +488,45 @@ Add-Category 'Runner group' '5-register-deployment-runners' $groupUrl "Organizat
             if ($runner.status -ceq 'offline') { $missing += 'The deployment runner is offline.' }
             elseif ($runner.status -cne 'online') { $manual += 'Check runner status.' }
             if ($runner.os -ine 'windows') { $missing += 'Runner OS is not Windows.' }
+            Require-Bools $runner @('busy')
             Require-Fields $runner @('labels')
             if ($runner.labels -isnot [array]) { Uncertain 'Malformed runner labels.' }
             foreach ($label in $runner.labels) { Require-Strings $label @('name','type') }
-            $arch = @($runner.labels | Where-Object { $_.type -ceq 'read-only' -and $_.name -in 'X64','ARM64','ARM','X86' })
+            $defaults = @($runner.labels | Where-Object type -CEQ 'read-only' | ForEach-Object { $_.name })
+            $arch = @($defaults | Where-Object { $_ -in 'X64','ARM64','ARM','X86' })
             if ($arch.Count -ne 1) { $manual += 'Confirm runner architecture. Default architecture evidence is missing or ambiguous.' }
-            elseif ($arch[0].name -ine 'X64') { $missing += 'Runner architecture is not x64.' }
+            elseif ($arch[0] -ine 'X64') { $missing += 'Runner architecture is not x64.' }
+            elseif ('self-hosted' -notin $defaults -or 'Windows' -notin $defaults) { $manual += 'Confirm self-hosted and Windows default labels.' }
+            elseif ($runner.status -ceq 'online' -and $runner.os -ieq 'windows') {
+                $evidence += 'One online Windows x64 runner.'
+                if ($runner.busy) { $evidence += 'Runner is busy.' }
+            }
         }
     } catch [IO.InvalidDataException] { $manual += 'Check group runners. ' + $_.Exception.Message }
+    # One channel per invocation. Only the first hosted page can establish non-support.
     try {
-        $hosted = Read-List "$path/hosted-runners" 'runners'
-        if ($hosted.Count) { $missing += 'Investigate unexpected GitHub-hosted runners in this group.' }
-    } catch [IO.InvalidDataException] { $manual += 'Check for additional hosted runners. ' + $_.Exception.Message }
-    Observation -Missing $missing -Manual $manual -Confirmed "$runnerGroup selects this repository and contains one online Windows x64 runner. Confirm effective workflow restrictions separately."
+        $capability = Get-HostedCapability
+        if ($capability -eq 'Free') {
+            $evidence += 'GitHub-hosted larger runners are not applicable on the verified Free plan.'
+        } else {
+            $hosted = Read-List "$path/hosted-runners" 'runners'
+            if ($hosted.Count) { $missing += 'Investigate unexpected GitHub-hosted runners in this group.' }
+        }
+    } catch [IO.InvalidDataException] {
+        if ($_.Exception.Data['HostedUnsupported'] -and $capability -eq 'Unknown') {
+            $evidence += 'GitHub reports that hosted runners are unsupported for this organization.'
+        } else { $manual += 'Check for additional hosted runners. ' + $_.Exception.Message }
+    }
+    $evidence += 'Confirm effective workflow restrictions separately.'
+    Observation -Missing $missing -Manual $manual -Evidence $evidence
 }
 
 if ($CheckReleaseImmutability) {
-    Add-Category 'Release immutability' '2-protect-release-tags' "$repoUrl/settings#releases" 'Repository Settings > General > Releases > Release immutability' 'Enable release immutability (or owner-enforced immutability).' {
+    Add-Category 'Release immutability' '2-protect-release-tags' "$repoUrl/settings#releases" 'Repository Settings > General > Releases > Release immutability' 'Verify repository or owner enforcement with the clc-github-policies ImmutableReleases audit or in GitHub.' {
         $setting = (Read-GitHub "$repoPath/immutable-releases").Data
         Require-Bools $setting @('enabled','enforced_by_owner')
         if (-not $setting.enabled -and $setting.enforced_by_owner) { Uncertain 'Contradictory immutability settings.' }
-        if (-not $setting.enabled) { return Observation -Missing 'Release immutability is not enabled.' }
+        if (-not $setting.enabled) { return Observation -Missing 'Release immutability is not enabled. Enable it before publication and repeat the audit.' }
         Observation -Confirmed 'Repository release immutability is enabled.'
     }
 }

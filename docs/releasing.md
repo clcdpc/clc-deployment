@@ -8,6 +8,12 @@ Beta.24 restores conventional machine data lookups in [isolated application vali
 
 After review and merge, confirm the protected master SHA and checks, verify the intended tag and package version are unused and review the publication controls below. A release operator can then push only the reviewed version tag. Verify the release manifest, both asset digests and matching companion on NuGet after signing and indexing. Use the actual release commit in [consumer pins](shared-release-orchestration.md#upgrade-a-pin). The untagged candidate tests exercise the intended version without publishing.
 
+## Using v0.1.0-beta.23
+
+Beta.23 moves deployment and commissioning to [two shared organization runner groups](github-setup.md#5-register-deployment-runners). Coordinate the [runner migration](github-setup.md#migrate-repository-runners) with clc-github-policies and consumer owners. The setup diagnostic now derives the group and drops the optional group input. Beta.22 private compatibility and contract 4 remain in place. Existing pins keep their previous routing. [Upgrade instructions](shared-release-orchestration.md#upgrade-a-pin)
+
+The [published release](https://github.com/clcdpc/clc-deployment/releases/tag/v0.1.0-beta.23) uses `a981e65ca4c9791a372d33523b3138974541c8f6`. Existing beta.23 consumers can update the [optional diagnostic](github-setup-check.md) independently.
+
 ## Version identity
 
 The accepted format is a bounded SemVer subset: three numeric core components that fit PowerShell's `System.Version`, optionally followed by dot-separated prerelease identifiers. Numeric components and numeric prerelease identifiers cannot have leading zeroes. Build metadata (`+...`) is not supported. A stable module manifest omits `PrivateData.PSData.Prerelease`; the module reports its core version without a trailing hyphen. A prerelease manifest stores only the prerelease portion in that field.

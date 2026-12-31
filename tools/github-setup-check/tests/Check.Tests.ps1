@@ -11,9 +11,13 @@ BeforeAll {
             "$base/rulesets/1" = @{id=1;target='tag';enforcement='active';bypass_actors=@(@{actor_id=42;actor_type='Team';bypass_mode='always'});conditions=@{ref_name=@{include=@('refs/tags/v*');exclude=@()}};rules=@(@{type='creation'})}
             "$base/rulesets/3" = @{id=3;target='tag';enforcement='active';bypass_actors=@();conditions=@{ref_name=@{include=@('refs/tags/v*');exclude=@()}};rules=@(@{type='update'},@{type='deletion'})}
             "$base/environments?per_page=100&page=1" = @{total_count=1;environments=@(@{name='example-dev';deployment_branch_policy=@{protected_branches=$false;custom_branch_policies=$true};protection_rules=@(@{type='branch_policy'})})}
+            '/orgs/example-org' = @{login='example-org';type='Organization'}
             '/orgs/example-org/actions/runner-groups?per_page=100&page=1' = @{total_count=1;runner_groups=@(@{id=5;name='clc-deployment-dev';inherited=$false;visibility='selected';allows_public_repositories=$false})}
             '/orgs/example-org/actions/runner-groups/5/repositories?per_page=100&page=1' = @{total_count=1;repositories=@(@{id=123;full_name='example-org/example';private=$true})}
-            '/orgs/example-org/actions/runner-groups/5/runners?per_page=100&page=1' = @{total_count=1;runners=@(@{id=7;status='online';busy=$false;os='windows';labels=@(@{name='X64';type='read-only'})})}
+            '/orgs/example-org/actions/runner-groups/5/runners?per_page=100&page=1' = @{total_count=1;runners=@(@{
+                id=7;status='online';busy=$false;os='windows'
+                labels=@('X64','Windows','self-hosted' | ForEach-Object { @{name=$_;type='read-only'} })
+            })}
             '/orgs/example-org/actions/runner-groups/5/hosted-runners?per_page=100&page=1' = @{total_count=0;runners=@()}
             $base = @{id=123;full_name='example-org/example';private=$true;visibility='private'}
             "$base/environments/example-dev/deployment-branch-policies?per_page=100&page=1" = @{total_count=2;branch_policies=@(@{type='branch';name='master'},@{type='tag';name='v*.*.*-dev.*'})}
@@ -49,16 +53,20 @@ AfterAll {
 
 Describe 'GitHub setup inspection' {
     BeforeEach {
-        $global:GitHubSetupTest = @{Api=(New-ApiFixture);HttpStatus=@{};Errors=@{};NextPages=@{};SeenHeaders=[Collections.Generic.List[string]]::new()}
+        $errors=@{}
+        $global:GitHubSetupTest = @{Api=(New-ApiFixture);HttpStatus=@{};Errors=$errors;NextPages=@{};SeenHeaders=[Collections.Generic.List[string]]::new()}
         $api=$global:GitHubSetupTest.Api; $httpStatus=$global:GitHubSetupTest.HttpStatus
         $nextPages=$global:GitHubSetupTest.NextPages; $seenHeaders=$global:GitHubSetupTest.SeenHeaders
         $env:GITHUB_REPOSITORY_ID='123'; $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID=''
         $base='/repos/example-org/example'
-        $groupsPath='/orgs/example-org/actions/runner-groups?per_page=100&page=1'
+        $org='/orgs/example-org'
+        $unsupported='{"message":"GitHub hosted runners are not supported for this organization","status":"404"}'
+        $groupsPath="$org/actions/runner-groups?per_page=100&page=1"
         $group=$api[$groupsPath].runner_groups[0]
         $repoAccess='/orgs/example-org/actions/runner-groups/5/repositories?per_page=100&page=1'
         $members='/orgs/example-org/actions/runner-groups/5/runners?per_page=100&page=1'
         $hosted='/orgs/example-org/actions/runner-groups/5/hosted-runners?per_page=100&page=1'
+        $errors[$hosted]=$unsupported
         $tagList="$base/rulesets?includes_parents=true&targets=tag&per_page=100&page=1"
         $env:GITHUB_REPOSITORY='example-org/example'; $env:GITHUB_SERVER_URL='https://github.com'
         $env:GITHUB_TOKEN='DEFAULT-TEST-TOKEN'; $env:CLC_INSPECTION_TOKEN=''
@@ -70,6 +78,7 @@ Describe 'GitHub setup inspection' {
             $global:GitHubSetupTest.SeenHeaders.Add($Headers.Authorization)
             $path = ([uri]$Uri).PathAndQuery
             $api=$global:GitHubSetupTest.Api; $httpStatus=$global:GitHubSetupTest.HttpStatus; $nextPages=$global:GitHubSetupTest.NextPages
+            if ($httpStatus[$path] -eq 'timeout') { throw [TimeoutException]::new('PRIVATE-TIMEOUT') }
             if ($httpStatus.Contains($path)) { return @{StatusCode=$httpStatus[$path];Content=($global:GitHubSetupTest.Errors[$path] ?? 'PRIVATE-ERROR-DO-NOT-PRINT');Headers=@{}} }
             if (-not $api.Contains($path)) { throw "Unexpected mocked route: $path" }
             @{StatusCode=200;Content=(ConvertTo-Json -InputObject $api[$path] -Depth 30 -Compress);Headers=@{Link=$(if ($nextPages.Contains($path)) { '<https://api.github.com/unused>; rel="next"' } else { '' })}}
@@ -92,7 +101,7 @@ Describe 'GitHub setup inspection' {
         $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123'
         $api["$base/branches?per_page=100&page=1"][0].protected=$false
         $httpStatus[$tagList]=403
-        $global:GitHubSetupTest.Errors[$tagList]='{"message":"Upgrade to GitHub Team or make this repository public to enable this feature."}'
+        $errors[$tagList]='{"message":"Upgrade to GitHub Team or make this repository public to enable this feature."}'
         $result=Invoke-Check
         $result.Outputs.needs_configuration_count | Should -Be '0'
         $result.Outputs.configured_count | Should -Be '3'
@@ -121,7 +130,7 @@ Describe 'GitHub setup inspection' {
         Row $result 'Tag protection' | Should -Match 'CHECK MANUALLY.*Accepted private'
     }
     It 'does not excuse <Case>' -ForEach @(
-        @{Case='public'},@{Case='conflict'},@{Case='wrong ID'},@{Case='metadata denial'},@{Case='no opt-in'}
+        @{Case='public'},@{Case='conflict'},@{Case='wrong ID'},@{Case='metadata denial'},@{Case='no opt-in'},@{Case='wrong opt-in'}
     ) {
         $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123'
         switch ($Case) {
@@ -130,6 +139,7 @@ Describe 'GitHub setup inspection' {
             'wrong ID' { $api[$base].id=456 }
             'metadata denial' { $httpStatus[$base]=403 }
             'no opt-in' { $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='' }
+            'wrong opt-in' { $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='0123' }
         }
         $api["$base/branches?per_page=100&page=1"][0].protected=$false
         $httpStatus["$base/branches/master/protection"]=404
@@ -355,10 +365,41 @@ Describe 'GitHub setup inspection' {
         $global:GitHubSetupTest.Api=New-ApiFixture; $api=$global:GitHubSetupTest.Api; $api['/repos/example-org/example/rulesets/1'].conditions.ref_name.exclude=@('refs/tags/v1*')
         Row (Invoke-Check) 'Tag protection' | Should -Match 'CHECK MANUALLY'
     }
+    It 'reports only missing registration on clcdpc Free, then accepts the online <Channel> service' -ForEach @(
+        @{Channel='DEV';Id=5;Count=9},@{Channel='Production';Id=6;Count=8}
+    ) {
+        $env:GITHUB_REPOSITORY='clcdpc/example'
+        foreach ($key in @($api.Keys)) { $api[$key.Replace('example-org','clcdpc')]=$api[$key] }
+        $api['/orgs/clcdpc']=@{login='CLCdpC';type='Organization';plan=@{name='Free'}}
+        $prod=$group.Clone()
+        $prod.id=6
+        $prod.name='clc-deployment-production'
+        $prod.hosted_runners_url='https://example.invalid/'
+        $api[$groupsPath.Replace('example-org','clcdpc')]=@{total_count=2;runner_groups=@($group,$prod)}
+        $path="/orgs/clcdpc/actions/runner-groups/$Id"
+        $repos=@(@{id=123;full_name='clcdpc/example';private=$true})
+        $repos+=@(2..$Count | ForEach-Object { @{id=$_;full_name="clcdpc/app-$_";private=$true} })
+        $api["$path/repositories?per_page=100&page=1"]=@{total_count=$Count;repositories=$repos}
+        $registration="$path/runners?per_page=100&page=1"
+        $api[$registration]=@{total_count=0;runners=@()}
+        $httpStatus["$path/hosted-runners?per_page=100&page=1"]=404
+        $api["$base/environments?per_page=100&page=1"].environments[0].name='example-'+$Channel.ToLowerInvariant()
+        $result=Invoke-Check @{Channel=$Channel}
+        $row=Row $result 'Runner group'
+        $row | Should -Match '^\| NEEDS CONFIGURATION.*No self-hosted runner.*Register'
+        $row | Should -Not -Match 'HTTP [0-9]|Check for additional|Check repository|Check group runners'
+        $result.Outputs.needs_configuration_count | Should -Be 1
+        $api[$registration]=$api[$members]
+        Row (Invoke-Check @{Channel=$Channel}) 'Runner group' | Should -Match '^\| CONFIGURED.*online Windows x64.*Free'
+        Should -Invoke Invoke-WebRequest -Times 2 -Exactly -ParameterFilter { ([uri]$Uri).AbsolutePath -eq '/orgs/clcdpc' }
+        Should -Invoke Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { $Uri -match 'hosted-runners|example\.invalid' }
+    }
     It 'checks group membership without repository runner labels, variables or workflow inputs' {
+        $api[$org].plan=@{name='free'}
         $api[$members].runners[0].busy=$true
         $result=Invoke-Check
         Row $result 'Runner group' | Should -Match '^\| CONFIGURED.*clc-deployment-dev.*online Windows x64'
+        Row $result 'Runner group' | Should -Match 'busy'
         Should -Invoke Invoke-WebRequest -Times 0 -ParameterFilter { $Uri -match '/actions/runners|/actions/variables|/contents/|/collaborators/' }
         { Invoke-Check @{RunnerGroup='untrusted'} } | Should -Throw
         { Invoke-Check @{Channel='dev'} } | Should -Throw
@@ -383,6 +424,7 @@ Describe 'GitHub setup inspection' {
         @{Kind='linux';Expected='OS is not Windows'}
         @{Kind='arm';Expected='not x64'}
     ) {
+        $api[$org].plan=@{name=$(if ($Kind -eq 'hosted') { 'team' } else { 'free' })}
         switch ($Kind) {
             'wrong group' { $group.name='clc-deployment-production' }
             'inherited' { $group.inherited=$true }
@@ -399,6 +441,117 @@ Describe 'GitHub setup inspection' {
             'arm' { $api[$members].runners[0].labels[0].name='ARM64' }
         }
         Row (Invoke-Check) 'Runner group' | Should -Match "^\| NEEDS CONFIGURATION.*$Expected"
+    }
+    It 'accepts explicit initial hosted non-support with hidden plan and <Status> status' -ForEach @(
+        @{Status='"404"'},@{Status='404'}
+    ) {
+        $httpStatus[$hosted]=404
+        $errors[$hosted]=$unsupported.Replace('"404"',$Status)
+        $group.restricted_to_workflows=$true
+        $row=Row (Invoke-Check) 'Runner group'
+        $row | Should -Match '^\| CONFIGURED.*selects this repository.*online Windows x64.*unsupported.*workflow restrictions'
+        $row | Should -Not -Match 'HTTP [0-9]|Check for additional'
+        $httpStatus[$members]=404
+        $errors[$members]=$unsupported
+        Row (Invoke-Check) 'Runner group' | Should -Match 'CHECK MANUALLY.*group runners.*HTTP 404.*unsupported'
+    }
+    It 'inspects unadvertised inventory with <Kind> plan evidence' -ForEach @(
+        @{Kind='team'},@{Kind='hidden'},@{Kind='denied'},@{Kind='wrong login'},@{Kind='wrong type'},
+        @{Kind='array'},@{Kind='malformed'},@{Kind='duplicate'},@{Kind='missing login'}
+    ) {
+        $api[$org].plan=@{name='free'}
+        switch ($Kind) {
+            team { $api[$org].plan.name='team' }
+            hidden { $api[$org].Remove('plan') }
+            denied { $httpStatus[$org]=403 }
+            'wrong login' { $api[$org].login='elsewhere' }
+            'wrong type' { $api[$org].type='User' }
+            'missing login' { $api[$org].Remove('login') }
+            array { $api[$org].plan.name=@('free') }
+            malformed { $httpStatus[$org]=200 }
+            duplicate {
+                $httpStatus[$org]=200
+                $errors[$org]='{"login":"example-org","type":"Organization","plan":{"name":"team","name":"free"}}'
+            }
+        }
+        Row (Invoke-Check) 'Runner group' | Should -Match '^\| CONFIGURED'
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { ([uri]$Uri).PathAndQuery -eq $hosted }
+    }
+    It 'does not accept unsupported inventory for <_>' -ForEach 'team','business','enterprise' {
+        $api[$org].plan=@{name=$_}
+        $httpStatus[$hosted]=404
+        Row (Invoke-Check) 'Runner group' | Should -Match 'CHECK MANUALLY.*HTTP 404'
+    }
+    It 'reports organization authentication or rate limiting (HTTP <_>)' -ForEach 401,429 {
+        $httpStatus[$org]=$_
+        Row (Invoke-Check) 'Runner group' | Should -Match "CHECK MANUALLY.*HTTP $_.*online Windows x64"
+    }
+    It 'keeps hosted <Kind> unresolved without losing membership, runner or workflow evidence' -ForEach @(
+        @{Kind='generic';Code=404},@{Kind='wrong HTTP';Code=403},@{Kind='authentication';Code=401},
+        @{Kind='rate limit';Code=429},@{Kind='server';Code=503},@{Kind='timeout';Code='timeout'},
+        @{Kind='malformed JSON';Code=200},@{Kind='missing total';Code=200},@{Kind='incomplete';Code=200},
+        @{Kind='wrong status';Code=404},@{Kind='missing status';Code=404},@{Kind='array';Code=404},
+        @{Kind='duplicate';Code=404},@{Kind='oversize';Code=404},@{Kind='ambiguous';Code=404},
+        @{Kind='network';Code=0},@{Kind='conflicting inventory';Code=404},@{Kind='malformed denial';Code=404}
+        @{Kind='duplicate inventory';Code=200},@{Kind='trailing comma';Code=200}
+    ) {
+        $httpStatus[$hosted]=$Code
+        switch ($Kind) {
+            generic { $errors[$hosted]='{"message":"Not Found","status":"404"}' }
+            'malformed JSON' { $errors[$hosted]='{PRIVATE-RESPONSE' }
+            'missing total' { $errors[$hosted]='{"runners":[]}' }
+            incomplete { $errors[$hosted]='{"total_count":1,"runners":[]}' }
+            'wrong status' { $errors[$hosted]=$unsupported.Replace('"404"','"403"') }
+            'missing status' { $errors[$hosted]=$unsupported.Replace(',"status":"404"','') }
+            array { $errors[$hosted]="[$unsupported]" }
+            duplicate { $errors[$hosted]=$unsupported.Replace('{"message"','{"message":"Not Found","message"') }
+            oversize { $errors[$hosted]=$unsupported.PadRight(65537) }
+            ambiguous { $errors[$hosted]=$unsupported.Replace('organization','organization PRIVATE-DETAIL') }
+            'conflicting inventory' { $errors[$hosted]=$unsupported.Replace('{','{"total_count":1,') }
+            'malformed denial' { $errors[$hosted]=$unsupported.TrimEnd('}') }
+            'duplicate inventory' { $errors[$hosted]='{"total_count":1,"runners":[{"id":4}],"total_count":0,"runners":[]}' }
+            'trailing comma' { $errors[$hosted]='{"total_count":0,"runners":[],}' }
+            network { $httpStatus.Remove($hosted); $api.Remove($hosted) }
+        }
+        $row=Row (Invoke-Check) 'Runner group'
+        $row | Should -Match '^\| CHECK MANUALLY.*additional hosted runners.*selects this repository.*online Windows x64.*workflow restrictions'
+        $row | Should -Not -Match 'PRIVATE-|DEFAULT-TEST-TOKEN|unsupported for this organization'
+    }
+    It 'rejects a later unsupported page after hosted capacity was observed' {
+        $api[$hosted]=@{total_count=2;runners=@(@{id=99})}
+        $nextPages[$hosted]=$true
+        $second=$hosted.Replace('&page=1','&page=2')
+        $httpStatus[$second]=404
+        $errors[$second]=$unsupported
+        Row (Invoke-Check) 'Runner group' | Should -Match 'CHECK MANUALLY.*additional hosted runners.*HTTP 404'
+    }
+    It 'keeps <Kind> unresolved on Free' -ForEach @(
+        @{Kind='repository denial';Expected='HTTP 404'},@{Kind='partial membership';Expected='pagination'},
+        @{Kind='runner denial';Expected='HTTP 404'},@{Kind='visibility';Expected='Unknown repository'},
+        @{Kind='conflict';Expected='visibility'},@{Kind='Windows';Expected='default labels'},
+        @{Kind='self-hosted';Expected='default labels'}
+        @{Kind='duplicate runner list';Expected='Malformed GitHub JSON'}
+    ) {
+        $api[$org].plan=@{name='free'}
+        switch ($Kind) {
+            'repository denial' { $httpStatus[$repoAccess]=404; $errors[$repoAccess]=$unsupported }
+            'partial membership' { $api[$repoAccess].total_count++ }
+            'runner denial' { $httpStatus[$members]=404 }
+            visibility { $group.visibility='unknown' }
+            conflict { $api[$repoAccess].repositories[0].visibility='public' }
+            'duplicate runner list' {
+                $httpStatus[$members]=200
+                $errors[$members]='{"total_count":0,"runners":[],"runners":[]}'
+            }
+            default { ($api[$members].runners[0].labels | Where-Object name -eq $Kind).type='custom' }
+        }
+        Row (Invoke-Check) 'Runner group' | Should -Match "^\| CHECK MANUALLY.*$Expected"
+    }
+    It 'preserves both mandatory conflicts on hosted denial' {
+        $httpStatus[$hosted]=403
+        $api[$members].runners[0].status='offline'
+        $api[$repoAccess].repositories[0].private=$false
+        Row (Invoke-Check) 'Runner group' | Should -Match 'NEEDS CONFIGURATION.*blocks this public.*offline.*HTTP 403'
     }
     It 'accepts a selected public repository with public access enabled' {
         $api[$repoAccess].repositories[0].private=$false
@@ -476,6 +629,16 @@ Describe 'GitHub setup inspection' {
         $result=Invoke-Check
         @($seenHeaders | Where-Object {$_ -cne 'Bearer OPTIONAL-TEST-TOKEN'}).Count | Should -Be 0
         $result.Summary | Should -Not -Match 'OPTIONAL-TEST-TOKEN'
+    }
+    It 'checks owner enforcement and unresolved release settings independently of private eligibility' {
+        $env:CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123'
+        $api[$tagList]=@()
+        $api["$base/immutable-releases"].enforced_by_owner=$true
+        Row (Invoke-Check) 'Release immutability' | Should -Match '^\| CONFIGURED'
+        $api["$base/immutable-releases"].enabled=$false
+        Row (Invoke-Check) 'Release immutability' | Should -Match 'CHECK MANUALLY.*Contradictory'
+        $httpStatus["$base/immutable-releases"]=404
+        Row (Invoke-Check) 'Release immutability' | Should -Match 'CHECK MANUALLY.*HTTP 404'
     }
     It 'checks the supported immutability setting and can omit that optional category' {
         $api['/repos/example-org/example/immutable-releases'].enabled=$false

@@ -6,7 +6,7 @@ Use Windows Server 2022 x64, stable x64 PowerShell 7.6.6 or later within 7.x, II
 
 Use a dedicated site, root application, and one-worker pool. Give DEV and Production separate dedicated servers. Enable access for the approved elevated deployment identity, and use a separately managed runtime identity for the pool.
 
-Select an [immutable toolkit revision or a verified distribution](installation.md). For GitHub, configure the application environment and release authorization. Use the [shared organization runner for the server](github-setup.md#5-register-deployment-runners).
+Select an [immutable toolkit revision or a verified distribution](installation.md). For GitHub, follow [application onboarding](github-setup.md#onboard-an-iis-application). Reuse the [server's shared runner](github-setup.md#5-register-deployment-runners). Administrators manage its service account and Windows permissions, target variables, IIS, certificates and ProgramData independently of GitHub policy automation.
 
 Keep other IIS content roots separate from the managed `Application` directory. The overlap check resolves drive paths, local administrative drive shares, and named local SMB shares with optional paths beneath them. It recognizes `localhost`, `127.0.0.1`, literal IP addresses assigned to active local interfaces, the Windows computer name, and the locally configured DNS host name and fully qualified name. Administrators must verify separation for content configured through custom aliases, DFS, or other remote paths.
 
@@ -25,7 +25,7 @@ Initialize-ClcDeploymentHost -Operation Preview @hostInputs
 Initialize-ClcDeploymentHost -Operation Initialize @hostInputs
 ```
 
-For GitHub commissioning, run **Preview** and **Initialize** from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility) using the [commissioning workflow](shared-release-orchestration.md#host-commissioning). Fresh initialization requires an unused namespace and site and pool names. If initialization stops partway, preserve the scaffold and original findings. Have the host owner reconcile the resources independently before retrying.
+For GitHub commissioning, dispatch **Preview** from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility) using the [commissioning workflow](shared-release-orchestration.md#host-commissioning). Verify routing and the planned target. For `AlreadyInitialized`, keep the records and [Validate](#validate-and-deploy). Run **Initialize** for a new namespace with unused site and pool names or for [explicit adoption](#adopt-an-existing-host). If initialization stops partway, preserve the scaffold and original findings. Have the host owner reconcile the resources independently before retrying.
 
 The toolkit creates one native ProgramData root `clc-<application-id>` with `Application`, `Config`, `Keys`, `Logs`, `Inbox`, and `Deployment`. The new pool and any bound site are stopped with automatic startup disabled. Verify these states before provisioning. Use the [recommended ACLs](contracts.md#runtime-access-policy) when granting or maintaining runtime access.
 
@@ -39,7 +39,7 @@ Set the pool's approved SpecificUser credentials in IIS Manager or supply a loca
 
 Use the environment binding array or replace the entire list for this dispatch. Leave both blank for deferred binding. Give the runtime account access to the application resources it needs.
 
-Supply the consumer's external configuration, normally at `Config\application.json`, and provision its keys and dependencies. Keep persistent resources outside `Application` and `Deployment`. Redirects within `Config`, `Keys`, and `Logs` must resolve to separate local storage. The toolkit checks nested redirects and refuses targets that contain or overlap either managed directory. Use the consumer's instructions for its configuration, secrets and startup prerequisites.
+Supply the consumer's external configuration, normally at `Config\application.json`, and provision its keys and dependencies. Application and database owners manage database provisioning, migrations, external service credentials and runtime grants separately. Keep persistent resources outside `Application` and `Deployment`. Redirects within `Config`, `Keys`, and `Logs` must resolve to separate local storage. The toolkit checks nested redirects and refuses targets that contain or overlap either managed directory. Use the consumer's instructions for its configuration, secrets and startup prerequisites.
 
 ## Adopt an existing host
 

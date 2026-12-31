@@ -4,7 +4,7 @@
 
 Use the conventional build for a single framework-dependent .NET 10 web application on win-x64 with in-process IIS hosting. The [example project](examples/Example.csproj) can target `net10.0` or `net10.0-windows`. Include referenced projects as usual. Choose the custom path if you need specialized SQL, browser or accessibility qualification, a different pinned SDK, or a custom publish layout.
 
-1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. Use the matching exact version of the [companion](aspnetcore-integration.md). The beta.24 version is a candidate until published.
+1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. Use the matching exact version of the [companion](aspnetcore-integration.md). The beta.24 version is a candidate until published. [Beta.23](https://github.com/clcdpc/clc-deployment/releases/tag/v0.1.0-beta.23) uses `a981e65ca4c9791a372d33523b3138974541c8f6`.
 2. Choose an application ID, independently of the repository name. For repository `clc-api`, ID `api` gives `%ProgramData%\clc-api`, `api-dev` and `api-production`. The same `clc-<application-id>` rule applies everywhere.
 3. Install these files, substituting the repository, ID, project paths, DEV runtime and pin. Record your application checks and prerequisites alongside them.
 
@@ -86,7 +86,7 @@ Check external settings and test startup, anonymous readiness and any optional v
 
 ## Qualify and release
 
-Configure [GitHub access, protections and runners](github-setup.md) and [commission the host](setup-guide.md). Review the exact application commit, workflow pins and checks. Fetch current master, confirm master ancestry for Production with `git merge-base --is-ancestor <commit> origin/master`, and check that the intended tag is unused locally and on the remote. The authorized actor creates the tag on the reviewed SHA and pushes only that tag. Never move a published tag.
+Complete [GitHub onboarding and commissioning](github-setup.md#onboard-an-iis-application). Policy audit results grant no runtime authorization. Review the exact application commit, workflow pins and checks. Fetch current master, confirm master ancestry for Production with `git merge-base --is-ancestor <commit> origin/master`, and check that the intended tag is unused locally and on the remote. The authorized actor creates the tag on the reviewed SHA and pushes only that tag. Never move a published tag.
 
 The tagged consumer workflow calls `application-release.yml` after its required qualification and successful package upload. The reusable workflow handles publication, routing and deployment:
 
@@ -112,7 +112,7 @@ The GitHub.com commissioning caller has only contents read permission. The hoste
 
 ## Upgrade a pin
 
-In a consumer PR, change all reusable workflow and custom toolkit checkout references, the configuration revision and the exact PackageReference together. Regenerate the affected locks and review any manual metadata. Run the full consumer check locally against the selected checkout before merging, or dispatch the verification caller on the upgrade branch when available. Confirm normal application tests, validator behavior if enabled and real readiness integration in the consumer. After review, follow the normal DEV release and [acceptance procedure](iis-verification.md) before Production.
+In a consumer PR, change the release, commissioning and verification workflow pins, custom toolkit checkout references, configuration revision and exact PackageReference together. Regenerate affected locks and review any manual metadata. The [optional setup diagnostic](github-setup-check.md) can be pinned independently. Run the full consumer check locally against the selected checkout before merging, or dispatch the verification caller on the upgrade branch when available. Confirm normal application tests, validator behavior if enabled and real readiness integration in the consumer. After review, follow the normal DEV release and [acceptance procedure](iis-verification.md) before Production.
 
 When upgrading from before beta.23, coordinate the [runner cutover](github-setup.md#migrate-repository-runners). Earlier pins require their original label-based routing. No consumer routing settings are needed.
 
