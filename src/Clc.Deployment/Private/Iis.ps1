@@ -284,14 +284,14 @@ function Get-ClcMachineCertificates {
     $store=[Security.Cryptography.X509Certificates.X509Store]::new($StoreName,'LocalMachine')
     try {
         $store.Open('ReadOnly, OpenExistingOnly')
-        return ,$store.Certificates
+        return ,$store.get_Certificates()
     } finally { $store.Dispose() }
 }
 
 function Get-ClcCertificateProblem {
     param([Security.Cryptography.X509Certificates.X509Certificate2] $Certificate,[string] $Hostname)
     if (-not $Certificate.MatchesHostname($Hostname,$true,$false)) { return 'hostname mismatch' }
-    if (-not $Certificate.HasPrivateKey) { return 'missing private key' }
+    if (-not $Certificate.get_HasPrivateKey()) { return 'missing private key' }
     $now=[DateTime]::UtcNow
     if ($Certificate.NotBefore.ToUniversalTime() -gt $now) { return 'not yet valid' }
     if ($Certificate.NotAfter.ToUniversalTime() -le $now) { return 'expired' }
@@ -306,7 +306,10 @@ function Resolve-ClcHttpsCertificate {
     $store='My'
     $wanted=$null
     if ($null -ne $Binding) {
-        if (-not $Binding.CertificateHash -or -not $Binding.CertificateStoreName) {
+        if (-not $Binding.CertificateHash) {
+            Stop-ClcError Clc.HttpsBinding "HTTPS certificate unassigned for '$Hostname'. Complete certificate provisioning and verify IIS and HTTP.sys before Validate."
+        }
+        if (-not $Binding.CertificateStoreName) {
             Stop-ClcError Clc.HttpsBinding "Check the bound certificate and store for '$Hostname' in IIS and HTTP.sys."
         }
         $store=$Binding.CertificateStoreName
@@ -368,7 +371,7 @@ function Get-ClcIisBindingSnapshot {
             [string]::Equals($_.Host,$Hostname,[StringComparison]::OrdinalIgnoreCase) -and
                 [string]::Equals($_.BindingInformation,"*:443:$Hostname",[StringComparison]::OrdinalIgnoreCase) -and
                 $_.EndPoint.Port -eq 443 -and ([int]$_.SslFlags -band 3) -eq 1 -and
-                ($_.CertificateStoreName -ieq 'My' -or ($AllowUnassigned -and -not $_.CertificateHash -and -not $_.CertificateStoreName))
+                ($_.CertificateStoreName -ieq 'My' -or (-not $_.CertificateHash -and -not $_.CertificateStoreName))
         })
         $others=@(foreach ($other in $Manager.Sites) {
             if ($other.Name -ieq $Site.Name) { continue }
@@ -422,7 +425,7 @@ function Get-ClcIisBindingSnapshot {
                 $findings+=@{code='Clc.HttpsBinding';message="Check the local address for '$uri'."}
                 continue
             }
-            $deferred=$Hostname -and $AllowUnassigned -and -not $binding.CertificateHash
+            $deferred=$Planning -and $Hostname -and $AllowUnassigned -and -not $binding.CertificateHash
             try { $certificate=if (-not $deferred) { Resolve-ClcHttpsCertificate $name $binding } }
             catch { $findings+=@(Get-ClcSafeFinding $_); continue }
             if ($Hostname) {

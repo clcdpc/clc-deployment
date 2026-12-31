@@ -123,7 +123,9 @@ function Initialize-ClcDeploymentHost {
                         $result.administratorActions=@('Use ConfigureHttps to apply the planned changes to the recorded site.')
                     }
                     if ($result.https.validation -eq 'Deferred') {
-                        $result.administratorActions=@($deferredAction)+$result.administratorActions
+                        if ($configure -or -not $plan.changes) { $result.administratorActions=@() }
+                        if ($configure) { Write-Warning $deferredAction }
+                        $result.administratorActions+=@($deferredAction)
                     }
                 }
             }
@@ -322,6 +324,7 @@ function Initialize-ClcDeploymentHost {
         $target.siteId=[long]$resources.site.Id
         Write-ClcInitializationRecords $layout $target
         $result.status='InitializedNeedsConfiguration'
+        if ($Hostname -and $result.https.validation -eq 'Deferred') { Write-Warning $deferredAction }
         $result.created=$result.planned
         $result.planned=@()
         return [pscustomobject]$result

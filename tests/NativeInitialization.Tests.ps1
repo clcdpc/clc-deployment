@@ -120,13 +120,14 @@ Describe 'Disposable IIS commissioning and deployment' {
             Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $user
             $fresh="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
             $deferred="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
-            $cert=New-SelfSignedCertificate -DnsName @($dns,"$fresh.invalid","$deferred.invalid") -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddDays(1)
+            $httpOnly="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
+            $cert=New-SelfSignedCertificate -DnsName @($dns,"$fresh.invalid","$deferred.invalid","$httpOnly.invalid") -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddDays(1)
             $trust.Open('ReadWrite')
             $trust.Add($cert)
             $trustAdded=$true
             $manual="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
             $complete="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
-            foreach ($id in $manual,$complete,$fresh,$deferred) {
+            foreach ($id in $manual,$complete,$fresh,$deferred,$httpOnly) {
                 $late=$null
                 $standard=$inputs.Clone()
                 $standard.ApplicationId=$id
@@ -143,10 +144,17 @@ Describe 'Disposable IIS commissioning and deployment' {
                 } else { $preview.https.certificateThumbprint | Should -BeExactly $cert.Thumbprint }
                 $standardLayout.root | Should -Not -Exist
                 try {
-                    if ($id -ne $deferred) {
+                    if ($id -notin $deferred,$httpOnly) {
                         $bound=Initialize-ClcDeploymentHost @standard -Operation Initialize -Hostname $hostname -RuntimeCredential $credential
                     } else {
                         $null=Initialize-ClcDeploymentHost @standard -Operation Initialize -RuntimeCredential $credential
+                        if ($id -eq $httpOnly) {
+                            $manager=Invoke-TestPrivate Open-ClcIis
+                            try {
+                                $null=$manager.Sites[$id].Bindings.Add("*:80:$hostname",'http')
+                                $manager.CommitChanges()
+                            } finally { $manager.Dispose() }
+                        }
                         $before=Get-TestTreeHashes $standardLayout.deployment
                         $acl=(Get-Acl $standardLayout.application).Sddl
                         $plan=Initialize-ClcDeploymentHost @standard -Operation Preview -Hostname $hostname
@@ -156,7 +164,7 @@ Describe 'Disposable IIS commissioning and deployment' {
                         (Get-Acl $standardLayout.application).Sddl | Should -BeExactly $acl
                     }
                     $bound.https.action | Should -Be Created
-                    $bound.https.httpAction | Should -Be Created
+                    $bound.https.httpAction | Should -Be $(if ($id -eq $httpOnly) { 'Preserve' } else { 'Created' })
                     $manager=Invoke-TestPrivate Open-ClcIis
                     try {
                         $site=$manager.Sites[$id]
@@ -179,6 +187,13 @@ Describe 'Disposable IIS commissioning and deployment' {
                         $invalid=Test-ClcDeploymentHost @standard -Hostname $hostname
                         $invalid.ready | Should -BeFalse
                         $invalid.findings.code | Should -Contain 'Clc.HttpsBinding'
+                        if ($id -eq $manual) {
+                            $blocked=New-NativeTestPackage $standard 5 ('e'*40)
+                            $before=(Get-FileHash $standardLayout.state).Hash
+                            { Invoke-ClcIisDeployment @blocked -Hostname $hostname } | Should -Throw '*Host preflight*unassigned*'
+                            (Get-FileHash $standardLayout.state).Hash | Should -BeExactly $before
+                            Get-ChildItem $standardLayout.deployment -Filter 'attempt-*' | Should -BeNullOrEmpty
+                        }
                         (Initialize-ClcDeploymentHost @standard -Operation ConfigureHttps -Hostname $hostname).status | Should -Be AlreadyInitialized
                         $late=New-SelfSignedCertificate -DnsName $hostname -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddDays(1)
                         $trust.Add($late)

@@ -144,6 +144,19 @@ Describe 'Installed certificate qualification with ephemeral keys' {
         { & (Get-Module Clc.Deployment) { Resolve-ClcHttpsCertificate app.example.org -AllowMissing } } | Should -Throw '*Could not inspect LocalMachine*'
     }
 
+    It 'keeps unassigned SNI out of strict readiness even when HTTP is present' {
+        $tls=New-TestBinding
+        $tls.CertificateHash=$null
+        $tls.CertificateStoreName=$null
+        $site=@{Name='probe';Bindings=@((New-TestHttp),$tls)}
+        Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment { [ipaddress]::Loopback }
+        $snapshot=& (Get-Module Clc.Deployment) { param($s) Get-ClcIisBindingSnapshot @{Sites=@($s)} $s -Hostname app.example.org } $site
+        $snapshot.findings.message | Should -Match 'unassigned'
+        $snapshot.valid | Should -Be 0
+        $snapshot.https | Should -BeNullOrEmpty
+        Should -Invoke Get-ClcMachineCertificates -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
+
     It 'refuses ambiguous thumbprint matches during explicit qualification' {
         Mock Test-ClcBindingTrust -ModuleName Clc.Deployment { $true }
         $cert=New-TestCertificate
@@ -248,6 +261,7 @@ Describe 'Binding-only commissioning on a recorded target' {
             if ($global:ClcBindingTest.fail) { throw 'private native diagnostic' }
             if ($global:ClcBindingTest.Contains('added')) {
                 $global:ClcBindingTest.site.Bindings.AddRange($global:ClcBindingTest.added)
+                if ($global:ClcBindingTest.Contains('partial')) { $global:ClcBindingTest.site.Bindings.RemoveAt(0) }
                 $global:ClcBindingTest.Remove('added')
             }
         }
@@ -378,6 +392,32 @@ Describe 'Binding-only commissioning on a recorded target' {
             $global:ClcBindingTest.commits | Should -Be 0
             $global:ClcBindingTest.Contains('added') | Should -BeFalse
         } finally { if ($held) { $held.Dispose() } }
+    }
+
+    It 'detects an incomplete commit and retries by adding only the missing binding' {
+        $global:ClcBindingTest.partial=$true
+        $before=(Get-FileHash $layout.state).Hash
+        { Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps } | Should -Throw '*verify both*HTTP.sys*'
+        (Get-FileHash $layout.state).Hash | Should -Be $before
+        $site.Bindings.Count | Should -Be 1
+        $global:ClcBindingTest.Remove('partial')
+        $retry=Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps
+        $retry.created | Should -Be @('*:80:app.example.org')
+        $retry.https.certificateAction | Should -Be Preserve
+        (Get-FileHash $layout.state).Hash | Should -Be $before
+    }
+
+    It 'blocks a bad assignment without searching for a replacement or adding HTTP' {
+        $bad=New-TestBinding
+        $site.Bindings.AddRange(@($bad))
+        Mock Resolve-ClcHttpsCertificate -ModuleName Clc.Deployment -ParameterFilter { $null -ne $Binding } {
+            Invoke-TestPrivate Stop-ClcError @('Clc.HttpsBinding','Expired bound certificate')
+        }
+        (Initialize-ClcDeploymentHost @inputs -Operation Preview).status | Should -Be Blocked
+        { Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps } | Should -Throw '*Expired bound certificate*'
+        Should -Invoke Resolve-ClcHttpsCertificate -ModuleName Clc.Deployment -ParameterFilter { $AllowMissing } -Times 0 -Exactly
+        $global:ClcBindingTest.commits | Should -Be 0
+        $global:ClcBindingTest.Contains('added') | Should -BeFalse
     }
 
     It 'preserves evidence and provides inspection guidance after an uncertain commit' {
