@@ -381,5 +381,7 @@ function Assert-ClcWorkflowHostname {
 function Format-ClcHttpsSummary {
     param($Https)
     # Only canonical DNS names, normalized certificate data and toolkit constants.
-    return "HTTPS mode $($Https.mode) · $($Https.action) $($Https.address):$($Https.port):$($Https.hostname) (SNI $($Https.sni)) · expected $($Https.expectedHostname) · hostname and certificate validation $($Https.validation) · LocalMachine\$($Https.certificateStore) $($Https.certificateThumbprint) expires $($Https.expiresUtc) · $($Https.readinessUrl)"
+    $certificate=if ($Https.validation -eq 'Deferred') { 'Certificate unassigned. Manual provisioning required.' }
+        else { "LocalMachine\$($Https.certificateStore) $($Https.certificateThumbprint) expires $($Https.expiresUtc)" }
+    return "HTTPS mode $($Https.mode) · $($Https.action) $($Https.address):$($Https.port):$($Https.hostname) (SNI $($Https.sni)) · expected $($Https.expectedHostname) · hostname and certificate validation $($Https.validation) · $certificate · $($Https.readinessUrl)"
 }

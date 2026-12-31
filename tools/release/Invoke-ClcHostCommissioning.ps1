@@ -64,6 +64,9 @@ try {
     $summary+=@("**Status** $(ConvertTo-ClcSummaryText $result.status)",
         "**Application** $(ConvertTo-ClcSummaryText $result.applicationId) · **Target** $(ConvertTo-ClcSummaryText $result.targetId)")
     if ($result.PSObject.Properties['https'] -and $result.https) {
+        if ($result.https.Contains('httpAction')) {
+            $summary+=@('',(ConvertTo-ClcSummaryText "HTTP $($result.https.httpAction) *:80:$($result.https.hostname) · Certificate action $($result.https.certificateAction)"))
+        }
         $summary+=@('',(ConvertTo-ClcSummaryText (Format-ClcHttpsSummary $result.https)))
     } elseif (-not $env:CLC_HOSTNAME) {
         $summary+=if ($parameters.Contains('HttpsBindings') -and $parameters.HttpsBindings.Count) { 'HTTPS mode Explicit' }
@@ -120,7 +123,7 @@ try {
                 $summary+="| $(ConvertTo-ClcSummaryText $grant.Key) | $(ConvertTo-ClcSummaryText $grant.Value) (inherited by contents) |"
             }
         }
-        if ($iis.bindings.Count) {
+        if ($iis.bindings.Count -and -not $env:CLC_HOSTNAME) {
             $summary+=@('','### HTTPS bindings','','| Hostname | Address | Port | SNI | Certificate store | Thumbprint |','| --- | --- | --- | --- | --- | --- |')
             foreach ($binding in $iis.bindings) {
                 $values=@($binding.hostname,$binding.address,$binding.port,$binding.sni,$binding.certificateStore,$binding.certificateThumbprint)

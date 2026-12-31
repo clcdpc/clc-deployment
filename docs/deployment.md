@@ -11,9 +11,9 @@ The workflow logs staging, optional application validation, shutdown, backup, in
 
 ## HTTPS checks and renewal
 
-With `CLC_HOSTNAME`, Validate and deployment preflight check the [standard binding](setup-guide.md#choose-https-settings) and the certificate currently bound to the recorded site. During startup only `https://<hostname>/health/ready` can establish readiness. The TLS name and HTTP Host stay intact while the connection uses a local address. A healthy alias cannot satisfy this check. Verify public DNS and the client route separately.
+With `CLC_HOSTNAME`, Validate and deployment preflight check the [standard binding](setup-guide.md#choose-https-settings) and the certificate currently bound to the recorded site. An unassigned or unsuitable certificate blocks both operations. HTTP may remain or be removed by the administrator. It never satisfies readiness. During startup only `https://<hostname>/health/ready` can establish readiness. The TLS name and HTTP Host stay intact while the connection uses a local address. A healthy alias cannot satisfy this check. Verify public DNS and the client route separately.
 
-An administrator renews the certificate and updates the IIS binding. A newer certificate in the store alone has no effect. Any compliant replacement is accepted without changing GitHub or deployment records. For an expired, missing or untrusted certificate, check the bound hash in IIS and HTTP.sys, private key, dates, DNS SAN and local chain. Correct the binding or environment setting, run Validate and retry the published release.
+Renewal and IIS assignment remain external, for example through administrator-managed win-acme. Validate, deployment and recovery never replace certificates. A newer certificate in the store alone has no effect. Any compliant replacement is accepted without changing GitHub or deployment records. For an expired, missing or untrusted certificate, check the bound hash in IIS and HTTP.sys, private key, dates, DNS SAN and local chain. Correct the binding or environment setting, run Validate and retry the published release.
 
 ## Retry and recovery
 

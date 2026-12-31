@@ -57,8 +57,14 @@ Describe 'Commissioning workflow output' {
             if ($Operation -ceq 'ConfigureHttps') {
                 $result.status='HttpsConfigured'
                 $result.https=@{mode='Hostname';action='Created';hostname=$Hostname;expectedHostname=$Hostname;port=443;address='*'
-                    sni=$true;validation='Passed';certificateStore='My';certificateThumbprint=$fixture.thumbprint
+                    httpAction='Preserve';certificateAction='Assigned';sni=$true;validation='Passed';certificateStore='My';certificateThumbprint=$fixture.thumbprint
                     expiresUtc='2030-01-01';readinessUrl="https://$Hostname/health/ready"}
+                if ($fixture.status -eq 'Deferred') {
+                    $result.https.certificateAction='Defer'
+                    $result.https.validation='Deferred'
+                    $result.https.certificateThumbprint=$null
+                    $result.https.expiresUtc=$null
+                }
                 return [pscustomobject]$result
             }
             if ($AdoptExisting -and -not $fixture.status) {
@@ -163,6 +169,18 @@ Describe 'Commissioning workflow output' {
         $result.summary | Should -Match 'Pool identity \| ApplicationPoolIdentity'
         $result.summary | Should -Match 'External configuration provisioning \| Deferred'
         $result.summary | Should -Match $fixture.action
+    }
+
+    It 'reports HTTP preservation and unassigned SNI without claiming a validated certificate' {
+        $fixture.status='Deferred'
+        $fixture.action='Run win-acme manually.'
+        $env:CLC_HOSTNAME='dev.example.org'
+        $result=Invoke-TestHostCommissioning ConfigureHttps
+        $result.failure | Should -BeNullOrEmpty
+        $result.summary | Should -Match 'HTTP Preserve &#42;:80:dev.example.org'
+        $result.summary | Should -Match '443:dev.example.org.*SNI True.*Deferred.*Manual provisioning required'
+        $result.summary | Should -Match 'win-acme'
+        $result.summary | Should -Not -Match 'expires|validation Passed'
     }
 
     It 'forwards only the environment hostname through <Target> commissioning and validation' -ForEach @(

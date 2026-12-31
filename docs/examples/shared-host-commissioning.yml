@@ -9,7 +9,7 @@ on:
         type: choice
         options: [DEV, Production]
       operation:
-        description: Host operation
+        description: Host operation (ConfigureHttps completes HTTP and SNI HTTPS before first deployment)
         required: true
         type: choice
         default: Preview
@@ -25,7 +25,7 @@ on:
         description: Optional IIS pool name override
         type: string
       https-bindings:
-        description: Optional HTTPS binding JSON array override for fresh commissioning
+        description: Optional explicit HTTPS array for fresh commissioning without CLC_HOSTNAME
         type: string
 permissions:
   contents: read
