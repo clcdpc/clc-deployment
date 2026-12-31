@@ -290,21 +290,19 @@ function Get-ClcMachineCertificates {
 
 function Get-ClcCertificateProblem {
     param([Security.Cryptography.X509Certificates.X509Certificate2] $Certificate,[string] $Hostname)
+    if (-not $Certificate.MatchesHostname($Hostname,$true,$false)) { return 'hostname mismatch' }
+    if (-not $Certificate.HasPrivateKey) { return 'missing private key' }
+    $now=[DateTime]::UtcNow
+    if ($Certificate.NotBefore.ToUniversalTime() -gt $now) { return 'not yet valid' }
+    if ($Certificate.NotAfter.ToUniversalTime() -le $now) { return 'expired' }
+    $chain=[Security.Cryptography.X509Certificates.X509Chain]::new($true)
     try {
-        if (-not $Certificate.MatchesHostname($Hostname,$true,$false)) { return 'hostname mismatch' }
-        if (-not $Certificate.HasPrivateKey) { return 'missing private key' }
-        $now=[DateTime]::UtcNow
-        if ($Certificate.NotBefore.ToUniversalTime() -gt $now) { return 'not yet valid' }
-        if ($Certificate.NotAfter.ToUniversalTime() -le $now) { return 'expired' }
-        $chain=[Security.Cryptography.X509Certificates.X509Chain]::new($true)
-        try {
-            if (-not (Test-ClcBindingTrust $Certificate $chain)) { return 'server authentication or trust failure' }
-        } finally { $chain.Dispose() }
-    } catch { return 'certificate validation failed' }
+        if (-not (Test-ClcBindingTrust $Certificate $chain)) { return 'server authentication or trust failure' }
+    } finally { $chain.Dispose() }
 }
 
 function Resolve-ClcHttpsCertificate {
-    param([string] $Hostname,$Binding)
+    param([string] $Hostname,$Binding,[switch] $AllowMissing)
     $store='My'
     $wanted=$null
     if ($null -ne $Binding) {
@@ -339,6 +337,7 @@ function Resolve-ClcHttpsCertificate {
     if ($wanted -and $matched -gt 1) {
         Stop-ClcError Clc.HttpsBinding "Verify the ambiguous certificate thumbprint for '$Hostname' in LocalMachine\$store."
     }
+    if (-not $best -and $AllowMissing -and $null -eq $Binding) { return }
     if (-not $best) {
         $reason=if ($problems.Count) { $problems.Keys -join ', ' } else { 'certificate missing' }
         $which=if ($wanted) { "bound certificate $wanted" } else { 'certificate' }
@@ -357,7 +356,7 @@ function Get-ClcLocalUnicastAddresses {
 }
 
 function Get-ClcIisBindingSnapshot {
-    param($Manager,$Site,[switch] $Planning,[string] $Hostname)
+    param($Manager,$Site,[switch] $Planning,[string] $Hostname,[switch] $AllowUnassigned)
     $bindings=@($Site.Bindings | Where-Object Protocol -eq 'https')
     $endpoints=[Collections.Generic.SortedDictionary[string,ipaddress[]]]::new([StringComparer]::Ordinal)
     $findings=@()
@@ -368,7 +367,8 @@ function Get-ClcIisBindingSnapshot {
             # Require SNI without CCS, preserving independent TLS tuning flags.
             [string]::Equals($_.Host,$Hostname,[StringComparison]::OrdinalIgnoreCase) -and
                 [string]::Equals($_.BindingInformation,"*:443:$Hostname",[StringComparison]::OrdinalIgnoreCase) -and
-                $_.EndPoint.Port -eq 443 -and ([int]$_.SslFlags -band 3) -eq 1 -and $_.CertificateStoreName -ieq 'My'
+                $_.EndPoint.Port -eq 443 -and ([int]$_.SslFlags -band 3) -eq 1 -and
+                ($_.CertificateStoreName -ieq 'My' -or ($AllowUnassigned -and -not $_.CertificateHash -and -not $_.CertificateStoreName))
         })
         $others=@(foreach ($other in $Manager.Sites) {
             if ($other.Name -ieq $Site.Name) { continue }
@@ -422,12 +422,15 @@ function Get-ClcIisBindingSnapshot {
                 $findings+=@{code='Clc.HttpsBinding';message="Check the local address for '$uri'."}
                 continue
             }
-            try { $certificate=Resolve-ClcHttpsCertificate $name $binding }
+            $deferred=$Hostname -and $AllowUnassigned -and -not $binding.CertificateHash
+            try { $certificate=if (-not $deferred) { Resolve-ClcHttpsCertificate $name $binding } }
             catch { $findings+=@(Get-ClcSafeFinding $_); continue }
             if ($Hostname) {
                 $https=[ordered]@{mode='Hostname';expectedHostname=$Hostname;hostname=$name;protocol='https';address='*';port=443;sni=$true
-                    certificateStore='My';certificateThumbprint=$certificate.thumbprint;expiresUtc=$certificate.expires.ToString('o')
-                    validation='Passed';readinessUrl=$uri;action=$(if ($Planning) { 'Create' } else { 'Preserve' })}
+                    certificateStore='My';certificateThumbprint=$(if ($certificate) { $certificate.thumbprint })
+                    expiresUtc=$(if ($certificate) { $certificate.expires.ToString('o') })
+                    validation=$(if ($deferred) { 'Deferred' } else { 'Passed' });readinessUrl=$uri;action=$(if ($Planning) { 'Create' } else { 'Preserve' })}
+                if ($deferred) { continue }
             }
         }
         if ($addresses.Length) {
@@ -435,7 +438,7 @@ function Get-ClcIisBindingSnapshot {
             $endpoints[$uri]=$addresses
         }
     }
-    if (-not $endpoints.Count -and -not $findings.Count) {
+    if (-not $endpoints.Count -and -not $findings.Count -and -not $https) {
         $findings+=@{code='Clc.HttpsBinding';message="Configure a local HTTPS binding with a DNS hostname on site '$($Site.Name)' for /health/ready."}
     }
     return @{configured=$bindings.Count;valid=$endpoints.Count;endpoints=$endpoints;findings=$findings;https=$https}

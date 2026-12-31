@@ -28,6 +28,7 @@ function Initialize-ClcDeploymentHost {
     Assert-ClcCode $ApplicationPoolName 64
     Assert-ClcId $ApplicationId
     if ($RuntimeEnvironment) { $RuntimeEnvironment=if ($RuntimeEnvironment -ieq 'Staging') { 'Staging' } else { 'Production' } }
+    $deferredAction='Manual certificate provisioning required. After binding creation, start the site manually, run win-acme, verify HTTPS assignment, then stop the site and pool before Validate. Retain HTTP.'
     $configure=$Operation -eq 'ConfigureHttps'
     if (($configure -or $AdoptExisting) -and (@('AnonymousAuthentication','AncmShutdownSeconds','LockAncmShutdown','PoolShutdownSeconds',
         'PoolIdleSeconds','PoolStartMode','PreloadEnabled','ApplicationInitializationEnabled') | Where-Object { $PSBoundParameters.ContainsKey($_) })) {
@@ -95,19 +96,14 @@ function Initialize-ClcDeploymentHost {
             $result.present+=@($layout.hostRecord,$layout.state)
             $result.administratorActions=@('Run Test-ClcDeploymentHost to inspect the current configuration and deployment state.')
             if ($Hostname) {
-                if ($configure -or -not $resources.site.Bindings.Count) {
-                    Assert-ClcInitialBindingState $manager $resources $state
-                }
-                if ($resources.site.Bindings.Count) {
-                    if ($configure -and $resources.site.Bindings.Count -ne 1) {
-                        Stop-ClcError Clc.HttpsBinding 'ConfigureHttps cannot change a site with additional bindings. Inspect IIS and use Validate.'
-                    }
+                if (-not $configure -and ($null -ne $state.current -or $null -ne $state.pending -or $AdoptExisting)) {
+                    # Already deployed targets and adoption only inspect the canonical HTTPS endpoint.
                     $result.https=Get-ClcExistingHttps $manager $resources.site $Hostname
                 } else {
-                    $plan=Get-ClcBindingPlan $manager $target.siteName $Hostname
+                    Assert-ClcInitialBindingState $manager $resources $state
+                    $plan=Get-ClcBindingPlan $manager $target.siteName $Hostname -Site $resources.site
                     $result.https=$plan.snapshot.https
-                    $result.administratorActions=@('Use ConfigureHttps to add the planned binding to the recorded site, then Validate.')
-                    if ($configure) {
+                    if ($configure -and $plan.changes) {
                         $mutating=$true
                         Add-ClcPlannedBindings $resources.site $plan $existing $Hostname $state
                         $manager.CommitChanges()
@@ -115,12 +111,19 @@ function Initialize-ClcDeploymentHost {
                         $manager=Open-ClcIis
                         $resources=Get-ClcIisResources $manager $existing
                         Assert-ClcIisOwnership $manager $existing $resources
+                        Assert-ClcIisPhysicalIsolation $manager $existing
                         if ($resources.site.Id -ne $existing.siteId) { Stop-ClcError Clc.IisConflict 'The recorded IIS site ID changed.' }
-                        $result.https=Get-ClcExistingHttps $manager $resources.site $Hostname $plan.snapshot.https.certificateThumbprint
+                        $result.https=Get-ClcExistingHttps $manager $resources.site $Hostname $plan
                         Assert-ClcInitialBindingState $manager $resources $state
-                        $result.created=@($plan.bindings[0].BindingInformation)
+                        if ($result.https.httpAction -eq 'Created') { $result.created+=$plan.bindings[0].BindingInformation }
+                        if ($result.https.action -eq 'Created') { $result.created+=$plan.bindings[1].BindingInformation }
                         $result.status='HttpsConfigured'
                         $result.administratorActions=@('Complete provisioning and run Validate before the first deployment.')
+                    } elseif ($plan.changes) {
+                        $result.administratorActions=@('Use ConfigureHttps to apply the planned changes to the recorded site.')
+                    }
+                    if ($result.https.validation -eq 'Deferred') {
+                        $result.administratorActions=@($deferredAction)+$result.administratorActions
                     }
                 }
             }
@@ -189,7 +192,10 @@ function Initialize-ClcDeploymentHost {
         if ($Hostname -or $HttpsBindings.Count) {
             $plan=Get-ClcBindingPlan $manager $target.siteName $Hostname $HttpsBindings
             $bindings=$plan.bindings
-            if ($Hostname) { $result.https=$plan.snapshot.https }
+            if ($Hostname) {
+                $result.https=$plan.snapshot.https
+                if ($result.https.validation -eq 'Deferred') { $result.administratorActions+=@($deferredAction) }
+            }
         }
 
         # Preview uses the same in-memory configuration, without a password write or TLS registration.
@@ -232,8 +238,8 @@ function Initialize-ClcDeploymentHost {
             applicationInitializationEnabled=$ApplicationInitializationEnabled}
         $result.iis.bindings=@(foreach ($binding in $bindings) {
             $address=if ($binding.BindingInformation.StartsWith('*:',[StringComparison]::Ordinal)) { '*' } else { $binding.EndPoint.Address.ToString() }
-            [ordered]@{hostname=$binding.Host;bindingInformation=$binding.BindingInformation;address=$address;port=$binding.EndPoint.Port;sni=$binding.SslFlags -eq 1;
-                certificateThumbprint=[Convert]::ToHexString($binding.CertificateHash);certificateStore=$binding.CertificateStoreName}
+            [ordered]@{protocol=$binding.Protocol;hostname=$binding.Host;bindingInformation=$binding.BindingInformation;address=$address;port=$binding.EndPoint.Port;sni=$binding.SslFlags -eq 1;
+                certificateThumbprint=$(if ($binding.CertificateHash) { [Convert]::ToHexString($binding.CertificateHash) });certificateStore=$binding.CertificateStoreName}
         })
         Set-ClcIisCommissioning $manager $resources $result.iis
         if ($null -ne $RuntimeCredential) {
@@ -280,7 +286,7 @@ function Initialize-ClcDeploymentHost {
         }
         $unbound=$bindings.Count -eq 0
         if ($Hostname) {
-            $result.https=Get-ClcExistingHttps $manager $resources.site $Hostname $plan.snapshot.https.certificateThumbprint
+            $result.https=Get-ClcExistingHttps $manager $resources.site $Hostname $plan
         } elseif (-not $unbound) {
             $observed=Get-ClcIisBindingSnapshot $manager $resources.site
             if ($observed.findings.Count -or $observed.valid -ne $plan.snapshot.valid) {

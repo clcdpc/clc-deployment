@@ -73,7 +73,7 @@ namespace Clc.Commissioning {
             throw new Win32Exception((int)result);
         }
 
-        public static bool HasTlsRegistration(IPAddress address, int port, string host) {
+        public static bool HasTlsRegistration(IPAddress address, int port, string host, bool expectSni=false) {
             const uint config=2; // HTTP_INITIALIZE_CONFIG
             const int ipCertificate=1, sniCertificate=5, ccsCertificate=6, scopedCcsCertificate=11;
             uint result=HttpInitialize(2,config,IntPtr.Zero); // HTTPAPI_VERSION 2.0
@@ -85,7 +85,7 @@ namespace Clc.Commissioning {
                     try {
                         var query=new SniQuery { Family=2, Port=networkPort, Host=name };
                         uint size=(uint)Marshal.SizeOf<SniQuery>();
-                        if (IsRegistered(HttpQueryServiceConfiguration(IntPtr.Zero,sniCertificate,ref query,size,IntPtr.Zero,0,out _,IntPtr.Zero))
+                        if (IsRegistered(HttpQueryServiceConfiguration(IntPtr.Zero,sniCertificate,ref query,size,IntPtr.Zero,0,out _,IntPtr.Zero)) != expectSni
                             || IsRegistered(HttpQueryServiceConfiguration(IntPtr.Zero,scopedCcsCertificate,ref query,size,IntPtr.Zero,0,out _,IntPtr.Zero)))
                             return true;
                     } finally { Marshal.FreeHGlobal(name); }
@@ -144,17 +144,70 @@ function Get-ClcCommissioningBinding {
 }
 
 function Get-ClcBindingPlan {
-    param($Manager,[string] $SiteName,[string] $Hostname,[object[]] $HttpsBindings)
-    if ($Hostname) {
-        $certificate=Resolve-ClcHttpsCertificate $Hostname
-        $HttpsBindings=@(@{hostname=$Hostname;certificateThumbprint=$certificate.thumbprint})
+    param($Manager,[string] $SiteName,[string] $Hostname,[object[]] $HttpsBindings,$Site,[switch] $Verify)
+    if (-not $Hostname) {
+        $bindings=@(Get-ClcCommissioningBinding $HttpsBindings)
+        $snapshot=Get-ClcIisBindingSnapshot $Manager @{Name=$SiteName;Bindings=$bindings} -Planning
+        if ($snapshot.findings.Count) { Stop-ClcError Clc.HttpsBinding ($snapshot.findings.message -join ' ') }
+        foreach ($binding in $bindings) { Assert-ClcTlsRegistrationAvailable $binding }
+        return @{bindings=$bindings;snapshot=$snapshot}
     }
-    $bindings=@(Get-ClcCommissioningBinding $HttpsBindings)
-    $site=@{Name=$SiteName;Bindings=$bindings}
-    $snapshot=Get-ClcIisBindingSnapshot $Manager $site -Planning -Hostname $Hostname
+
+    # Model the desired pair separately from IIS. Preview must never set a certificate on a live binding.
+    $http=@{Protocol='http';Host=$Hostname;BindingInformation="*:80:$Hostname";EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,80)
+        SslFlags=0;CertificateHash=$null;CertificateStoreName=$null}
+    $tls=@{Protocol='https';Host=$Hostname;BindingInformation="*:443:$Hostname";EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,443)
+        SslFlags=1;CertificateHash=$null;CertificateStoreName='My'}
+    $hasHttp=$false
+    $hasTls=$false
+    if ($null -ne $Site) {
+        if ($null -eq $Site.Bindings) { Stop-ClcError Clc.HttpsBinding 'Could not inspect the recorded IIS bindings.' }
+        foreach ($entry in $Site.Bindings) {
+            if (-not $hasHttp -and $entry.Protocol -ieq 'http' -and $entry.BindingInformation -ieq $http.BindingInformation) {
+                $hasHttp=$true
+            } elseif (-not $hasTls -and $entry.Protocol -ieq 'https' -and $entry.BindingInformation -ieq $tls.BindingInformation -and
+                ([int]$entry.SslFlags -band 3) -eq 1) {
+                $hasTls=$true
+                $tls.SslFlags=[int]$entry.SslFlags
+                $tls.CertificateHash=$entry.CertificateHash
+                $tls.CertificateStoreName=$entry.CertificateStoreName
+                if (($tls.CertificateHash -or $tls.CertificateStoreName) -and $tls.CertificateStoreName -ine 'My') {
+                    Stop-ClcError Clc.HttpsBinding "Verify the certificate store for '$Hostname'. Expected LocalMachine\My."
+                }
+            } else {
+                Stop-ClcError Clc.HttpsBinding "Unexpected binding on '$SiteName'. ConfigureHttps accepts only HTTP '*:80:$Hostname' and SNI HTTPS '*:443:$Hostname'. Inspect IIS."
+            }
+        }
+    }
+    if ($Verify -and (-not $hasHttp -or -not $hasTls)) {
+        Stop-ClcError Clc.HttpsBinding 'Could not verify both committed HTTP and SNI HTTPS bindings.'
+    }
+    foreach ($other in $Manager.Sites) {
+        if ($other.Name -ieq $SiteName) { continue }
+        foreach ($listener in $other.Bindings) {
+            if ($listener.Protocol -ieq 'http' -and $listener.EndPoint.Port -eq 80 -and
+                (ConvertTo-ClcBindingHostname $listener.Host) -ceq $Hostname) {
+                Stop-ClcError Clc.HttpsBinding "Resolve the conflicting HTTP binding for '$Hostname' on port 80 on another site."
+            }
+        }
+    }
+    $assigned=[bool]$tls.CertificateHash
+    Assert-ClcTlsRegistrationAvailable $tls -ExpectSni:$assigned
+    if (-not $assigned -and -not $Verify) {
+        $certificate=Resolve-ClcHttpsCertificate $Hostname -AllowMissing
+        if ($certificate) {
+            $tls.CertificateHash=[Convert]::FromHexString($certificate.thumbprint)
+            $tls.CertificateStoreName='My'
+        }
+    }
+    $bindings=@($http,$tls)
+    $snapshot=Get-ClcIisBindingSnapshot $Manager @{Name=$SiteName;Bindings=$bindings} -Planning -Hostname $Hostname -AllowUnassigned
     if ($snapshot.findings.Count) { Stop-ClcError Clc.HttpsBinding ($snapshot.findings.message -join ' ') }
-    foreach ($binding in $bindings) { Assert-ClcTlsRegistrationAvailable $binding }
-    return @{bindings=$bindings;snapshot=$snapshot}
+    $summary=$snapshot.https
+    $summary.httpAction=if ($hasHttp) { 'Preserve' } else { 'Create' }
+    $summary.action=if ($hasTls) { 'Preserve' } else { 'Create' }
+    $summary.certificateAction=if ($assigned) { 'Preserve' } elseif ($tls.CertificateHash) { 'Assign' } else { 'Defer' }
+    return @{bindings=$bindings;snapshot=$snapshot;changes=(-not $hasHttp -or -not $hasTls -or $summary.certificateAction -eq 'Assign')}
 }
 
 function Assert-ClcInitialBindingState {
@@ -171,16 +224,22 @@ function Assert-ClcInitialBindingState {
 }
 
 function Get-ClcExistingHttps {
-    param($Manager,$Site,[string] $Hostname,[string] $ExpectedThumbprint)
-    $snapshot=Get-ClcIisBindingSnapshot $Manager $Site -Hostname $Hostname
-    if ($snapshot.findings.Count) { Stop-ClcError Clc.HttpsBinding ($snapshot.findings.message -join ' ') }
-    if ($ExpectedThumbprint) {
-        if ($Site.Bindings.Count -ne 1 -or $snapshot.https.certificateThumbprint -cne $ExpectedThumbprint) {
-            Stop-ClcError Clc.HttpsBinding 'The committed HTTPS binding differs from the commissioning plan. Inspect IIS and HTTP.sys.'
-        }
-        $snapshot.https.action='Created'
+    param($Manager,$Site,[string] $Hostname,$Plan)
+    if ($null -eq $Plan) {
+        $snapshot=Get-ClcIisBindingSnapshot $Manager $Site -Hostname $Hostname
+        if ($snapshot.findings.Count) { Stop-ClcError Clc.HttpsBinding ($snapshot.findings.message -join ' ') }
+        return $snapshot.https
     }
-    return $snapshot.https
+    $observed=Get-ClcBindingPlan $Manager $Site.Name $Hostname -Site $Site -Verify
+    $summary=$observed.snapshot.https
+    $expected=$Plan.snapshot.https
+    if ($summary.certificateThumbprint -cne $expected.certificateThumbprint -or $observed.bindings[1].SslFlags -ne $Plan.bindings[1].SslFlags) {
+        Stop-ClcError Clc.HttpsBinding 'The committed HTTPS binding differs from the commissioning plan. Inspect IIS and HTTP.sys.'
+    }
+    if ($expected.httpAction -eq 'Create') { $summary.httpAction='Created' }
+    if ($expected.action -eq 'Create') { $summary.action='Created' }
+    if ($expected.certificateAction -eq 'Assign') { $summary.certificateAction='Assigned' }
+    return $summary
 }
 
 function Add-ClcPlannedBindings {
@@ -193,18 +252,35 @@ function Add-ClcPlannedBindings {
             if ($null -ne $State) {
                 Assert-ClcIisOwnership $live $Target $resources
                 Assert-ClcIisPhysicalIsolation $live $Target
-                if ($resources.site.Id -ne $Target.siteId -or $resources.site.Bindings.Count) {
+                if ($resources.site.Id -ne $Target.siteId) {
                     Stop-ClcError Clc.HttpsBinding 'The site or binding list changed. Inspect IIS and repeat Preview.'
                 }
                 Assert-ClcInitialBindingState $live $resources $State
             } elseif ($null -ne $resources.site -or $null -ne $resources.pool) {
                 Stop-ClcError Clc.IisConflict 'The site or pool appeared during commissioning. Inspect IIS.'
             }
-            $current=Get-ClcBindingPlan $live $Target.siteName $Hostname
-            if ($current.snapshot.https.certificateThumbprint -cne $Plan.snapshot.https.certificateThumbprint) {
-                Stop-ClcError Clc.HttpsBinding 'Certificate selection changed during commissioning. Inspect the store and repeat Preview.'
+            $current=Get-ClcBindingPlan $live $Target.siteName $Hostname -Site $resources.site
+            $expected=$Plan.snapshot.https
+            foreach ($field in 'httpAction','action','certificateAction','certificateThumbprint') {
+                if ($current.snapshot.https[$field] -cne $expected[$field] -or $current.bindings[1].SslFlags -ne $Plan.bindings[1].SslFlags) {
+                    Stop-ClcError Clc.HttpsBinding 'Binding or certificate selection changed during commissioning. Inspect IIS and the store and repeat Preview.'
+                }
             }
         } finally { $live.Dispose() }
+        if ($expected.httpAction -eq 'Create') { $null=$Site.Bindings.Add($Plan.bindings[0].BindingInformation,'http') }
+        $tls=$Plan.bindings[1]
+        if ($expected.action -eq 'Create') {
+            $binding=$Site.Bindings.Add($tls.BindingInformation,'https')
+            $binding.SslFlags=$tls.SslFlags
+        } else {
+            $binding=$Site.Bindings | Where-Object Protocol -eq 'https'
+        }
+        if ($expected.certificateAction -eq 'Assign') {
+            Assert-ClcTlsRegistrationAvailable $tls
+            $binding.CertificateStoreName=$tls.CertificateStoreName
+            $binding.CertificateHash=$tls.CertificateHash
+        }
+        return
     }
     foreach ($binding in $Plan.bindings) {
         Assert-ClcTlsRegistrationAvailable $binding
@@ -213,19 +289,19 @@ function Add-ClcPlannedBindings {
 }
 
 function Assert-ClcTlsRegistrationAvailable {
-    param($Binding)
+    param($Binding,[switch] $ExpectSni)
     try {
         $port=$Binding.EndPoint.Port
         $address=$Binding.EndPoint.Address
         $ips=@($address,[ipaddress]::Any,[ipaddress]::IPv6Any)
         if ($address.Equals([ipaddress]::Any) -or $address.Equals([ipaddress]::IPv6Any)) { $ips+=@(Get-ClcLocalUnicastAddresses) }
-        $occupied=[Clc.Commissioning.Native]::HasTlsRegistration($address,$port,$Binding.Host)
+        $occupied=[Clc.Commissioning.Native]::HasTlsRegistration($address,$port,$Binding.Host,[bool]$ExpectSni)
         foreach ($ip in ($ips | Sort-Object -Property { $_.ToString() } -Unique)) {
             if ($occupied) { break }
             $occupied=[Clc.Commissioning.Native]::HasTlsRegistration($ip,$port,$null)
         }
     } catch { Stop-ClcError Clc.HttpsBinding 'Could not inspect the existing HTTP.sys TLS registrations. Check them locally before commissioning HTTPS.' }
-    if ($occupied) { Stop-ClcError Clc.HttpsBinding 'A requested HTTPS listener already has an HTTP.sys TLS registration. Check hostname, IP and Centralized Certificate Store entries and resolve the ownership conflict before commissioning.' }
+    if ($occupied) { Stop-ClcError Clc.HttpsBinding 'The HTTP.sys TLS registrations differ from the expected IIS ownership. Check hostname, IP and Centralized Certificate Store entries and resolve the ownership conflict before commissioning.' }
 }
 
 function Set-ClcIisCommissioning {

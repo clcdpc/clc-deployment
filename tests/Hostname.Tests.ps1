@@ -17,6 +17,9 @@ BeforeAll {
             return $request.CreateSelfSigned($date.AddDays($From),$date.AddDays($Until))
         } finally { $key.Dispose() }
     }
+    function New-TestHttp {
+        @{Protocol='http';Host='app.example.org';BindingInformation='*:80:app.example.org';EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,80)}
+    }
     function New-TestBinding($Name='app.example.org') {
         @{Protocol='https';Host=$Name;BindingInformation="*:443:$Name";EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,443)
             SslFlags=1;CertificateStoreName='My';CertificateHash=[byte[]]::new(20)}
@@ -117,6 +120,30 @@ Describe 'Installed certificate qualification with ephemeral keys' {
         { Invoke-TestPrivate Resolve-ClcHttpsCertificate @('app.example.org',$binding) } | Should -Throw '*bound*missing*'
     }
 
+    It 'defers absent or unsuitable candidates only during standard commissioning' {
+        Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment { [ipaddress]::Loopback }
+        Mock Assert-ClcTlsRegistrationAvailable -ModuleName Clc.Deployment {}
+        foreach ($case in 'empty','unsuitable') {
+            if ($case -eq 'unsuitable') { $inventory=@((New-TestCertificate -Until -1),(New-TestCertificate 'other.example.org'),(New-TestCertificate)) }
+            $plan=Invoke-TestPrivate Get-ClcBindingPlan @(@{Sites=@()},'probe','app.example.org')
+            $plan.bindings.BindingInformation | Should -Be @('*:80:app.example.org','*:443:app.example.org')
+            $plan.snapshot.https.validation | Should -Be Deferred
+            $plan.snapshot.https.certificateThumbprint | Should -BeNullOrEmpty
+            $plan.snapshot.valid | Should -Be 0
+            $inventory=@()
+        }
+        $explicit=@(@{hostname='app.example.org';certificateThumbprint='A'*40})
+        { Invoke-TestPrivate Get-ClcBindingPlan @(@{Sites=@()},'probe','',$explicit) } | Should -Throw '*bound certificate*missing*'
+        Mock Get-ClcMachineCertificates -ModuleName Clc.Deployment { throw 'private native details' }
+        { Invoke-TestPrivate Get-ClcBindingPlan @(@{Sites=@()},'probe','app.example.org') } | Should -Throw '*Could not inspect LocalMachine*'
+    }
+
+    It 'blocks a broken chain inspection even when automatic selection may defer' {
+        $inventory=@((New-TestCertificate))
+        Mock Test-ClcBindingTrust -ModuleName Clc.Deployment { throw 'chain engine unavailable' }
+        { & (Get-Module Clc.Deployment) { Resolve-ClcHttpsCertificate app.example.org -AllowMissing } } | Should -Throw '*Could not inspect LocalMachine*'
+    }
+
     It 'refuses ambiguous thumbprint matches during explicit qualification' {
         Mock Test-ClcBindingTrust -ModuleName Clc.Deployment { $true }
         $cert=New-TestCertificate
@@ -205,11 +232,13 @@ Describe 'Binding-only commissioning on a recorded target' {
         Write-TestJson $layout.hostRecord $target
         Write-TestJson $layout.state @{schemaVersion=2;recordKind='state';applicationId='probe';targetId='probe-dev';current=$null;pending=$null}
         $app=@{Path='/';ApplicationPoolName='probe';VirtualDirectories=@{'/'=@{PhysicalPath=$layout.application;Path='/'}}}
-        $site=@{Name='probe';Id=1;Bindings=@();Applications=@{'/'=$app}}
+        $site=@{Name='probe';Id=1;Bindings=[Collections.ArrayList]::new();Applications=@{'/'=$app}}
         Add-Member ScriptMethod Add {
-            param($info,$hash,$store,$flags)
-            $global:ClcBindingTest.added=@{BindingInformation=$info;Host=$info.Split(':')[2];Protocol='https'
-                CertificateHash=$hash;CertificateStoreName=$store;SslFlags=$flags;EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,443)}
+            param($info,$protocol)
+            if (-not $global:ClcBindingTest.Contains('added')) { $global:ClcBindingTest.added=@() }
+            $global:ClcBindingTest.added+=@{BindingInformation=$info;Host=$info.Split(':')[2];Protocol=$protocol
+                CertificateHash=$null;CertificateStoreName=$null;SslFlags=0;EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,[int]$info.Split(':')[1])}
+            return $global:ClcBindingTest.added[-1]
         } -InputObject $site.Bindings -Force
         $global:ClcBindingTest=@{site=$site;commits=0;fail=$false}
         $manager=[pscustomobject]@{Sites=@($site)}
@@ -217,7 +246,10 @@ Describe 'Binding-only commissioning on a recorded target' {
         $manager | Add-Member ScriptMethod CommitChanges {
             $global:ClcBindingTest.commits++
             if ($global:ClcBindingTest.fail) { throw 'private native diagnostic' }
-            $global:ClcBindingTest.site.Bindings=@($global:ClcBindingTest.added)
+            if ($global:ClcBindingTest.Contains('added')) {
+                $global:ClcBindingTest.site.Bindings.AddRange($global:ClcBindingTest.added)
+                $global:ClcBindingTest.Remove('added')
+            }
         }
         Mock Open-ClcIis -ModuleName Clc.Deployment { $manager }
         Mock Get-ClcHostingRuntime -ModuleName Clc.Deployment { 'fixture' }
@@ -244,7 +276,9 @@ Describe 'Binding-only commissioning on a recorded target' {
         (Get-TestTreeHashes $layout.root) | Should -BeExactly $before
         $global:ClcBindingTest.commits | Should -Be 0
         (Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps).https.action | Should -Be Created
-        $site.Bindings[0].BindingInformation | Should -BeExactly '*:443:app.example.org'
+        $site.Bindings.BindingInformation | Should -Be @('*:80:app.example.org','*:443:app.example.org')
+        $site.Bindings[1].SslFlags | Should -Be 1
+        [Convert]::ToHexString($site.Bindings[1].CertificateHash) | Should -BeExactly ('A'*40)
         (Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps).https.action | Should -Be Preserve
         $global:ClcBindingTest.commits | Should -Be 1
         $after=Get-TestTreeHashes $layout.root | ConvertFrom-Json -AsHashtable
@@ -253,11 +287,51 @@ Describe 'Binding-only commissioning on a recorded target' {
         Should -Invoke Get-ClcIisState -ModuleName Clc.Deployment -ParameterFilter { -not $UnboundInitialization } -Times 2 -Exactly
     }
 
+    It 'preserves the existing <Protocol> binding and completes its pair' -ForEach @(
+        @{Protocol='http'},@{Protocol='https'}
+    ) {
+        $kept=if ($Protocol -eq 'http') { New-TestHttp } else { New-TestBinding }
+        $site.Bindings.AddRange(@($kept))
+        $preview=Initialize-ClcDeploymentHost @inputs -Operation Preview
+        $preview.https.httpAction | Should -Be $(if ($Protocol -eq 'http') { 'Preserve' } else { 'Create' })
+        $site.Bindings.Count | Should -Be 1
+        $result=Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps
+        $result.created.Count | Should -Be 1
+        $site.Bindings.Count | Should -Be 2
+        [object]::ReferenceEquals($site.Bindings[0],$kept) | Should -BeTrue
+        (Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps).status | Should -Be AlreadyInitialized
+        $global:ClcBindingTest.commits | Should -Be 1
+    }
+
+    It 'keeps unassigned SNI until explicit completion and never replaces a bound certificate' {
+        Mock Resolve-ClcHttpsCertificate -ModuleName Clc.Deployment -ParameterFilter { $AllowMissing } {}
+        $preview=Initialize-ClcDeploymentHost @inputs -Operation Preview
+        $preview.https.certificateAction | Should -Be Defer
+        $preview.administratorActions -join ' ' | Should -Match 'win-acme'
+        $site.Bindings.Count | Should -Be 0
+        $result=Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps
+        $result.https.validation | Should -Be Deferred
+        $result.https.sni | Should -BeTrue
+        $site.Bindings[1].CertificateHash | Should -BeNullOrEmpty
+        $site.Bindings[1].CertificateStoreName | Should -BeNullOrEmpty
+        (Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps).status | Should -Be AlreadyInitialized
+        $global:ClcBindingTest.commits | Should -Be 1
+        Mock Resolve-ClcHttpsCertificate -ModuleName Clc.Deployment -ParameterFilter { $AllowMissing } {
+            @{thumbprint='A'*40;expires=[DateTime]::UtcNow.AddDays(10)}
+        }
+        (Initialize-ClcDeploymentHost @inputs -Operation Preview).https.certificateAction | Should -Be Assign
+        $site.Bindings[1].CertificateHash | Should -BeNullOrEmpty
+        (Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps).https.certificateAction | Should -Be Assigned
+        [Convert]::ToHexString($site.Bindings[1].CertificateHash) | Should -BeExactly ('A'*40)
+        (Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps).https.certificateAction | Should -Be Preserve
+        $global:ClcBindingTest.commits | Should -Be 2
+    }
+
     It 'refuses <Condition> without changing IIS' -ForEach @(
         @{Condition='target'},@{Condition='site id'},@{Condition='root'},@{Condition='pool'},@{Condition='workers'},
         @{Condition='startup'},@{Condition='running'},@{Condition='pending'},@{Condition='deployed'},@{Condition='busy'},
         @{Condition='unexpected'},@{Condition='HTTP.sys'},@{Condition='centralized'},@{Condition='changed selection'},
-        @{Condition='changed binding'},@{Condition='missing certificate'}
+        @{Condition='changed binding'},@{Condition='inspection failure'},@{Condition='HTTP conflict'},@{Condition='extra'},@{Condition='HTTPS conflict'}
     ) {
         $held=$null
         switch ($Condition) {
@@ -286,7 +360,10 @@ Describe 'Binding-only commissioning on a recorded target' {
                 }
             }
             'changed binding' { Mock Assert-ClcTlsRegistrationAvailable -ModuleName Clc.Deployment { $site.Bindings=@((New-TestBinding)) } }
-            'missing certificate' { Mock Resolve-ClcHttpsCertificate -ModuleName Clc.Deployment { Invoke-TestPrivate Stop-ClcError @('Clc.HttpsBinding','Missing certificate') } }
+            'HTTP conflict' { $manager.Sites+=@{Name='other';Bindings=@((New-TestHttp))} }
+            'HTTPS conflict' { $manager.Sites+=@{Name='other';Bindings=@((New-TestBinding))} }
+            'extra' { $site.Bindings=@((New-TestHttp),(New-TestBinding),(New-TestHttp)) }
+            'inspection failure' { Mock Resolve-ClcHttpsCertificate -ModuleName Clc.Deployment { Invoke-TestPrivate Stop-ClcError @('Clc.HttpsBinding','Certificate inspection failed') } }
         }
         try {
             $expected=switch ($Condition) {
