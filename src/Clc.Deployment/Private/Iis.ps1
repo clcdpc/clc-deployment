@@ -316,12 +316,14 @@ function Resolve-ClcHttpsCertificate {
     }
     $inventory=$null
     $best=$null
+    $matched=0
     $problems=[ordered]@{}
     try {
         $inventory=Get-ClcMachineCertificates $store
         foreach ($cert in $inventory) {
             $hash=$cert.Thumbprint.ToUpperInvariant()
             if ($wanted -and $wanted -cne $hash) { continue }
+            $matched++
             $problem=Get-ClcCertificateProblem $cert $Hostname
             if ($problem) { $problems[$problem]=$true; continue }
             $expires=$cert.NotAfter.ToUniversalTime()
@@ -334,6 +336,9 @@ function Resolve-ClcHttpsCertificate {
         }
     } catch { Stop-ClcError Clc.HttpsBinding "Could not inspect LocalMachine\$store for '$Hostname'. Check local certificate access." }
     finally { foreach ($cert in $inventory) { $cert.Dispose() } }
+    if ($wanted -and $matched -gt 1) {
+        Stop-ClcError Clc.HttpsBinding "Verify the ambiguous certificate thumbprint for '$Hostname' in LocalMachine\$store."
+    }
     if (-not $best) {
         $reason=if ($problems.Count) { $problems.Keys -join ', ' } else { 'certificate missing' }
         $which=if ($wanted) { "bound certificate $wanted" } else { 'certificate' }
@@ -360,14 +365,16 @@ function Get-ClcIisBindingSnapshot {
     $https=$null
     if ($Hostname) {
         $matching=@($bindings | Where-Object {
-            $_.Host -ieq $Hostname -and $_.BindingInformation -ieq "*:443:$Hostname" -and
-                ($_.SslFlags -band 3) -eq 1 -and $_.CertificateStoreName -ieq 'My'
+            # Require SNI without CCS, preserving independent TLS tuning flags.
+            [string]::Equals($_.Host,$Hostname,[StringComparison]::OrdinalIgnoreCase) -and
+                [string]::Equals($_.BindingInformation,"*:443:$Hostname",[StringComparison]::OrdinalIgnoreCase) -and
+                $_.EndPoint.Port -eq 443 -and ([int]$_.SslFlags -band 3) -eq 1 -and $_.CertificateStoreName -ieq 'My'
         })
         $others=@(foreach ($other in $Manager.Sites) {
             if ($other.Name -ieq $Site.Name) { continue }
             foreach ($listener in $other.Bindings) {
                 if ($listener.Protocol -ieq 'https' -and $listener.EndPoint.Port -eq 443 -and
-                    ((ConvertTo-ClcBindingHostname $listener.Host) -ceq $Hostname -or ($Planning -and ($listener.SslFlags -band 2)))) {
+                    ((ConvertTo-ClcBindingHostname $listener.Host) -ceq $Hostname -or ($Planning -and ([int]$listener.SslFlags -band 2)))) {
                     $other.Name
                 }
             }
@@ -376,11 +383,14 @@ function Get-ClcIisBindingSnapshot {
             $findings+=@{code='Clc.HttpsBinding';message="Resolve conflicting IIS HTTPS or centralized certificate bindings for '$Hostname' on port 443 on another site."}
         }
         if ($matching.Count -ne 1) {
-            $actual=@($bindings | ForEach-Object { ConvertTo-ClcBindingHostname $_.Host } | Select-Object -First 5) -join ', '
-            $findings+=@{code='Clc.HttpsBinding';message="Expected HTTPS '*:443:$Hostname' with SNI and LocalMachine\My on '$($Site.Name)'. Observed HTTPS names [$actual]. Check CLC_HOSTNAME and IIS."}
+            $actual=@($bindings | Select-Object -First 5 | ForEach-Object {
+                $dns=ConvertTo-ClcBindingHostname $_.Host
+                "$dns port $($_.EndPoint.Port) SNI $([bool]([int]$_.SslFlags -band 1))"
+            }) -join ', '
+            $findings+=@{code='Clc.HttpsBinding';message="Expected HTTPS '*:443:$Hostname' with SNI and LocalMachine\My on '$($Site.Name)'. Observed HTTPS bindings [$actual]. Check CLC_HOSTNAME and IIS."}
         }
         # Only the intended binding can establish readiness, even if aliases are healthy.
-        $bindingsToCheck=$matching
+        if ($findings.Count) { $bindingsToCheck=@() } else { $bindingsToCheck=$matching }
     } else { $bindingsToCheck=$bindings }
     foreach ($binding in $bindingsToCheck) {
         $name=ConvertTo-ClcBindingHostname $binding.Host

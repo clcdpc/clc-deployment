@@ -117,6 +117,15 @@ Describe 'Installed certificate qualification with ephemeral keys' {
         { Invoke-TestPrivate Resolve-ClcHttpsCertificate @('app.example.org',$binding) } | Should -Throw '*bound*missing*'
     }
 
+    It 'refuses ambiguous thumbprint matches during explicit qualification' {
+        Mock Test-ClcBindingTrust -ModuleName Clc.Deployment { $true }
+        $cert=New-TestCertificate
+        $inventory=@($cert,[X509Certificate2]::new($cert))
+        $binding=New-TestBinding
+        $binding.CertificateHash=$cert.GetCertHash()
+        { Invoke-TestPrivate Resolve-ClcHttpsCertificate @('app.example.org',$binding) } | Should -Throw '*ambiguous*'
+    }
+
     It 'accepts an externally renewed bound certificate without preferring a newer one' {
         Mock Test-ClcBindingTrust -ModuleName Clc.Deployment { $true }
         $binding=New-TestBinding
@@ -144,6 +153,25 @@ Describe 'Standard IIS binding and local readiness' {
         $snapshot.https.action | Should -Be Preserve
         $site.Bindings.Count | Should -Be 2
     }
+    It 'fails readiness when only the alias would return the correct identity' {
+        $snapshot=& (Get-Module Clc.Deployment) { param($m,$s) Get-ClcIisBindingSnapshot $m $s -Hostname app.example.org } $manager $site
+        $clock=@{ElapsedMilliseconds=0}
+        $body=[IO.File]::ReadAllBytes((Join-Path $script:FixtureRoot 'readiness.json'))
+        $ready=[Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json
+        $manifest=@{applicationId=$ready.applicationId;releaseId=$ready.releaseId;source=@{commit=$ready.sourceCommit}}
+        $context=@{bindings=$snapshot;target=@{siteName='probe'};environment=$ready.runtimeEnvironment;readiness=$null}
+        Mock Start-ClcReadinessClock -ModuleName Clc.Deployment { $clock }
+        Mock Invoke-ClcReadinessRequests -ModuleName Clc.Deployment {
+            $clock.ElapsedMilliseconds=120000
+            foreach ($url in $Endpoints.Keys) {
+                @{Accepted=$url.Contains('alias.example.org');Bytes=$body;Status='TlsFailure'}
+            }
+        }
+        Mock Get-ClcLiveIisState -ModuleName Clc.Deployment { @{siteState='Started';poolState='Started';workerCount=1} }
+        { Invoke-TestPrivate Wait-ClcApplicationReady @($context,$manifest) } | Should -Throw '*app.example.org/health/ready*TlsFailure*'
+        $context.readiness | Should -BeNullOrEmpty
+    }
+
     It 'rejects <Change> despite a second usable hostname' -ForEach @(
         @{Change='wrong host'},@{Change='no SNI'},@{Change='CCS'},@{Change='HTTP'},@{Change='address'},
         @{Change='port'},@{Change='store'},@{Change='other site'},@{Change='no local endpoint'}
@@ -261,7 +289,15 @@ Describe 'Binding-only commissioning on a recorded target' {
             'missing certificate' { Mock Resolve-ClcHttpsCertificate -ModuleName Clc.Deployment { Invoke-TestPrivate Stop-ClcError @('Clc.HttpsBinding','Missing certificate') } }
         }
         try {
-            { Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps } | Should -Throw -ErrorId 'Clc.*'
+            $expected=switch ($Condition) {
+                'target' { 'Clc.TargetMismatch*' }
+                'busy' { 'Clc.DeploymentLocked*' }
+                { $_ -in 'site id','root','pool' } { 'Clc.IisConflict*' }
+                { $_ -in 'workers','startup','running' } { 'Clc.IisStateUnknown*' }
+                { $_ -in 'pending','deployed' } { 'Clc.InvalidState*' }
+                default { 'Clc.HttpsBinding*' }
+            }
+            { Initialize-ClcDeploymentHost @inputs -Operation ConfigureHttps } | Should -Throw -ErrorId $expected
             $global:ClcBindingTest.commits | Should -Be 0
             $global:ClcBindingTest.Contains('added') | Should -BeFalse
         } finally { if ($held) { $held.Dispose() } }

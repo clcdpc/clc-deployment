@@ -163,7 +163,9 @@ function Open-ClcHostContext {
         } catch {
             $findings+=@{code='Clc.RuntimeIdentity';message="Configure the expected SpecificUser account for '$($target.applicationPoolName)' in IIS Manager."}
         }
-        $iis=Get-ClcIisState $manager $resources
+        # Keep the missing-hostname finding when an unbound site has no runtime object.
+        $unbound=$Hostname -and $resources.site.Bindings.Count -eq 0
+        $iis=Get-ClcIisState $manager $resources -UnboundInitialization:$unbound
         $stopSeconds=[int][Math]::Clamp([Math]::Ceiling($resources.pool.ProcessModel.ShutdownTimeLimit.TotalSeconds)+5,60,605)
         $warning=if ($ObserveEnvironment) { Get-ClcIisEnvironmentMismatch $manager $resources $RuntimeEnvironment }
         return @{bindings=$bindings;target=$target;layout=$layout;siteId=$target.siteId;dotnet=$dotnet;environment=$RuntimeEnvironment;

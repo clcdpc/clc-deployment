@@ -49,7 +49,7 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
             } -PassThru
         }
         Mock Get-ClcIisResources -ModuleName Clc.Deployment {
-            @{site=@{Id=1};pool=@{ProcessModel=@{IdentityType='SpecificUser';UserName='test-worker';ShutdownTimeLimit=[TimeSpan]::FromSeconds(30)}}}
+            @{site=@{Id=1;Bindings=@()};pool=@{ProcessModel=@{IdentityType='SpecificUser';UserName='test-worker';ShutdownTimeLimit=[TimeSpan]::FromSeconds(30)}}}
         }
         Mock Assert-ClcIisOwnership -ModuleName Clc.Deployment {}
         Mock Assert-ClcIisPhysicalIsolation -ModuleName Clc.Deployment {}
@@ -92,6 +92,16 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
     }
 
     AfterEach { Remove-Variable -Name ClcLifecycle -Scope Global -ErrorAction SilentlyContinue }
+
+    It 'reports hostname validation on success without pinning it in the receipt' {
+        Mock Get-ClcIisBindingSnapshot -ModuleName Clc.Deployment -ParameterFilter { $Hostname -ceq 'app.example.org' } {
+            @{findings=@();configured=1;valid=1;https=@{hostname=$Hostname;certificateThumbprint='F'*40}}
+        }
+        $candidate=New-LifecycleRelease 1
+        $result=Invoke-ClcIisDeployment @candidate -Hostname app.example.org
+        $result.https.hostname | Should -BeExactly 'app.example.org'
+        (Get-Content $layout.state -Raw) | Should -Not -Match 'app.example.org|certificateThumbprint'
+    }
 
     It 'blocks hostname drift before staging, validation, intent or IIS shutdown' {
         Mock Get-ClcIisBindingSnapshot -ModuleName Clc.Deployment -ParameterFilter { $Hostname -ceq 'app.example.org' } {
