@@ -143,11 +143,18 @@ namespace Clc.Lifecycle.V2 {
             return "\"" + value + new string('\\', value.Length-value.TrimEnd('\\').Length) + "\"";
         }
 
-        private static SafeFileHandle Start(string executable, string[] args, SafeFileHandle job, IntPtr input, IntPtr output, IntPtr error) {
+        private static string WindowsEnvironment() {
+            string windows=Path.GetDirectoryName(Environment.SystemDirectory);
+            if (!Path.IsPathFullyQualified(windows)) { throw new ArgumentException("Windows directory unavailable."); }
+            // StringToHGlobalUni supplies the second terminating NUL.
+            return $"SystemRoot={windows}\0WINDIR={windows}\0";
+        }
+
+        private static SafeFileHandle Start(string executable, string[] args, SafeFileHandle job, IntPtr input, IntPtr output, IntPtr error,
+            string environmentBlock) {
             var command=new StringBuilder(Quote(executable));
             foreach (var arg in args) command.Append(' ').Append(Quote(arg));
             string directory=Path.GetDirectoryName(Path.IsPathFullyQualified(args[0]) ? args[0] : executable);
-            string windows=Environment.GetFolderPath(Environment.SpecialFolder.Windows);
             nuint size=0;
             InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref size);
             if (size==0) throw new Win32Exception();
@@ -156,7 +163,7 @@ namespace Clc.Lifecycle.V2 {
             try {
                 attributes=Marshal.AllocHGlobal(checked((int)size));
                 values=Marshal.AllocHGlobal(4*IntPtr.Size);
-                environment=Marshal.StringToHGlobalUni($"SystemRoot={windows}\0WINDIR={windows}\0\0");
+                environment=Marshal.StringToHGlobalUni(environmentBlock);
                 if (!InitializeProcThreadAttributeList(attributes, 2, 0, ref size)) throw new Win32Exception();
                 initialized=true;
                 Marshal.WriteIntPtr(values, 0, input);
@@ -195,7 +202,20 @@ namespace Clc.Lifecycle.V2 {
             return buffer.ToArray();
         }
 
-        public static ProcessOutput Run(string executable, string[] args, int limit, int milliseconds, CancellationToken cancellation=default) {
+        public static ProcessOutput Run(string executable, string[] args, int limit, int milliseconds, CancellationToken cancellation=default) =>
+            RunCore(executable, args, limit, milliseconds, cancellation, WindowsEnvironment());
+
+        public static Task<ProcessOutput> RunValidationAsync(string executable, string[] args, string programData, int limit, int milliseconds,
+            CancellationToken cancellation) {
+            if (string.IsNullOrEmpty(programData) || !Path.IsPathFullyQualified(programData) || programData.Contains('\0')) {
+                throw new ArgumentException("Invalid ProgramData directory.");
+            }
+            string block=$"ProgramData={programData}\0" + WindowsEnvironment();
+            return Task.Run(() => RunCore(executable, args, limit, milliseconds, cancellation, block), cancellation);
+        }
+
+        private static ProcessOutput RunCore(string executable, string[] args, int limit, int milliseconds, CancellationToken cancellation,
+            string environmentBlock) {
             cancellation.ThrowIfCancellationRequested();
             var clock=Stopwatch.StartNew();
             using var job=CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
@@ -206,7 +226,7 @@ namespace Clc.Lifecycle.V2 {
             using var output=new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
             using var errors=new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
             using var process=Start(executable, args, job, input.ClientSafePipeHandle.DangerousGetHandle(),
-                output.ClientSafePipeHandle.DangerousGetHandle(), errors.ClientSafePipeHandle.DangerousGetHandle());
+                output.ClientSafePipeHandle.DangerousGetHandle(), errors.ClientSafePipeHandle.DangerousGetHandle(), environmentBlock);
             try {
                 input.DisposeLocalCopyOfClientHandle();
                 input.Dispose();
@@ -244,9 +264,6 @@ namespace Clc.Lifecycle.V2 {
                 StopJob(job);
             }
         }
-
-        public static Task<ProcessOutput> RunAsync(string executable, string[] args, int limit, int milliseconds, CancellationToken cancellation) =>
-            Task.Run(() => Run(executable, args, limit, milliseconds, cancellation), cancellation);
     }
 }
 '@

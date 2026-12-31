@@ -23,6 +23,28 @@ $null=[IO.Directory]::CreateDirectory((Join-Path $Work 'Lib'))
 '@.Replace('VERSION',$Version))
 [IO.File]::WriteAllText((Join-Path $Work 'App/Program.cs'), @'
 using Clc.Deployment.AspNetCore;
+if (ClcDeploymentValidator.TryRun(args, request =>
+{
+    var data = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+    if (!Path.IsPathFullyQualified(data) || Environment.GetEnvironmentVariable("ProgramData") is null)
+    {
+        return "ProgramData.Unavailable";
+    }
+    var expected = Path.Combine(data, "clc-webhook", "Config", "application.json");
+    if (!expected.Equals(request.ConfigurationPath, StringComparison.OrdinalIgnoreCase)) { return "Configuration.WrongPath"; }
+    var windows = Path.GetDirectoryName(Environment.SystemDirectory);
+    if (Environment.GetEnvironmentVariable("ProgramData") != data ||
+        Environment.GetEnvironmentVariable("SystemRoot") != windows || Environment.GetEnvironmentVariable("WINDIR") != windows ||
+        Environment.GetEnvironmentVariables().Count != 3) { return "Environment.Unexpected"; }
+    // The machine-root probe never opens a real application file.
+    if (request.RuntimeEnvironment == "Staging") { return null; }
+    using var config = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(request.ConfigurationPath));
+    return config.RootElement.GetProperty("allowed").GetBoolean() ? null : "Configuration.Disabled";
+}, Console.Out, out var exitCode))
+{
+    Environment.ExitCode = exitCode;
+    return;
+}
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddClcDeployment();
 var app = builder.Build();
@@ -42,6 +64,7 @@ function Publish-Fixture([string[]] $Properties,[switch] $Invalid) {
 if ($LASTEXITCODE) { throw 'Isolated restore failed.' }
 Publish-Fixture
 $entry=Join-Path $publish 'App.dll'
+& "$PSScriptRoot/Test-ValidationEnvironment.ps1" -DotnetPath $DotnetPath -Stage $publish -Work $Work
 $local=Get-ClcEmbeddedMetadata $entry
 if ($local['Clc.IdentityKind'] -cne 'Synthetic' -or $local['Clc.ApplicationId'] -cne 'webhook') { throw 'Ordinary Release build acquired deployment identity.' }
 $release=@('-p:ClcIdentityKind=Release','-p:ClcExpectedApplicationId=webhook')

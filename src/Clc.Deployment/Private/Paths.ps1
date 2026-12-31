@@ -27,18 +27,6 @@ namespace Clc.Deployment {
         [DllImport("kernel32.dll", SetLastError=true)]
         private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out FileStandardInfo info, uint size);
 
-        [DllImport("shell32.dll", ExactSpelling=true)]
-        private static extern int SHGetKnownFolderPath(in Guid id, uint flags, IntPtr token, out IntPtr path);
-
-        public static string ProgramData() {
-            var id=new Guid("62AB5D82-FDC1-4DC3-A9DD-070D1D495D97");
-            Marshal.ThrowExceptionForHR(SHGetKnownFolderPath(in id,0x4000,IntPtr.Zero,out var path));
-            try {
-                var root=Marshal.PtrToStringUni(path) ?? throw new InvalidOperationException("ProgramData is unavailable.");
-                return root.Replace("%SystemDrive%",Environment.SystemDirectory.Substring(0,2),StringComparison.OrdinalIgnoreCase);
-            } finally { Marshal.FreeCoTaskMem(path); }
-        }
-
         public static string PhysicalPath(string path) {
             using var handle=CreateFile(path,0,7,IntPtr.Zero,3,0x02000000,IntPtr.Zero);
             if (handle.IsInvalid) throw new Win32Exception();
@@ -147,11 +135,26 @@ function Test-ClcStorageEntry {
     return $null -ne (Get-ClcPathAttributes $Path)
 }
 
+function Get-ClcProgramDataSetting {
+    # The shell known-folder API can expand an inherited SystemDrive before returning the path.
+    $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList')
+    try { return ,$key.GetValue('ProgramData',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+    finally { if ($key) { $key.Dispose() } }
+}
+
 function Get-ClcProgramDataRoot {
-    $path=[Clc.Deployment.NativeStorage]::ProgramData()
-    if ($path.Contains('%')) { Stop-ClcError Clc.UnsafePath 'Could not identify the native ProgramData path.' }
-    Assert-ClcStoragePath $path -Directory
-    return $path
+    try {
+        $setting=Get-ClcProgramDataSetting
+        if ($setting -isnot [string]) { throw 'Missing ProgramData setting.' }
+        $drive=[IO.Path]::GetPathRoot([Environment]::SystemDirectory).TrimEnd('\')
+        $path=$setting.Replace('%SystemDrive%',$drive,[StringComparison]::OrdinalIgnoreCase)
+        if ($path.Contains('%')) { throw 'Unresolved ProgramData setting.' }
+        Assert-ClcStoragePath $path -Directory
+        return $path
+    } catch [Management.Automation.PipelineStoppedException] { throw }
+    catch {
+        Stop-ClcError Clc.UnsafePath 'Could not verify machine ProgramData. Check the Windows ProfileList ProgramData setting and access to its local NTFS directory without redirects.'
+    }
 }
 
 function Assert-ClcProtectedPath {

@@ -14,7 +14,9 @@ var configurationPath = Path.Combine(Environment.GetFolderPath(Environment.Speci
 
 if (args is ["--validate-deployment", "--configuration-path", var path, "--environment", var environment])
 {
-    var diagnostic = Validate(path, environment);
+    var diagnostic = Path.IsPathFullyQualified(configurationPath) && configurationPath.Equals(path, StringComparison.OrdinalIgnoreCase)
+        ? Validate(path, environment)
+        : "Configuration.WrongPath";
     Console.WriteLine(JsonSerializer.Serialize(new { validationContractVersion = 2, valid = diagnostic is null, diagnostic }));
     return diagnostic is null ? 0 : 1;
 }
