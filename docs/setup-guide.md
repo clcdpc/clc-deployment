@@ -70,7 +70,7 @@ ConfigureHttps refuses unexpected bindings. After an uncertain commit, inspect t
 A deferred standard certificate leaves both hostname bindings in IIS, with SNI enabled and no certificate registration for that name. **Do not deploy yet.**
 
 1. Verify the site and pool are stopped, automatic startup is disabled and the HTTP and HTTPS hostnames match the approved target.
-2. Manually start the site for commissioning. Run win-acme under the administrator's approved procedure. The toolkit never runs win-acme.
+2. Manually start the site for commissioning. Run win-acme under the administrator's approved procedure. The toolkit never runs win-acme. The disposable test models [self-hosted HTTP validation](https://www.win-acme.com/reference/plugins/validation/http/selfhosting) sharing port 80. If using file-based validation, verify that IIS serves the exact challenge bytes first. An empty site can return a successful status with an empty body.
 3. Confirm the valid certificate with its private key in `LocalMachine\My` and verify its assignment to the correct SNI binding in IIS and HTTP.sys.
 4. Stop the site and pool, confirm zero workers and leave automatic startup disabled.
 5. [Complete application provisioning](#complete-application-provisioning), run **Validate** and proceed with an authorized deployment only after it passes.

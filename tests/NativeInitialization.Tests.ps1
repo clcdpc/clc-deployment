@@ -43,8 +43,6 @@ BeforeAll {
         $target=Get-Content -LiteralPath $Layout.hostRecord -Raw | ConvertFrom-Json -AsHashtable
         $context=@{target=$target;siteId=$target.siteId;iisStopSeconds=60}
         # Simulate the administrator and external provisioner, without DNS or ACME traffic.
-        $path=Join-Path $Layout.application 'challenge.txt'
-        [IO.File]::WriteAllText($path,$Id)
         Invoke-TestPrivate Invoke-ClcIisChange @($context,'StartPool')
         Invoke-TestPrivate Invoke-ClcIisChange @($context,'StartSite')
         $null=Invoke-TestPrivate Wait-ClcIisState @($context,'Started')
@@ -52,33 +50,29 @@ BeforeAll {
         $handler.UseProxy=$false
         $handler.AllowAutoRedirect=$false
         $client=[Net.Http.HttpClient]::new($handler)
-        $clock=[Diagnostics.Stopwatch]::StartNew()
-        $deadline=[Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(120))
+        $listener=[Net.HttpListener]::new()
         try {
-            # A started pool can still be provisioning its first worker and user profile.
-            $client.Timeout=[Threading.Timeout]::InfiniteTimeSpan
+            # Match win-acme self-hosting. HTTP.sys routes this more specific prefix to
+            # the external provisioner while IIS keeps the hostname binding on port 80.
+            $prefix='/.well-known/acme-challenge/'
+            $listener.Prefixes.Add("http://${Hostname}:80$prefix")
+            $listener.Start()
+            $client.Timeout=[TimeSpan]::FromSeconds(30)
             $client.DefaultRequestHeaders.Host=$Hostname
-            $client.DefaultRequestHeaders.CacheControl=[Net.Http.Headers.CacheControlHeaderValue]::Parse('no-cache')
-            $attempt=0
-            do {
-                $attempt++
-                $response=$client.GetAsync('http://127.0.0.1/challenge.txt',$deadline.Token).GetAwaiter().GetResult()
-                try {
-                    $body=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-                    if ($attempt -le 3 -or $attempt % 10 -eq 0) {
-                        Write-Host "Challenge request $attempt returned HTTP $([int]$response.StatusCode) with $($response.Content.Headers.ContentLength) bytes."
-                    }
-                    $response.StatusCode | Should -Be OK
-                } finally { $response.Dispose() }
-                if ($body.Length) { break }
-                Start-Sleep -Milliseconds 500
-            } while (-not $deadline.IsCancellationRequested)
-            $body | Should -BeExactly $Id
-        } finally {
-            $deadline.Dispose()
-            $client.Dispose()
+            $request=$listener.GetContextAsync()
+            $download=$client.GetStringAsync("http://127.0.0.1$prefix$Id")
+            $challenge=$request.WaitAsync([TimeSpan]::FromSeconds(30)).GetAwaiter().GetResult()
+            $challenge.Request.UserHostName | Should -BeExactly $Hostname
+            $challenge.Request.RawUrl | Should -BeExactly "$prefix$Id"
+            $challenge.Response.Close([Text.Encoding]::ASCII.GetBytes($Id),$false)
+            $download.GetAwaiter().GetResult() | Should -BeExactly $Id
             $state=Invoke-TestPrivate Get-ClcLiveIisState @($context)
-            Write-Host "HTTP challenge elapsed $($clock.ElapsedMilliseconds) ms. Site $($state.siteState), pool $($state.poolState), workers $($state.workerCount)."
+            $state.siteState | Should -Be Started
+            $state.poolState | Should -Be Started
+            [Clc.Commissioning.Native]::HasTlsRegistration([ipaddress]::Any,443,$Hostname) | Should -BeFalse
+        } finally {
+            $listener.Close()
+            $client.Dispose()
         }
         $manager=Invoke-TestPrivate Open-ClcIis
         try {
@@ -88,8 +82,7 @@ BeforeAll {
             $manager.CommitChanges()
         } finally { $manager.Dispose() }
         Invoke-TestPrivate Stop-ClcApplication @($context)
-        [IO.File]::Delete($path)
-        Write-Host 'Manual start with unassigned SNI served the synthetic hostname challenge over local HTTP. External certificate assigned.'
+        Write-Host 'Started IIS with unassigned SNI, verified the exact self-hosted challenge on shared port 80, assigned the external certificate and stopped IIS.'
     }
 
     function Remove-NativeTestTarget($Inputs,$Layout) {
