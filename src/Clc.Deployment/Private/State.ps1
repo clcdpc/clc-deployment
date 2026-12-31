@@ -129,6 +129,9 @@ function Open-ClcDeploymentLock {
         $mode=if ($Probe) { 'Open' } else { 'OpenOrCreate' }
         $share=if ($Probe) { 'ReadWrite, Delete' } else { 'None' }
         $stream=[IO.File]::Open($path,$mode,'ReadWrite',$share)
+        if (-not [Clc.Deployment.NativeStorage]::HasSingleLink($stream.SafeFileHandle)) {
+            Stop-ClcError Clc.UnsafePath 'The deployment lock must not be a hard link.'
+        }
         if ($stream.Length -ne 0) { Stop-ClcError Clc.UnsafePath "Expected an empty lock file at '$path'. Preserve the unexpected file." }
         if (-not $Probe) {
             $held=$stream

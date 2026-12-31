@@ -45,7 +45,7 @@ try {
     } $root
     $context.environment='Production'
     $path=$context.layout.config
-    if ($path -cne (Join-Path $root 'clc-webhook/Config/application.json')) { throw 'Unexpected fixture path.' }
+    if ($path -cne (Join-Path $root 'clc/webhook/Config/application.json')) { throw 'Unexpected fixture path.' }
     $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
     [IO.File]::WriteAllText($path,'{"allowed":true}')
     Invoke-TestPrivate Invoke-ClcApplicationValidation @($context,$manifest,$Stage)

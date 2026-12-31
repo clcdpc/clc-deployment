@@ -82,6 +82,41 @@ BeforeAll {
         Write-Host 'Started IIS with unassigned SNI, verified the exact self-hosted challenge on shared port 80, assigned the external certificate and stopped IIS.'
     }
 
+    function Test-NativeLayoutMigration($Inputs,$Layout,$Sid) {
+        $id=$Inputs.ApplicationId
+        $flat=& (Get-Module Clc.Deployment) { param($Id) Get-ClcHostLayout $Id -Flat } $id
+        $backup=Join-Path $TestDrive 'flat-backup'
+        $migration=@{ApplicationId=$id;TargetId=$Inputs.TargetId;ExpectedRuntimeAccount=$Inputs.ExpectedRuntimeAccount;BackupRoot=$backup}
+        $move="$PSScriptRoot/../tools/Move-ClcDeploymentLayout.ps1"
+        foreach ($path in $Layout.parent,$Layout.root,$Layout.inbox,$Layout.deployment) {
+            $rules=@((Get-Acl $path).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
+                Where-Object { $_.IdentityReference.Value -eq $Sid })
+            if ($path -in $Layout.parent,$Layout.root) {
+                $rules.Count | Should -Be 1
+                $rules[0].InheritanceFlags | Should -Be None
+                $rules[0].FileSystemRights | Should -Be ([Security.AccessControl.FileSystemRights]'Traverse, ReadAttributes, Synchronize')
+            } else { $rules.Count | Should -Be 0 }
+        }
+        # Convert only this new disposable fixture to the v3 flat baseline.
+        $target=Get-Content $Layout.hostRecord -Raw | ConvertFrom-Json -AsHashtable
+        $target.applicationRoot=$flat.application
+        [IO.Directory]::Move($Layout.root,$flat.root)
+        Write-TestJson $flat.hostRecord $target
+        $manager=Invoke-TestPrivate Open-ClcIis
+        try {
+            $manager.Sites[$id].Applications['/'].VirtualDirectories['/'].PhysicalPath=$flat.application
+            $manager.CommitChanges()
+        } finally { $manager.Dispose() }
+        Invoke-TestPrivate New-ClcHostDirectory @($backup)
+        Get-ChildItem -LiteralPath $flat.root -Force | Copy-Item -Destination $backup -Recurse -Force
+        (& $move @migration -Operation Preview).deployed | Should -BeFalse
+        (& $move @migration -Operation Apply -MaintenanceConfirmed).status | Should -Be Migrated
+        (& $move @migration -Operation Apply -MaintenanceConfirmed -Rollback).status | Should -Be RolledBack
+        (& $move @migration -Operation Apply -MaintenanceConfirmed).status | Should -Be Migrated
+        $flat.root | Should -Not -Exist
+        Write-Host 'Migrated, reversed and reapplied a stopped flat target on disposable IIS.'
+    }
+
     function Remove-NativeTestTarget($Inputs,$Layout) {
         $target=@{siteName=$Inputs.ApplicationId;applicationPoolName=$Inputs.ApplicationId;applicationRoot=$Layout.application}
         $manager=Invoke-TestPrivate Open-ClcIis
@@ -102,8 +137,8 @@ BeforeAll {
             $manager.CommitChanges()
         } finally { $manager.Dispose() }
         $root=[IO.Path]::GetFullPath($Layout.root)
-        if ([IO.Path]::GetDirectoryName($root) -ine [Environment]::GetFolderPath('CommonApplicationData') -or
-            [IO.Path]::GetFileName($root) -cnotmatch '^clc-clc-probe-[a-f0-9]{10}$') { throw 'Unexpected native fixture cleanup path.' }
+        if ([IO.Path]::GetDirectoryName($root) -ine (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'clc') -or
+            [IO.Path]::GetFileName($root) -cnotmatch '^clc-probe-[a-f0-9]{10}$') { throw 'Unexpected native fixture cleanup path.' }
         if ([IO.Directory]::Exists($root)) { Remove-Item -LiteralPath $root -Recurse -Force }
     }
 }
@@ -176,6 +211,7 @@ Describe 'Disposable IIS commissioning and deployment' {
                         $bound=Initialize-ClcDeploymentHost @standard -Operation ConfigureHttps -Hostname $hostname
                         (Get-Acl $standardLayout.application).Sddl | Should -BeExactly $acl
                     }
+                    if ($id -eq $fresh) { Test-NativeLayoutMigration $standard $standardLayout $user.SID.Value }
                     $bound.https.action | Should -Be Created
                     $bound.https.httpAction | Should -Be $(if ($id -eq $httpOnly) { 'Preserve' } else { 'Created' })
                     $manager=Invoke-TestPrivate Open-ClcIis

@@ -21,7 +21,8 @@ BeforeAll {
 Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS target' {
     BeforeEach {
         $script:hostInput=@{ApplicationId='probe';TargetId='probe-dev';ExpectedRuntimeAccount='test-worker';RuntimeEnvironment='Production'}
-        $global:ClcLifecycle=@{root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName}
+        $global:ClcLifecycle=@{root=(Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))}
+        New-TestPrivateDirectory $global:ClcLifecycle.root
         Mock Get-ClcProgramDataRoot -ModuleName Clc.Deployment { $global:ClcLifecycle.root }
         $global:ClcLifecycle.layout=Invoke-TestPrivate Get-ClcHostLayout @('probe')
         $script:layout=$global:ClcLifecycle.layout

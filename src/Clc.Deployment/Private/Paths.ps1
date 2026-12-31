@@ -44,6 +44,19 @@ namespace Clc.Deployment {
             return info.NumberOfLinks==1;
         }
 
+        // SetSecurityInfo can reapply inheritance throughout an existing tree. Change only
+        // this directory handle's DACL, even when its children have custom inherited entries.
+        [DllImport("advapi32.dll", SetLastError=true)]
+        private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor);
+
+        public static void SetDirectoryDacl(string path, byte[] descriptor) {
+            const uint writeDac=0x40000, openExisting=3, directoryHandle=0x02000000, dacl=4;
+            using var handle=CreateFile(path,writeDac,3,IntPtr.Zero,openExisting,directoryHandle,IntPtr.Zero);
+            if (handle.IsInvalid || !SetKernelObjectSecurity(handle,dacl,descriptor)) {
+                throw new Win32Exception();
+            }
+        }
+
         public static int GetDirectoryCreateAccessError(string path) {
             const uint addFile=0x2, addSubdirectory=0x4, openExisting=3, directoryHandle=0x02000000;
             using var handle=CreateFile(path,addFile|addSubdirectory,7,IntPtr.Zero,openExisting,directoryHandle,IntPtr.Zero);
@@ -167,7 +180,7 @@ function Assert-ClcProtectedPath {
     }
     $root=Get-ClcProgramDataRoot
     if ((Test-ClcPathAncestry $root $Path) -and
-        $Path.Substring($root.Length).TrimStart('\') -notmatch '^clc-[a-z0-9][a-z0-9-]{0,63}\\') {
+        $Path.Substring($root.Length).TrimStart('\') -cnotmatch '^clc\\[a-z0-9][a-z0-9-]{0,63}\\') {
         Stop-ClcError Clc.UnsafePath 'Use an assigned CLC application namespace for package output in ProgramData.'
     }
 }

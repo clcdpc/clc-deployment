@@ -34,7 +34,7 @@ Describe 'Versioned package and companion contracts' {
 Describe 'Strict versioned host record contracts' {
     It 'rejects malformed host record <_>' -ForEach @('extra','missing','legacyMissing','legacyUrl','version','type','foreign') {
         $record=@{schemaVersion=3;recordKind='host';applicationId='probe';targetId='probe-dev';siteName='Custom';
-            applicationPoolName='Pool';applicationRoot='C:\ProgramData\clc-probe\Application';siteId=42}
+            applicationPoolName='Pool';applicationRoot='C:\ProgramData\clc\probe\Application';siteId=42}
         switch ($_) {
             extra { $record.readinessUri='https://old.invalid/health/ready' }
             missing { $record.Remove('siteId') }

@@ -1,5 +1,5 @@
 function Get-ClcTreeInventory {
-    param([string] $Root,[switch] $NamesOnly)
+    param([string] $Root,[switch] $NamesOnly,[switch] $Migration,[string] $HeldLock)
     Assert-ClcStoragePath $Root -Directory
     $files=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     $directories=[Collections.Generic.List[string]]::new()
@@ -18,11 +18,17 @@ function Get-ClcTreeInventory {
                 if ($attributes -band [IO.FileAttributes]::Directory) {
                     $directories.Add($name)
                     $queue.Enqueue($path)
+                } elseif ($Migration -and $path -ieq $HeldLock) {
+                    # The migration owns this empty, single-link file exclusively.
+                    continue
                 } elseif ($NamesOnly) {
                     $files.Add($name,$null)
                 } else {
                     $input=[IO.File]::Open($path,'Open','Read','Read')
                     try {
+                        if ($Migration -and -not [Clc.Deployment.NativeStorage]::HasSingleLink($input.SafeFileHandle)) {
+                            Stop-ClcError Clc.UnsafePath 'Migration requires independent files. Review hard links before proceeding.'
+                        }
                         $sha=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($input))
                         $files.Add($name,@{path=$name;length=$input.Length;sha256=$sha})
                     } finally { $input.Dispose() }

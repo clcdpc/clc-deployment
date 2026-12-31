@@ -5,6 +5,21 @@ $script:ModulePath = Join-Path $script:RepositoryRoot 'src/Clc.Deployment/Clc.De
 $script:FixtureRoot = Join-Path $PSScriptRoot 'Fixtures'
 Import-Module $script:ModulePath -Force
 
+# Create a disposable ACL boundary independent of runner scratch inheritance.
+function New-TestPrivateDirectory {
+    param([string] $Path)
+    $acl=[Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true,$false)
+    $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        foreach ($id in $identity.User.Value,'S-1-5-18','S-1-5-32-544') {
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                [Security.Principal.SecurityIdentifier]::new($id),'FullControl','ContainerInherit, ObjectInherit','None','Allow'))
+        }
+    } finally { $identity.Dispose() }
+    [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$acl)
+}
+
 function New-TestWorkspace {
     $path = Join-Path ([IO.Path]::GetTempPath()) ('clc-' + [guid]::NewGuid().ToString('N').Substring(0,16))
     [void] [IO.Directory]::CreateDirectory($path)

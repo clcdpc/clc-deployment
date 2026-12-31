@@ -118,7 +118,7 @@ try {
         foreach ($resource in $resources) { $summary+="- $(ConvertTo-ClcSummaryText $resource)" }
         if ($result.runtimeGrants.Count) {
             $summary+=@('','### Runtime permissions','','| Directory | Access |','| --- | --- |',
-                "| Namespace root | $(ConvertTo-ClcSummaryText $result.runtimeRootAccess) |")
+                "| Shared parent and namespace root | $(ConvertTo-ClcSummaryText $result.runtimeRootAccess) |")
             foreach ($grant in $result.runtimeGrants.GetEnumerator()) {
                 $summary+="| $(ConvertTo-ClcSummaryText $grant.Key) | $(ConvertTo-ClcSummaryText $grant.Value) (inherited by contents) |"
             }

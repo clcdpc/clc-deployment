@@ -30,7 +30,7 @@ if (ClcDeploymentValidator.TryRun(args, request =>
     {
         return "ProgramData.Unavailable";
     }
-    var expected = Path.Combine(data, "clc-webhook", "Config", "application.json");
+    var expected = Path.Combine(data, "clc", "webhook", "Config", "application.json");
     if (!expected.Equals(request.ConfigurationPath, StringComparison.OrdinalIgnoreCase)) { return "Configuration.WrongPath"; }
     var windows = Path.GetDirectoryName(Environment.SystemDirectory);
     if (Environment.GetEnvironmentVariable("ProgramData") != data ||

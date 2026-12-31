@@ -235,7 +235,9 @@ Describe 'Binding-only commissioning on a recorded target' {
     BeforeEach {
         $inputs=@{ApplicationId='probe';TargetId='probe-dev';Hostname='App.example.org'}
         Mock Assert-ClcPlatform -ModuleName Clc.Deployment {}
-        Mock Get-ClcProgramDataRoot -ModuleName Clc.Deployment { $TestDrive }
+        $machine=Join-Path $TestDrive ([guid]::NewGuid())
+        New-TestPrivateDirectory $machine
+        Mock Get-ClcProgramDataRoot -ModuleName Clc.Deployment { $machine }
         $layout=Invoke-TestPrivate Get-ClcHostLayout @('probe')
         foreach ($name in 'Application','Config','Keys','Logs','Deployment','Inbox') {
             $null=[IO.Directory]::CreateDirectory((Join-Path $layout.root $name))
