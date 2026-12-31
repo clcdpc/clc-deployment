@@ -4,7 +4,7 @@
 
 Use the conventional build for a single framework-dependent .NET 10 web application on win-x64 with in-process IIS hosting. The [example project](examples/Example.csproj) can target `net10.0` or `net10.0-windows`. Include referenced projects as usual. Choose the custom path if you need specialized SQL, browser or accessibility qualification, a different pinned SDK, or a custom publish layout.
 
-1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. Use the matching exact version of the [companion](aspnetcore-integration.md). [Beta.23](https://github.com/clcdpc/clc-deployment/releases/tag/v0.1.0-beta.23) uses `a981e65ca4c9791a372d33523b3138974541c8f6`.
+1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. Use the matching exact version of the [companion](aspnetcore-integration.md). The beta.24 version is a candidate until published. [Beta.23](https://github.com/clcdpc/clc-deployment/releases/tag/v0.1.0-beta.23) uses `a981e65ca4c9791a372d33523b3138974541c8f6`.
 2. Choose an application ID, independently of the repository name. For repository `clc-api`, ID `api` gives `%ProgramData%\clc-api`, `api-dev` and `api-production`. The same `clc-<application-id>` rule applies everywhere.
 3. Install these files, substituting the repository, ID, project paths, DEV runtime and pin. Record your application checks and prerequisites alongside them.
 
@@ -21,7 +21,7 @@ For a custom producer use the [prequalified configuration](examples/shared-prequ
 
 ## Create and maintain the locks
 
-Use the exact SDK from [sdk.lock.json](../tools/sdk.lock.json) (10.0.405 for beta.23). If the consumer's `global.json` cannot resolve that version, align the pins or use a prequalified producer. Run from the consumer root with the selected SDK. Include each configured test project in `$projects`, or just the application when there are none.
+Use the exact SDK from [sdk.lock.json](../tools/sdk.lock.json) (10.0.405 for beta.24). If the consumer's `global.json` cannot resolve that version, align the pins or use a prequalified producer. Run from the consumer root with the selected SDK. Include each configured test project in `$projects`, or just the application when there are none.
 
 ```powershell
 $projects = 'src/Example/Example.csproj', 'tests/Example.Tests/Example.Tests.csproj'
@@ -114,7 +114,7 @@ The GitHub.com commissioning caller has only contents read permission. The hoste
 
 In a consumer PR, change the release, commissioning and verification workflow pins, custom toolkit checkout references, configuration revision and exact PackageReference together. Regenerate affected locks and review any manual metadata. The [optional setup diagnostic](github-setup-check.md) can be pinned independently. Run the full consumer check locally against the selected checkout before merging, or dispatch the verification caller on the upgrade branch when available. Confirm normal application tests, validator behavior if enabled and real readiness integration in the consumer. After review, follow the normal DEV release and [acceptance procedure](iis-verification.md) before Production.
 
-Before adopting beta.23 coordinate the [runner cutover](github-setup.md#migrate-repository-runners). Earlier pins require their original label-based routing. No consumer routing settings are needed.
+When upgrading from before beta.23, coordinate the [runner cutover](github-setup.md#migrate-repository-runners). Earlier pins require their original label-based routing. No consumer routing settings are needed.
 
 For [private compatibility](github-setup.md#private-repository-compatibility), remove consumer conditions that skip unprotected refs. Conventional build, publication, routing, deployment and commissioning read the opt-in directly. Custom producers must also map the repository variable in the step that invokes `New-ClcApplicationPackage.ps1`, as in the [prequalified example](examples/shared-prequalified-build.yml).
 

@@ -22,6 +22,8 @@ Use the [live IIS acceptance checklist](iis-verification.md) for the real worker
 
 ## Consumer examples
 
+The packed consumer matrix runs a .NET 10 validator through the native launcher. It compares the original two-variable helper with the isolated validator, checks the machine and disposable Unicode configuration paths under synthetic parent settings, and verifies safe diagnostics. The disposable IIS upgrade also checks the installed files, IIS configuration, worker and deployment state after a rejected configuration.
+
 Run `tests/Test-PackedCompanion.ps1 -DotnetPath $sdk.dotnetPath -OutputRoot $freshOutput -ToolsRoot $tools` on clean committed source. Choose a fresh output directory outside the checkout so the synthetic packages do not inherit the toolkit version from `Directory.Build.props`. Use the [consumer verification setup](shared-release-orchestration.md#verify-a-consumer) to provision these tools. The matrix restores an isolated candidate, tests manual metadata, local and strictly bound releases, exercises HTTP readiness, then installs the documented examples in a temporary consumer. It builds the referenced application and library, checks separate test results, reopens archives for all four routes, and verifies a custom prequalified publish. Both conventional and prequalified archives must retain the sanitized `config/example.json` byte for byte. The fixture uses its own Git commit and never publishes.
 
 The companion build restores the [compiler analyzer](../src/Clc.Deployment.Metadata/Clc.Deployment.Metadata.csproj) from NuGet.org with its own lock. Its private Roslyn reference adds no application package dependencies. Only direct automatic web builds enable the packaged analyzer.
