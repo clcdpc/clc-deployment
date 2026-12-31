@@ -93,6 +93,20 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
 
     AfterEach { Remove-Variable -Name ClcLifecycle -Scope Global -ErrorAction SilentlyContinue }
 
+    It 'blocks hostname drift before staging, validation, intent or IIS shutdown' {
+        Mock Get-ClcIisBindingSnapshot -ModuleName Clc.Deployment -ParameterFilter { $Hostname -ceq 'app.example.org' } {
+            @{findings=@(@{code='Clc.HttpsBinding';message='Missing configured hostname.'});configured=1;valid=0;https=$null}
+        }
+        $candidate=New-LifecycleRelease 1 -Validate
+        $before=(Get-FileHash $layout.state).Hash
+        (Test-ClcDeploymentHost @hostInput -Hostname APP.example.org).ready | Should -BeFalse
+        { Invoke-ClcIisDeployment @candidate -Hostname APP.example.org } | Should -Throw '*Host preflight*Missing configured hostname*'
+        (Get-FileHash $layout.state).Hash | Should -Be $before
+        Get-ChildItem $layout.deployment -Filter 'attempt-*' | Should -BeNullOrEmpty
+        Should -Invoke Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -Times 0 -Exactly
+        Should -Invoke Invoke-ClcIisChange -ModuleName Clc.Deployment -Times 0 -Exactly
+    }
+
     It 'installs without validation, backs up the actual edited application on upgrade and preserves persistent data' {
         $first=New-LifecycleRelease 1
         (Invoke-ClcIisDeployment @first).status | Should -Be 'Deployed'

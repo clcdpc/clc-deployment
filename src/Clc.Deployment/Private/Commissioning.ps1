@@ -143,6 +143,75 @@ function Get-ClcCommissioningBinding {
     }
 }
 
+function Get-ClcBindingPlan {
+    param($Manager,[string] $SiteName,[string] $Hostname,[object[]] $HttpsBindings)
+    if ($Hostname) {
+        $certificate=Resolve-ClcHttpsCertificate $Hostname
+        $HttpsBindings=@(@{hostname=$Hostname;certificateThumbprint=$certificate.thumbprint})
+    }
+    $bindings=@(Get-ClcCommissioningBinding $HttpsBindings)
+    $site=@{Name=$SiteName;Bindings=$bindings}
+    $snapshot=Get-ClcIisBindingSnapshot $Manager $site -Planning -Hostname $Hostname
+    if ($snapshot.findings.Count) { Stop-ClcError Clc.HttpsBinding ($snapshot.findings.message -join ' ') }
+    foreach ($binding in $bindings) { Assert-ClcTlsRegistrationAvailable $binding }
+    return @{bindings=$bindings;snapshot=$snapshot}
+}
+
+function Assert-ClcInitialBindingState {
+    param($Manager,$Resources,$State)
+    if ($null -ne $State.pending -or $null -ne $State.current) {
+        Stop-ClcError Clc.InvalidState 'ConfigureHttps requires a host with no deployed release or pending attempt. Inspect deployment history and resolve recovery first.'
+    }
+    $unbound=$Resources.site.Bindings.Count -eq 0
+    $iis=Get-ClcIisState $Manager $Resources -UnboundInitialization:$unbound
+    if ($iis.siteAutoStart -or $iis.poolAutoStart -or $iis.workerCount -or $iis.poolState -cne 'Stopped' -or
+        ($iis.siteState -cne 'Stopped' -and (-not $unbound -or $iis.siteState -cne 'Unavailable'))) {
+        Stop-ClcError Clc.IisStateUnknown 'ConfigureHttps requires a stopped pool and site with automatic startup disabled and no workers. Only an unbound site may be Unavailable.'
+    }
+}
+
+function Get-ClcExistingHttps {
+    param($Manager,$Site,[string] $Hostname,[string] $ExpectedThumbprint)
+    $snapshot=Get-ClcIisBindingSnapshot $Manager $Site -Hostname $Hostname
+    if ($snapshot.findings.Count) { Stop-ClcError Clc.HttpsBinding ($snapshot.findings.message -join ' ') }
+    if ($ExpectedThumbprint) {
+        if ($Site.Bindings.Count -ne 1 -or $snapshot.https.certificateThumbprint -cne $ExpectedThumbprint) {
+            Stop-ClcError Clc.HttpsBinding 'The committed HTTPS binding differs from the commissioning plan. Inspect IIS and HTTP.sys.'
+        }
+        $snapshot.https.action='Created'
+    }
+    return $snapshot.https
+}
+
+function Add-ClcPlannedBindings {
+    param($Site,$Plan,$Target,[string] $Hostname,$State)
+    if ($Hostname) {
+        # Reopen IIS independently of the staged changes and repeat discovery before Bindings.Add.
+        $live=Open-ClcIis
+        try {
+            $resources=Get-ClcIisResources $live $Target
+            if ($null -ne $State) {
+                Assert-ClcIisOwnership $live $Target $resources
+                Assert-ClcIisPhysicalIsolation $live $Target
+                if ($resources.site.Id -ne $Target.siteId -or $resources.site.Bindings.Count) {
+                    Stop-ClcError Clc.HttpsBinding 'The site or binding list changed. Inspect IIS and repeat Preview.'
+                }
+                Assert-ClcInitialBindingState $live $resources $State
+            } elseif ($null -ne $resources.site -or $null -ne $resources.pool) {
+                Stop-ClcError Clc.IisConflict 'The site or pool appeared during commissioning. Inspect IIS.'
+            }
+            $current=Get-ClcBindingPlan $live $Target.siteName $Hostname
+            if ($current.snapshot.https.certificateThumbprint -cne $Plan.snapshot.https.certificateThumbprint) {
+                Stop-ClcError Clc.HttpsBinding 'Certificate selection changed during commissioning. Inspect the store and repeat Preview.'
+            }
+        } finally { $live.Dispose() }
+    }
+    foreach ($binding in $Plan.bindings) {
+        Assert-ClcTlsRegistrationAvailable $binding
+        $null=$Site.Bindings.Add($binding.BindingInformation,$binding.CertificateHash,$binding.CertificateStoreName,$binding.SslFlags)
+    }
+}
+
 function Assert-ClcTlsRegistrationAvailable {
     param($Binding)
     try {

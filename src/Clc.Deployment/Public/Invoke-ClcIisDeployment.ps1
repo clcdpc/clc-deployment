@@ -11,7 +11,8 @@ function Invoke-ClcIisDeployment {
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string] $ExpectedSourceCommit,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string] $ExpectedRepository,
         [ValidatePattern('^[a-f0-9]{40}$')][string] $ToolkitRevision,
-        [string] $RepairFromAttempt
+        [string] $RepairFromAttempt,
+        [string] $Hostname
     )
     Assert-ClcId $ApplicationId
     Assert-ClcId $TargetId
@@ -43,7 +44,7 @@ function Invoke-ClcIisDeployment {
         $layout=Get-ClcHostLayout $ApplicationId
         $null=Read-ClcTarget $layout $ApplicationId $TargetId
         $lock=Open-ClcDeploymentLock $layout
-        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment
+        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment -Hostname $Hostname
         Assert-ClcRunnableContext $context
         $pending=$context.state.pending
         if ($RepairFromAttempt -and ($null -eq $pending -or $pending.attemptId -cne $RepairFromAttempt -or $null -eq $pending.backupSha256)) {
@@ -125,7 +126,9 @@ function Invoke-ClcIisDeployment {
             backupAttemptId=$pending.attemptId;workflow=@{path=$manifest.build.workflowPath;runId=$manifest.build.runId;runAttempt=$manifest.build.runAttempt}}
         $context.state.pending=$null
         Save-ClcDeploymentState $context
-        return New-ClcDeploymentResult 'Deployed' $context $attemptId $iis $manifest.releaseId $baseline.backup
+        $result=New-ClcDeploymentResult 'Deployed' $context $attemptId $iis $manifest.releaseId $baseline.backup
+        if ($Hostname) { $result | Add-Member NoteProperty https $context.bindings.https }
+        return $result
     } catch {
         $finding=Get-ClcSafeFinding $_
         if ($null -ne $cutover) { Stop-ClcFailedCutover $context $cutover $finding $stage }

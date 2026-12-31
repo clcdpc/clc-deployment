@@ -149,7 +149,7 @@ Describe 'Production HTTPS client against bounded test-owned loopback peers with
             $second=[Clc.Test.LocalHealthPeer]::new($true,[ipaddress]'127.0.0.2',$first.Port,'wildcard.invalid',$body)
             try {
                 Mock Get-ClcLocalUnicastAddresses -ModuleName Clc.Deployment { [ipaddress]::Loopback; [ipaddress]'127.0.0.2' }
-                Mock Test-ClcBindingCertificate -ModuleName Clc.Deployment { $true }
+                Mock Resolve-ClcHttpsCertificate -ModuleName Clc.Deployment { throw "Legacy readiness uses live TLS." }
                 $binding=@{Protocol='https';Host='wildcard.invalid';BindingInformation="*:$($first.Port):wildcard.invalid";SslFlags=1
                     CertificateHash=[byte[]](42);CertificateStoreName='My';EndPoint=[Net.IPEndPoint]::new([ipaddress]::Any,$first.Port)}
                 $site=@{Name='fixture';Bindings=@($binding)}

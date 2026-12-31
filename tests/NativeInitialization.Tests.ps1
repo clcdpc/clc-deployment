@@ -88,10 +88,50 @@ Describe 'Disposable IIS commissioning and deployment' {
         try {
             $user=New-LocalUser -Name $name -Password $password -Description 'Disposable CLC IIS qualification'
             Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $user
-            $cert=New-SelfSignedCertificate -DnsName $dns -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddDays(1)
+            $fresh="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
+            $deferred="clc-probe-$([guid]::NewGuid().ToString('N').Substring(0,10))"
+            $cert=New-SelfSignedCertificate -DnsName @($dns,"$fresh.invalid","$deferred.invalid") -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddDays(1)
             $trust.Open('ReadWrite')
             $trust.Add($cert)
             $trustAdded=$true
+            foreach ($id in $fresh,$deferred) {
+                $standard=$inputs.Clone()
+                $standard.ApplicationId=$id
+                $standard.TargetId="$id-dev"
+                $standardLayout=Invoke-TestPrivate Get-ClcHostLayout @($id)
+                $hostname="$id.invalid"
+                $credential=[pscredential]::new($inputs.ExpectedRuntimeAccount,$password)
+                $preview=Initialize-ClcDeploymentHost @standard -Operation Preview -Hostname $hostname
+                $preview.status | Should -Be Preview -Because ($preview.findings | ConvertTo-Json)
+                $preview.https.certificateThumbprint | Should -BeExactly $cert.Thumbprint
+                $standardLayout.root | Should -Not -Exist
+                try {
+                    if ($id -eq $fresh) {
+                        $bound=Initialize-ClcDeploymentHost @standard -Operation Initialize -Hostname $hostname -RuntimeCredential $credential
+                    } else {
+                        $null=Initialize-ClcDeploymentHost @standard -Operation Initialize -RuntimeCredential $credential
+                        $before=Get-TestTreeHashes $standardLayout.deployment
+                        $acl=(Get-Acl $standardLayout.application).Sddl
+                        $plan=Initialize-ClcDeploymentHost @standard -Operation Preview -Hostname $hostname
+                        $plan.https.action | Should -Be Create
+                        (Get-TestTreeHashes $standardLayout.deployment) | Should -BeExactly $before
+                        $bound=Initialize-ClcDeploymentHost @standard -Operation ConfigureHttps -Hostname $hostname
+                        (Get-Acl $standardLayout.application).Sddl | Should -BeExactly $acl
+                    }
+                    $bound.https.action | Should -Be Created
+                    (Initialize-ClcDeploymentHost @standard -Operation ConfigureHttps -Hostname $hostname).https.action | Should -Be Preserve
+                    $observed=Test-ClcDeploymentHost @standard -Hostname $hostname
+                    $observed.ready | Should -BeTrue -Because ($observed.findings | ConvertTo-Json)
+                    $observed.siteState | Should -Be Stopped
+                    $observed.poolState | Should -Be Stopped
+                    (Test-ClcDeploymentHost @standard -Hostname $dns).ready | Should -BeFalse
+                    if ($id -eq $fresh) {
+                        $automatic=New-NativeTestPackage $standard 4 ('d'*40)
+                        $installed=Invoke-ClcIisDeployment @automatic -Hostname $hostname
+                        $installed.readiness["https://$hostname/health/ready"] | Should -Be Verified
+                    }
+                } finally { Remove-NativeTestTarget $standard $standardLayout }
+            }
             $port=Get-NativeTestPort
             $parameters=@{RuntimeCredential=[pscredential]::new($inputs.ExpectedRuntimeAccount,$password);
                 HttpsBindings=@(@{hostname=$dns;address='127.0.0.1';port=$port;certificateThumbprint=$cert.Thumbprint})}

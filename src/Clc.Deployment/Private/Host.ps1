@@ -135,7 +135,7 @@ function Read-ClcTarget {
 
 function Open-ClcHostContext {
     param([string] $ApplicationId,[string] $TargetId,[string] $ExpectedRuntimeAccount,[string] $RuntimeEnvironment,
-        [switch] $ObserveEnvironment)
+        [switch] $ObserveEnvironment,[string] $Hostname)
     Assert-ClcId $TargetId
     $layout=Get-ClcHostLayout $ApplicationId
     $target=Read-ClcTarget $layout $ApplicationId $TargetId
@@ -153,7 +153,7 @@ function Open-ClcHostContext {
             Stop-ClcError Clc.IisSettings 'Verify the recorded IIS site and its dedicated x64 Integrated pool with one worker.'
         }
         $dotnet=Get-ClcHostingRuntime $manager
-        $bindings=Get-ClcIisBindingSnapshot $manager $resources.site
+        $bindings=Get-ClcIisBindingSnapshot $manager $resources.site -Hostname (Resolve-ClcHostname $Hostname)
         $findings=@($bindings.findings)
         try {
             if ($resources.pool.ProcessModel.IdentityType.ToString() -cne 'SpecificUser' -or

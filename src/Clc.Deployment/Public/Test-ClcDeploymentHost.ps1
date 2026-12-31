@@ -4,12 +4,14 @@ function Test-ClcDeploymentHost {
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string] $ApplicationId,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string] $TargetId,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string] $ExpectedRuntimeAccount,
-        [Parameter(Mandatory)][ValidateSet('Staging','Production')][string] $RuntimeEnvironment
+        [Parameter(Mandatory)][ValidateSet('Staging','Production')][string] $RuntimeEnvironment,
+        [string] $Hostname
     )
     $result=[ordered]@{applicationId=$ApplicationId;targetId=$TargetId;status='InvalidConfiguration';ready=$false;findings=@()}
     try {
         Assert-ClcPlatform
-        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment -ObserveEnvironment
+        $context=Open-ClcHostContext $ApplicationId $TargetId $ExpectedRuntimeAccount $RuntimeEnvironment -ObserveEnvironment -Hostname $Hostname
+        if ($Hostname) { $result.https=$context.bindings.https }
         $result.configuredBindings=$context.bindings.configured
         $result.validBindings=$context.bindings.valid
         $result.root=$context.layout.root
