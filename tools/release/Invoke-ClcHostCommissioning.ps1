@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string] $ConfigurationPath,
     [Parameter(Mandatory)][string] $TargetId,
     [Parameter(Mandatory)][ValidateSet('DEV','Production')][string] $Target,
-    [Parameter(Mandatory)][ValidateSet('Preview','Initialize','Validate')][string] $Operation,
+    [Parameter(Mandatory)][ValidateSet('Preview','Initialize','ConfigureHttps','Validate')][string] $Operation,
     [switch] $AdoptExisting,
     [string] $SiteName,
     [string] $ApplicationPoolName,
@@ -41,6 +41,8 @@ try {
     Import-Module "$PSScriptRoot/../../src/Clc.Deployment/Clc.Deployment.psd1"
     $parameters=@{ApplicationId=$configuration.applicationId;TargetId=$TargetId;ExpectedRuntimeAccount=$account;
         RuntimeEnvironment=$(if ($Target -ceq 'DEV') { $configuration.devRuntimeEnvironment } else { 'Production' })}
+    Assert-ClcWorkflowHostname $HttpsBindingsOverride
+    if ($env:CLC_HOSTNAME) { $parameters.Hostname=$env:CLC_HOSTNAME }
     if ($Operation -ceq 'Validate') {
         $result=Test-ClcDeploymentHost @parameters
         $success=$result.ready
@@ -49,27 +51,25 @@ try {
         if ($ApplicationPoolName) { $parameters.ApplicationPoolName=$ApplicationPoolName }
         if ($AdoptExisting) {
             $parameters.AdoptExisting=$true
-        } else {
+        } elseif ($Operation -cne 'ConfigureHttps') {
             if ($configuration.Contains('commissioning')) {
                 foreach ($name in $configuration.commissioning.Keys) { $parameters[$name]=$configuration.commissioning[$name] }
             }
             $bindingJson=if ($HttpsBindingsOverride) { $HttpsBindingsOverride } else { $env:CLC_HTTPS_BINDINGS }
-            if ($bindingJson) {
-                try {
-                    if ($bindingJson.Length -gt 8192) { throw 'Binding input exceeds its bound.' }
-                    $document=[Text.Json.JsonDocument]::Parse($bindingJson)
-                    try {
-                        if ($document.RootElement.ValueKind -ne 'Array') { throw 'Binding input must be an array.' }
-                        $parameters.HttpsBindings=ConvertFrom-ClcJsonElement $document.RootElement
-                    } finally { $document.Dispose() }
-                } catch { Stop-ClcError Clc.HttpsBinding 'Supply a JSON array of HTTPS binding objects.' }
-            }
+            if ($bindingJson -and -not $env:CLC_HOSTNAME) { $parameters.HttpsBindings=ConvertFrom-ClcWorkflowBindings $bindingJson }
         }
         $result=Initialize-ClcDeploymentHost @parameters -Operation $Operation
-        $success=$result.status -cin @('Preview','InitializedNeedsConfiguration','AlreadyInitialized','Adopted')
+        $success=$result.status -cin @('Preview','InitializedNeedsConfiguration','AlreadyInitialized','Adopted','HttpsConfigured')
     }
     $summary+=@("**Status** $(ConvertTo-ClcSummaryText $result.status)",
         "**Application** $(ConvertTo-ClcSummaryText $result.applicationId) · **Target** $(ConvertTo-ClcSummaryText $result.targetId)")
+    if ($result.PSObject.Properties['https'] -and $result.https) {
+        $summary+=@('',(ConvertTo-ClcSummaryText (Format-ClcHttpsSummary $result.https)))
+    } elseif (-not $env:CLC_HOSTNAME) {
+        $summary+=if ($parameters.Contains('HttpsBindings') -and $parameters.HttpsBindings.Count) { 'HTTPS mode Explicit' }
+            elseif ($result.status -cin 'Preview','InitializedNeedsConfiguration' -and -not $AdoptExisting -and $Operation -cne 'Validate') { 'HTTPS mode Deferred' }
+            else { 'HTTPS mode Existing IIS bindings' }
+    }
     if ($AdoptExisting -and $result.status -cin @('Preview','Adopted')) {
         $summary+=@('',"Preserve site $(ConvertTo-ClcSummaryText $result.site) and pool $(ConvertTo-ClcSummaryText $result.applicationPool), bindings, permissions and operational settings.")
         if ($result.status -ceq 'Preview') {

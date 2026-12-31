@@ -7,6 +7,10 @@ function Assert-ClcCommissioningCaller($Dispatch,$With) {
     foreach ($name in 'target','operation','adopt-existing','site-name','pool-name','https-bindings') {
         $field=$inputs[$name]
         if ($choices.ContainsKey($name)) {
+            # Existing three-choice callers can opt into binding-only commissioning independently.
+            if ($name -eq 'operation' -and $field -and $field['options'] -ccontains 'ConfigureHttps') {
+                $choices.operation+='ConfigureHttps'
+            }
             if (-not $field -or $field['type'] -cne 'choice' -or $field['required'] -cne 'true' -or
                 (Compare-Object $choices[$name] @($field['options']) -CaseSensitive)) {
                 throw "Expose the required commissioning $name choice with all supported options."

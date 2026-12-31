@@ -97,6 +97,7 @@ jobs:
           CLC_REPOSITORY: ${{ github.repository }}
           CLC_REFERENCE: ${{ inputs.reference }}
           CLC_SOURCE: ${{ inputs.source-commit }}
+          BROAD_HOSTNAME: ${{ vars.CLC_HOSTNAME != '' }}
           CLC_ARCHIVE_SHA256: ${{ needs.release.outputs.archive-sha256 }}
         run: |
           . tools/HostedScratch.ps1
@@ -128,6 +129,8 @@ jobs:
           CLC_SOURCE: ${{ inputs.source-commit }}
           CLC_ARCHIVE_SHA256: ${{ needs.release.outputs.archive-sha256 }}
           CLC_CONFIG_BLOB: ${{ needs.route.outputs.configuration-blob }}
+          CLC_HOSTNAME: ${{ vars.CLC_HOSTNAME }}
+          CLC_HTTPS_BINDINGS: ${{ vars.CLC_HTTPS_BINDINGS }}
           CLC_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT }}
         run: |
           & tools/release/Invoke-ClcApplicationWorkflow.ps1 -Action Deploy -ClaimsJson $env:CLC_CLAIMS -Repository $env:CLC_REPOSITORY -Reference $env:CLC_REFERENCE -SourceCommit $env:CLC_SOURCE -ExpectedSha256 $env:CLC_ARCHIVE_SHA256 -ExpectedRuntimeAccount $env:CLC_RUNTIME_ACCOUNT -ExpectedConfigurationBlob $env:CLC_CONFIG_BLOB -OutputDirectory (Join-Path $env:RUNNER_TEMP ('clc-application-deployment-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT))

@@ -36,7 +36,7 @@ Describe 'Commissioning workflow output' {
         $summaryPath=Join-Path $TestDrive 'step-summary.md'
         $variables=@{
             GITHUB_REPOSITORY='example-org/example';GITHUB_STEP_SUMMARY=$summaryPath;CLC_RUNTIME_ACCOUNT='example\reports'
-            CLC_RUNTIME_PASSWORD=$passwordSentinel;CLC_HTTPS_BINDINGS=$null
+            CLC_RUNTIME_PASSWORD=$passwordSentinel;CLC_HTTPS_BINDINGS=$null;CLC_HOSTNAME=$null
         }
         $originalEnvironment=@{}
         foreach ($entry in $variables.GetEnumerator()) {
@@ -53,6 +53,13 @@ Describe 'Commissioning workflow output' {
             $result=[ordered]@{
                 applicationId=$ApplicationId;targetId=$TargetId;site=$fixture.location;applicationPool='Reports.Pool'
                 findings=@();administratorActions=@($fixture.action);rawPassword=$passwordSentinel;rawConfiguration=$configSentinel
+            }
+            if ($Operation -ceq 'ConfigureHttps') {
+                $result.status='HttpsConfigured'
+                $result.https=@{mode='Hostname';action='Created';hostname=$Hostname;expectedHostname=$Hostname;port=443;address='*'
+                    sni=$true;validation='Passed';certificateStore='My';certificateThumbprint=$fixture.thumbprint
+                    expiresUtc='2030-01-01';readinessUrl="https://$Hostname/health/ready"}
+                return [pscustomobject]$result
             }
             if ($AdoptExisting -and -not $fixture.status) {
                 $result.status=if ($Operation -ceq 'Preview') { 'Preview' } else { 'Adopted' }
@@ -156,6 +163,37 @@ Describe 'Commissioning workflow output' {
         $result.summary | Should -Match 'Pool identity \| ApplicationPoolIdentity'
         $result.summary | Should -Match 'External configuration provisioning \| Deferred'
         $result.summary | Should -Match $fixture.action
+    }
+
+    It 'forwards only the environment hostname through <Target> commissioning and validation' -ForEach @(
+        @{Target='DEV';Runtime='Staging';Dns='dev.example.org'},@{Target='Production';Runtime='Production';Dns='app.example.org'}
+    ) {
+        $fixture.runtimeEnvironment=$Runtime
+        $env:CLC_HOSTNAME=$Dns
+        $env:CLC_HTTPS_BINDINGS='[]'
+        $result=Invoke-TestHostCommissioning ConfigureHttps -Target $Target
+        $result.failure | Should -BeNullOrEmpty
+        $result.summary | Should -Match "Hostname.*Created.*$Dns.*Passed.*$($fixture.thumbprint).*2030.*https://$Dns/health/ready"
+        Should -Invoke Initialize-ClcDeploymentHost -Times 1 -Exactly -ParameterFilter {
+            $Operation -ceq 'ConfigureHttps' -and $Hostname -ceq $Dns -and -not $HttpsBindings -and -not $AdoptExisting
+        }
+        (Invoke-TestHostCommissioning Validate -Target $Target).failure | Should -BeNullOrEmpty
+        Should -Invoke Test-ClcDeploymentHost -Times 1 -Exactly -ParameterFilter { $Hostname -ceq $Dns }
+    }
+
+    It 'rejects simultaneous settings for <Op> before host access' -ForEach @(
+        @{Op='Preview';Bindings='[{}]';Options=@{HttpsBindingsOverride='[]'}}
+        @{Op='Initialize';Bindings='';Options=@{HttpsBindingsOverride='[{}]'}}
+        @{Op='Validate';Bindings='[{}]';Options=@{}}
+        @{Op='ConfigureHttps';Bindings='[{}]';Options=@{}}
+    ) {
+        $env:CLC_HOSTNAME='app.example.org'
+        $env:CLC_HTTPS_BINDINGS=$Bindings
+        $result=Invoke-TestHostCommissioning $Op -Overrides $Options
+        $result.failure | Should -Not -BeNullOrEmpty
+        $result.summary | Should -Match 'CLC.*HOSTNAME.*CLC.*HTTPS.*BINDINGS'
+        Should -Invoke Initialize-ClcDeploymentHost -Times 0 -Exactly
+        Should -Invoke Test-ClcDeploymentHost -Times 0 -Exactly
     }
 
     It 'forwards the runtime account, bindings and an independent site name to <Target> Preview' -ForEach @(

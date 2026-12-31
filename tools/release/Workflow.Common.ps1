@@ -96,6 +96,7 @@ function Get-ClcCommissioningTarget {
     }
     $broad=@(
         if ($Context.BROAD_RUNTIME_ACCOUNT -cne 'false') { 'CLC_RUNTIME_ACCOUNT' }
+        if ($Context.BROAD_HOSTNAME -cne 'false') { 'CLC_HOSTNAME' }
         if ($Context.BROAD_HTTPS_BINDINGS -cne 'false') { 'CLC_HTTPS_BINDINGS' }
     )
     if ($broad.Count) { throw "Remove repository and organization definitions for $broad. Use only the selected target environment." }

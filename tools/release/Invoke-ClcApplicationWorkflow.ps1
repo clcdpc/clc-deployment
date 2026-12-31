@@ -60,6 +60,9 @@ if ($Action -ceq 'Route') {
         Write-WorkflowOutput deploy false
         return
     }
+    if ($env:BROAD_HOSTNAME -cne 'false') {
+        throw 'Remove repository and organization definitions for CLC_HOSTNAME. Use only the selected target environment.'
+    }
     Write-WorkflowOutput deploy true
     Write-WorkflowOutput configuration_blob $trusted.blob
     Write-WorkflowOutput environment $route.environment
@@ -83,6 +86,8 @@ try {
     $parameters=@{ApplicationId=$c.applicationId;TargetId=$route.targetId;ArchivePath=$archive;ExpectedSha256=$ExpectedSha256;
         ReleaseTag=$source.identity.tag;ExpectedSourceCommit=$SourceCommit;ExpectedRepository=$Repository;
         RuntimeEnvironment=$route.runtimeEnvironment;ExpectedRuntimeAccount=$ExpectedRuntimeAccount;ToolkitRevision=$claims.job_workflow_sha}
+    Assert-ClcWorkflowHostname
+    if ($env:CLC_HOSTNAME) { $parameters.Hostname=$env:CLC_HOSTNAME }
     $result=Invoke-ClcIisDeployment @parameters
 } catch {
     $code='Clc.ReleaseDownloadFailed'
@@ -101,6 +106,11 @@ try {
     } catch { Write-Warning 'The diagnostic summary could not be written.' }
     throw "$code $message"
 }
-try { [IO.File]::WriteAllText($safePath,($result | ConvertTo-Json -Depth 8)) }
+try {
+    [IO.File]::WriteAllText($safePath,($result | ConvertTo-Json -Depth 8))
+    if ($env:GITHUB_STEP_SUMMARY -and $env:CLC_HOSTNAME) {
+        Format-ClcHttpsSummary $result.https | Out-File -LiteralPath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+    }
+}
 catch { Write-Warning 'Deployment succeeded. The workflow summary could not be written.' }
 return $result

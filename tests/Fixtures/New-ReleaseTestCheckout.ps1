@@ -8,12 +8,15 @@ Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'VERSION') -Destination $Fixtu
 Set-Content (Join-Path $fixtureRepo 'src/Clc.Deployment/Public/Invoke-ClcIisDeployment.ps1') -Value @'
 function Invoke-ClcIisDeployment {
     param($ApplicationId,$TargetId,$ArchivePath,$ExpectedSha256,$ReleaseTag,$ExpectedSourceCommit,
-        $ExpectedRepository,$RuntimeEnvironment,$ExpectedRuntimeAccount,$ToolkitRevision)
+        $ExpectedRepository,$RuntimeEnvironment,$ExpectedRuntimeAccount,$ToolkitRevision,$Hostname)
+    if ([string]$Hostname -cne [string]$env:CLC_FIXTURE_EXPECTED_HOSTNAME) { throw 'Wrong environment hostname.' }
     if ($TargetId -cne 'probe-dev' -or $ExpectedRuntimeAccount -cne 'fixture-runtime' -or $ToolkitRevision -cnotmatch '^[a-f0-9]{40}$' -or
         (Get-FileHash $ArchivePath).Hash -ine $ExpectedSha256) { throw 'Unexpected deployment inputs.' }
     Add-Content $env:CLC_FIXTURE_HOST_CALLS $ExpectedSha256
     if ($env:CLC_FIXTURE_HOST_FAILURE -eq '1') { throw 'Fixture host preflight failure.' }
-    return [pscustomobject]@{status='Deployed'}
+    return [pscustomobject]@{status='Deployed';https=@{mode='Hostname';action='Preserve';hostname=$Hostname;expectedHostname=$Hostname;
+        port=443;address='*';sni=$true;validation='Passed';certificateStore='My';certificateThumbprint='A'*40
+        expiresUtc='2030-01-01';readinessUrl="https://$Hostname/health/ready"}}
 }
 '@
 # Use queued HTTP responses with the real release entry points and package checks.

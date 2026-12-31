@@ -42,7 +42,8 @@ Test-CallerChange $init $caller.Substring($caller.IndexOf('    with:')) '' '*com
 Test-CallerChange $init 'required: true' 'required: false' '*choice*'
 Test-CallerChange $init '      target: ${{ inputs.target }}' '' '*target*'
 Test-CallerChange $init '      operation: ${{ inputs.operation }}' '' '*operation*'
-Test-CallerChange $init '[Preview, Initialize, Validate]' '[Preview, Initialize]' '*operation*'
+Test-CallerChange $init '[Preview, Initialize, ConfigureHttps, Validate]' '[Preview, Initialize, Validate]' $null
+Test-CallerChange $init '[Preview, Initialize, ConfigureHttps, Validate]' '[Preview, Initialize]' '*operation*'
 Test-CallerChange $init 'default: Preview' 'default: Initialize' '*Preview*'
 Test-CallerChange $init '${{ inputs.adopt-existing }}' 'false' '*adopt-existing*'
 Test-CallerChange $init '${{ inputs.site-name }}' '${{ inputs.pool-name }}' '*site-name*'
@@ -150,7 +151,7 @@ $context=@{
     GITHUB_WORKFLOW_REF="$($config.repository)/.github/workflows/initialize-deployment.yml@refs/heads/master"
     SHARED_SHA=$pin; SHARED_REF="clcdpc/clc-deployment/.github/workflows/application-initialize.yml@$pin"
     TARGET='DEV'; OPERATION='Preview'; ADOPT='false'; SITE_NAME=''; POOL_NAME=''; CLC_HTTPS_OVERRIDE=''
-    BROAD_RUNTIME_ACCOUNT='false'; BROAD_HTTPS_BINDINGS='false'
+    BROAD_HOSTNAME='false'; BROAD_RUNTIME_ACCOUNT='false'; BROAD_HTTPS_BINDINGS='false'
 }
 function Read-ExampleConfiguration($Repository,$Method,$Path) {
     if ($Method -ceq 'GET' -and $Path -ceq '/repos/example-org/example') {
@@ -169,6 +170,8 @@ try {
     foreach ($name in $context.Keys) { $original[$name]=[Environment]::GetEnvironmentVariable($name) }
     foreach ($case in @(
         @{Expected='example-dev'}
+        @{OPERATION='ConfigureHttps';Expected='example-dev'}
+        @{BROAD_HOSTNAME='true';Failure='*CLC_HOSTNAME*'}
         @{TARGET='Production';OPERATION='Initialize';ADOPT='true';Expected='example-production'}
         @{REF_PROTECTED='false';Failure='*protected master*'}
         @{REF_PROTECTED='false';CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123';Expected='example-dev'}

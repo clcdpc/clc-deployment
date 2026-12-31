@@ -39,7 +39,8 @@ Describe 'Commissioning workflow admission and routing' {
         $admitJob | Should -Match ('(?m)^          '+[regex]::Escape('BROAD_RUNTIME_ACCOUNT: ${{ vars.CLC_RUNTIME_ACCOUNT != '''' }}')+'$')
         $admitJob | Should -Match ('(?m)^          '+[regex]::Escape('BROAD_HTTPS_BINDINGS: ${{ vars.CLC_HTTPS_BINDINGS != '''' }}')+'$')
         $admitJob | Should -Match ([regex]::Escape('CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID: ${{ vars.CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID }}'))
-        [regex]::Matches($admitJob,'\bvars\b').Count | Should -Be 3
+        $admitJob | Should -Match ('(?m)^          '+[regex]::Escape('BROAD_HOSTNAME: ${{ vars.CLC_HOSTNAME != '''' }}')+'$')
+        [regex]::Matches($admitJob,'\bvars\b').Count | Should -Be 4
     }
 
     It 'uses the admitted target environment and runner without creating deployment records' {
@@ -49,6 +50,7 @@ Describe 'Commissioning workflow admission and routing' {
         $hostJob | Should -Match '(?m)^    runs-on:\n      group: \$\{\{ needs\.admit\.outputs\.runner-group \}\}$'
         $commissioning | Should -Not -Match 'self-hosted|runner.labels|inputs\.runner|vars\..*runner|labels:'
         $hostJob | Should -Match '(?m)^          CLC_TARGET_ID: \$\{\{ needs\.admit\.outputs\.target-id \}\}$'
+        $hostJob | Should -Match '(?m)^          CLC_HOSTNAME: \$\{\{ vars\.CLC_HOSTNAME \}\}$'
         $hostJob | Should -Match '(?m)^          CLC_RUNTIME_ACCOUNT: \$\{\{ vars\.CLC_RUNTIME_ACCOUNT \}\}$'
         $hostJob | Should -Match '(?m)^          CLC_HTTPS_BINDINGS: \$\{\{ vars\.CLC_HTTPS_BINDINGS \}\}$'
         $hostJob | Should -Match '(?m)^          CLC_HTTPS_OVERRIDE: \$\{\{ inputs\.https-bindings \}\}$'
@@ -65,7 +67,7 @@ Describe 'Commissioning workflow admission and routing' {
         @{Case='adopt and validate'; Overrides=@{ADOPT='true';OPERATION='Validate'}}
         @{Case='adopt and bind'; Overrides=@{ADOPT='true';CLC_HTTPS_OVERRIDE='[]'}}
         foreach ($target in 'DEV','Production') {
-            foreach ($operation in 'Preview','Initialize','Validate') {
+            foreach ($operation in 'Preview','Initialize','ConfigureHttps','Validate') {
                 @{Case="$target $operation"; Overrides=@{TARGET=$target; OPERATION=$operation}; Route='example-'+$target.ToLowerInvariant()}
             }
         }
@@ -75,7 +77,7 @@ Describe 'Commissioning workflow admission and routing' {
         @{Case='a push'; Overrides=@{GITHUB_EVENT_NAME='push'}}
         @{Case='a topic branch'; Overrides=@{GITHUB_REF='refs/heads/topic'}}
         @{Case='a tag named master'; Overrides=@{GITHUB_REF='refs/tags/master'}}
-        foreach ($operation in 'Preview','Initialize','Validate') {
+        foreach ($operation in 'Preview','Initialize','ConfigureHttps','Validate') {
             @{Case="private master $operation";Overrides=@{REF_PROTECTED='false';CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123';OPERATION=$operation};Route='example-dev'}
         }
         @{Case='private feature';Overrides=@{REF_PROTECTED='false';CLC_ALLOW_UNPROTECTED_PRIVATE_REPOSITORY_ID='123';GITHUB_REF='refs/heads/topic'}}
@@ -89,6 +91,9 @@ Describe 'Commissioning workflow admission and routing' {
         @{Case='an invalid operation'; Overrides=@{OPERATION='Deploy'}}
         @{Case='empty broader values'; Variables=@{CLC_RUNTIME_ACCOUNT=''; CLC_HTTPS_BINDINGS=''}; Route='example-dev'}
         @{Case='a binding override alone'; Overrides=@{CLC_HTTPS_OVERRIDE='[]'}; Route='example-dev'}
+        @{Case='broader hostname'; Variables=@{CLC_HOSTNAME='private.example.org'}; Rejected='CLC_HOSTNAME'}
+        @{Case='configure with override'; Overrides=@{OPERATION='ConfigureHttps';SITE_NAME='Other'}}
+        @{Case='configure and adopt'; Overrides=@{OPERATION='ConfigureHttps';ADOPT='true'}}
         @{Case='a broader account'; Variables=@{CLC_RUNTIME_ACCOUNT='private-account'}; Rejected='CLC_RUNTIME_ACCOUNT'}
         @{Case='broader bindings'; Variables=@{CLC_HTTPS_BINDINGS='[{"hostname":"private.example.org"}]'}; Rejected='CLC_HTTPS_BINDINGS'}
         @{Case='both broader values'; Variables=@{CLC_RUNTIME_ACCOUNT='private-account'; CLC_HTTPS_BINDINGS='[{"hostname":"private.example.org"}]'};
@@ -105,6 +110,7 @@ Describe 'Commissioning workflow admission and routing' {
             GITHUB_EVENT_NAME='workflow_dispatch'; GITHUB_REF='refs/heads/master'; REF_PROTECTED='true'
             GITHUB_WORKFLOW_REF='example-org/example/.github/workflows/initialize-deployment.yml@refs/heads/master'
             GITHUB_WORKFLOW_SHA=('a'*40); GITHUB_SHA=('a'*40); TARGET='DEV'; OPERATION='Preview'
+            BROAD_HOSTNAME=([string]$Variables['CLC_HOSTNAME'] -cne '').ToString().ToLowerInvariant()
             BROAD_RUNTIME_ACCOUNT=([string]$Variables['CLC_RUNTIME_ACCOUNT'] -cne '').ToString().ToLowerInvariant()
             BROAD_HTTPS_BINDINGS=([string]$Variables['CLC_HTTPS_BINDINGS'] -cne '').ToString().ToLowerInvariant()
         }
@@ -303,6 +309,9 @@ Describe 'Tag-authoritative consumer release chain' {
         $workflow | Should -Match '(?m)^      runner-group: \$\{\{ steps\.routing\.outputs\.runner_group \}\}$'
         $workflow | Should -Match "(?m)^    if: needs\.route\.outputs\.deploy == 'true'$"
         $workflow | Should -Match '(?m)^    environment: \$\{\{ needs\.route\.outputs\.environment \}\}\n    runs-on:\n      group: \$\{\{ needs\.route\.outputs\.runner-group \}\}$'
+        $workflow | Should -Match '(?m)^          CLC_HOSTNAME: \$\{\{ vars\.CLC_HOSTNAME \}\}$'
+        $workflow | Should -Match '(?m)^          CLC_HTTPS_BINDINGS: \$\{\{ vars\.CLC_HTTPS_BINDINGS \}\}$'
+        $workflow | Should -Match 'BROAD_HOSTNAME: \$\{\{ vars\.CLC_HOSTNAME != '
         $workflow | Should -Not -Match 'self-hosted|runner.labels|inputs\.runner|vars\..*runner|labels:'
         (Get-Content "$script:RepositoryRoot/.github/workflows/application-build.yml" -Raw) | Should -Match 'runs-on: windows-2022'
         @([regex]::Matches($workflow,'needs\.release\.outputs\.archive-sha256')).Count | Should -Be 2
