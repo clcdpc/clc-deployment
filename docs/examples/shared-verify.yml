@@ -1,3 +1,4 @@
+# The toolkit SHA must match orchestration.sharedRevision. Keep a supported companion pin independent.
 # .github/workflows/verify-deployment.yml
 name: Verify deployment integration
 on:

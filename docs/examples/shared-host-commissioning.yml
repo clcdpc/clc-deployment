@@ -1,3 +1,4 @@
+# The toolkit SHA must match orchestration.sharedRevision. Keep a supported companion pin independent.
 # .github/workflows/initialize-deployment.yml
 name: Initialize Deployment Host
 on:

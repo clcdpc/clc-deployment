@@ -38,6 +38,27 @@ AfterEach {
     Remove-TestWorkspace -Path $script:workspace
 }
 
+Context 'Restored package identity' {
+    It 'requires the exact <_> even with a matching digest' -ForEach @('id','commit','repository','version') {
+        . "$script:RepositoryRoot/tools/release/CompanionVerification.ps1"
+        $expected=@{version=$script:version;sourceCommit=$script:sourceCommit;githubSha256=(Get-FileHash $script:packagePath).Hash.ToLowerInvariant();nugetSha256='a'*64}
+        Assert-ClcCompanionPackage $script:packagePath $expected
+        $entries=Get-TestZipEntries $script:packagePath
+        $value=switch ($_) {
+            id { $script:packageId }
+            commit { $script:sourceCommit }
+            repository { 'https://github.com/clcdpc/clc-deployment' }
+            version { $script:version }
+        }
+        $spec=[Text.Encoding]::UTF8.GetString($entries[0].bytes)
+        $entries[0].bytes=[Text.Encoding]::UTF8.GetBytes($spec.Replace($value,'different'))
+        $file=Join-Path $script:workspace 'different.nupkg'
+        New-TestZip $file $entries
+        $expected.githubSha256=(Get-FileHash $file).Hash.ToLowerInvariant()
+        { Assert-ClcCompanionPackage $file $expected } | Should -Throw '*identity or package bytes*'
+    }
+}
+
 Context 'Signing-aware package verification' {
     It 'accepts an unsigned local package after NuGet adds its repository signature for a prerelease version' {
         $published = [IO.File]::ReadAllBytes($script:signedPackagePath)

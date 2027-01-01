@@ -25,9 +25,14 @@ function Get-DistVersionFromBytes([byte[]] $Bytes) {
     Assert-DistVersion $value
     return $value
 }
-function Assert-DistReleaseTag([string] $Tag,[string] $Version) {
-    Assert-DistVersion $Version
-    if ($Tag -cne ('v'+$Version)) { throw 'Release tag does not match the shared repository version.' }
+function Get-DistNuGetContentHash([string] $DotnetPath,[string] $PackagePath) {
+    . "$PSScriptRoot/Sdk.Common.ps1"
+    . "$PSScriptRoot/release/Restore.Common.ps1"
+    $sdk=Import-ClcNuGetProjectModel $DotnetPath (Get-ClcSdkPin).version
+    $null=[Reflection.Assembly]::LoadFrom((Join-Path $sdk 'NuGet.Packaging.dll'))
+    $reader=[NuGet.Packaging.PackageArchiveReader]::new($PackagePath)
+    try { return $reader.GetContentHash([Threading.CancellationToken]::None,$null) }
+    finally { $reader.Dispose() }
 }
 function Get-DistModuleVersion([string] $ManifestText) {
     if ($ManifestText -isnot [string]) { throw 'Module manifest text is invalid.' }
@@ -85,7 +90,50 @@ function Read-DistJson {
     }
     try { Test-DistElement $document.RootElement }
     finally { $document.Dispose() }
-    [Text.UTF8Encoding]::new($false,$true).GetString($Bytes) | ConvertFrom-Json -AsHashtable -Depth 32 -DateKind String
+    [Text.UTF8Encoding]::new($false,$true).GetString($Bytes) | ConvertFrom-Json -AsHashtable -Depth 32 -DateKind String -NoEnumerate
+}
+
+function Read-DistCompatibility([byte[]] $Bytes) {
+    $policy=Read-DistJson $Bytes
+    Assert-DistFields $policy @('formatVersion','packageId','readinessContractVersion','validationContractVersion','applicationSchemaVersion','packages')
+    $contracts=@{formatVersion=1;readinessContractVersion=2;validationContractVersion=2;applicationSchemaVersion=4}
+    foreach ($field in $contracts.Keys) {
+        if ($policy[$field] -isnot [long] -or $policy[$field] -ne $contracts[$field]) { throw "Unsupported compatibility $field." }
+    }
+    if ($policy.packageId -isnot [string] -or $policy.packageId -cne 'Clc.Deployment.AspNetCore' -or
+        $policy.packages -isnot [array] -or !$policy.packages.Count) { throw 'Expected explicit Clc.Deployment.AspNetCore compatibility entries.' }
+    $versions=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $hashes=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($item in $policy.packages) {
+        Assert-DistFields $item @('version','releaseTag','sourceCommit','githubSha256','nugetSha256','nuGetContentHashSha512','dllSha256')
+        Assert-DistVersion $item.version
+        if (!$versions.Add($item.version)) { throw 'Duplicate or ambiguous companion version.' }
+        if ($item.releaseTag -isnot [string] -or $item.releaseTag -cnotin @("v$($item.version)","v-companion-$($item.version)") -or
+            $item.sourceCommit -isnot [string] -or $item.sourceCommit -cnotmatch '\A(?!0{40})[a-f0-9]{40}\z') {
+            throw 'Invalid companion release tag or source commit.'
+        }
+        foreach ($field in 'githubSha256','nugetSha256','dllSha256') {
+            if ($item[$field] -isnot [string] -or $item[$field] -cnotmatch '\A[a-f0-9]{64}\z') { throw "Invalid companion $field." }
+        }
+        $content=$item.nuGetContentHashSha512
+        if ($content -isnot [string] -or $content -cnotmatch '\A[A-Za-z0-9+/]{86}==\z' -or
+            [Convert]::ToBase64String([Convert]::FromBase64String($content)) -cne $content -or
+            !$hashes.Add($content) -or !$hashes.Add($item.githubSha256) -or !$hashes.Add($item.nugetSha256)) {
+            throw 'Invalid or ambiguous companion package integrity evidence.'
+        }
+    }
+    return $policy
+}
+
+function Get-DistCompatibility([string] $Repository,[string] $Revision) {
+    # Read the reviewed Git object. Never resolve policy relative to a consumer project.
+    if ($Revision -cnotmatch '\A[a-f0-9]{40}\z' -or (Get-DistGit $Repository @('rev-parse','HEAD')) -cne $Revision) {
+        throw 'Compatibility requires the reviewed toolkit revision.'
+    }
+    $path='src/Clc.Deployment/compatibility.json'
+    $bytes=Read-DistFileBytes (Join-Path $Repository $path)
+    Assert-DistGitBlobBytes $bytes (Get-DistGit $Repository @('rev-parse',($Revision+':'+$path)))
+    Read-DistCompatibility $bytes
 }
 function Open-DistEvidenceFile([string] $Path) {
     Assert-DistLocalPath $Path

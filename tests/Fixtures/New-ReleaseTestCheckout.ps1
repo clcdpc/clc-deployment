@@ -4,6 +4,7 @@ $null = [IO.Directory]::CreateDirectory((Join-Path $FixtureRepo 'src'))
 Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'src/Clc.Deployment') -Destination (Join-Path $FixtureRepo 'src') -Recurse
 Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'tools') -Destination $FixtureRepo -Recurse
 Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'VERSION') -Destination $FixtureRepo
+[IO.File]::WriteAllText((Join-Path $FixtureRepo 'tools/release-plan.json'),'{"component":"toolkit","version":"1.2.3"}')
 # Record the final host call inside the fixture checkout.
 Set-Content (Join-Path $fixtureRepo 'src/Clc.Deployment/Public/Invoke-ClcIisDeployment.ps1') -Value @'
 function Invoke-ClcIisDeployment {

@@ -1,3 +1,4 @@
+# The toolkit SHA must match orchestration.sharedRevision. Keep a supported companion pin independent.
 # Publication/deployment tail of the SAME tagged consumer workflow.
 # Add these jobs after package; do not install a workflow_run consumer.
 name: Application release stages

@@ -8,7 +8,8 @@ BeforeAll {
     $script:workflow=Normalize-WorkflowLineEndings ([IO.File]::ReadAllText($script:workflowPath))
     $script:workflowHeader=$script:workflow.Substring(0,$script:workflow.IndexOf('jobs:',[StringComparison]::Ordinal))
     $script:foundation=[regex]::Match($script:workflow,'(?ms)^  foundation:\r?\n(?<body>.*?)(?=^  publish:|\z)').Groups['body'].Value
-    $script:publish=[regex]::Match($script:workflow,'(?ms)^  publish:\r?\n(?<body>.*)\z').Groups['body'].Value
+    $script:publish=[regex]::Match($script:workflow,'(?ms)^  publish:\r?\n(?<body>.*?)(?=^  publish-toolkit:)').Groups['body'].Value
+    $script:toolkitPublisher=[regex]::Match($script:workflow,'(?ms)^  publish-toolkit:\n(?<body>.*)\z').Groups['body'].Value
     $script:caller=Normalize-WorkflowLineEndings (Get-Content "$script:RepositoryRoot/docs/examples/shared-host-commissioning.yml" -Raw)
     $script:commissioning=Normalize-WorkflowLineEndings ([IO.File]::ReadAllText((Join-Path $script:RepositoryRoot '.github/workflows/application-initialize.yml')))
     $script:admitJob=[regex]::Match($script:commissioning,'(?ms)^  admit:\n(.*?)(?=^  host:)').Groups[1].Value
@@ -179,7 +180,21 @@ Describe 'Shared release workflow permissions and artifact identity' {
         $workflowHeader | Should -Not -Match 'pull_request_target|self-hosted|id-token:\s*write|contents:\s*write'
         $foundation | Should -Match '(?m)^    runs-on: windows-2022$'
         $foundation | Should -Not -Match 'id-token:\s*write|contents:\s*write|secrets\.'
-        $publish | Should -Match "(?m)^    if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs/tags/v'\)$"
+        $publish | Should -Match "(?m)^    if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs/tags/v'\) && startsWith\(github\.ref, 'refs/tags/v-companion-'\)$"
+    }
+
+    It 'keeps the toolkit route behind tag approval and outside OIDC and NuGet publishing' {
+        $toolkitPublisher | Should -Match "(?m)^    if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs/tags/v'\) && !startsWith\(github\.ref, 'refs/tags/v-companion-'\)$"
+        $toolkitPublisher | Should -Match '(?m)^    environment: nuget-production$'
+        $toolkitPublisher | Should -Match '(?ms)^    permissions:\n      contents: write\n    steps:'
+        $toolkitPublisher | Should -Not -Match 'id-token|NuGet/login|NUGET_API_KEY|Initialize-PinnedSdk'
+        foreach ($step in 'release-checkout','release-scratch','release-download','release-verify','release-preflight') {
+            $toolkitPublisher | Should -Match ("(?m)^      - \*"+$step+"$")
+            $publish | Should -Match ("(?m)^      - &"+$step+"$")
+        }
+        $toolkitPublisher | Should -Match 'Publish-SharedRelease\.ps1'
+        $foundation | Should -Match 'Test-PublishedCompanions\.ps1'
+        $foundation | Should -Match 'Pack and test Clc.Deployment.AspNetCore\n        shell: pwsh'
     }
 
     It 'requires native Preview and Initialize on both pull requests and release tags' {

@@ -1,3 +1,4 @@
+# The toolkit SHA must match orchestration.sharedRevision. Keep a supported companion pin independent.
 # Consumer .github/workflows/release.yml. Extend qualification with your application checks.
 name: Application release
 on:

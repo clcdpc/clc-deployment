@@ -23,6 +23,7 @@ if ([IO.Directory]::Exists($OutputDirectory) -or [IO.File]::Exists($OutputDirect
 $null=[IO.Directory]::CreateDirectory($OutputDirectory)
 $api={param($method,$path,$body) Invoke-ClcReleaseApi -Repository $c.repository -Method $method -Path $path -Body $body}
 $source=Get-ClcVerifiedSource $c $Reference $SourceCommit $RunId $api
+$dotnetPath=$null
 if ($PSCmdlet.ParameterSetName -ceq 'Prequalified') {
     $qualified=Get-ClcQualifiedPublishInputs $c $SourceRoot $QualifiedPublishRoot $SdkVersion $ApplicationEntryPoint
     if ($PSBoundParameters.ContainsKey('DependencyLockSha256')) {
@@ -35,10 +36,11 @@ if ($PSCmdlet.ParameterSetName -ceq 'Prequalified') {
     $env:DOTNET_NOLOGO='1'
     . "$PSScriptRoot/ConventionalBuild.ps1"
     $sdk=& "$PSScriptRoot/../Initialize-PinnedSdk.ps1" -DestinationRoot (Join-Path $OutputDirectory 'sdk')
+    $dotnetPath=$sdk.dotnetPath
     $qualified=Invoke-ClcConventionalBuild $c $source $SourceRoot $OutputDirectory $sdk.dotnetPath
 }
 . "$PSScriptRoot/Package.Common.ps1"
-$result=New-ClcQualifiedArchive $c $source $qualified $OutputDirectory $RunId $RunAttempt
+$result=New-ClcQualifiedArchive $c $source $qualified $OutputDirectory $RunId $RunAttempt $dotnetPath
 $bundle=Join-Path $OutputDirectory 'qualified'
 if ($env:GITHUB_OUTPUT) {
     [IO.File]::AppendAllText($env:GITHUB_OUTPUT,"producer_run_id=$RunId`nproducer_run_attempt=$RunAttempt`n")

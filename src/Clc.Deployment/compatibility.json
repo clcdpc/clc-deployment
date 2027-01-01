@@ -1,0 +1,27 @@
+{
+  "formatVersion": 1,
+  "packageId": "Clc.Deployment.AspNetCore",
+  "readinessContractVersion": 2,
+  "validationContractVersion": 2,
+  "applicationSchemaVersion": 4,
+  "packages": [
+    {
+      "version": "0.1.0-beta.25",
+      "sourceCommit": "92f4c59ec5a749cfe24cc56b8f05e00ed22530b0",
+      "releaseTag": "v0.1.0-beta.25",
+      "githubSha256": "18ee1056f3855c23ab63a8ecb9ebf137261813fdf137d5e178531288019b1039",
+      "nugetSha256": "991517fe727ee04e2e048547aeb0bc16146af41e213d36aca41a2e09993f656d",
+      "nuGetContentHashSha512": "n9TleVbu0exwwUeMDT233uQAuUOsFiP+/76eWSbxg+/zFei5A7HXk+VMr9DLmHFKiYvfr4PMfmahKg7ej7figA==",
+      "dllSha256": "a281d4c28b1f8fe3f349d9182fc6607ec4493b73b360741651b75db8225fc7b3"
+    },
+    {
+      "version": "0.1.0-beta.26",
+      "sourceCommit": "eaf018b06cad0a8d077de34bad6c777300befd27",
+      "releaseTag": "v0.1.0-beta.26",
+      "githubSha256": "059eb02a3f7f385c1bf662e05e4db2d2c6e9be15e71cef5369024616e2c36446",
+      "nugetSha256": "e5a1944cb21e7d89be8dd7392960b1aa99afca21869d03fd2522bcf2a0ecb977",
+      "nuGetContentHashSha512": "Y2lDpKs4WvjX+2XVnDlygfh9RpyUd4Jmeild0br8RJFd+WMEVuxlbXX2bNbaYyUb32OUgZ+aWIhXzN5pZQNhsQ==",
+      "dllSha256": "2039d1b3cef725024c0b3ad2916e24a27f56ca1943ec9e6b63cbf33364e60ef8"
+    }
+  ]
+}

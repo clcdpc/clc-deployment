@@ -12,10 +12,13 @@ $source=(& git -C $repository rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Could not identify the committed toolkit source.' }
 if ($PSBoundParameters.ContainsKey('ExpectedSourceCommit') -and $source -cne $ExpectedSourceCommit) { throw 'Candidate HEAD differs from the expected source commit.' }
 $null=[IO.Directory]::CreateDirectory($OutputRoot)
+. "$PSScriptRoot/SharedRelease.Common.ps1"
+$plan=Get-SharedReleasePlan $repository $source
+$version=if ($plan.component -ceq 'toolkit') { $plan.version }
 $first=Join-Path $OutputRoot 'toolkit.zip'
 $second=Join-Path $OutputRoot 'repeat.zip'
-$identity=& "$PSScriptRoot/New-ToolkitDistribution.ps1" -RepositoryRoot $repository -SourceCommit $source -OutputPath $first
-$repeat=& "$PSScriptRoot/New-ToolkitDistribution.ps1" -RepositoryRoot $repository -SourceCommit $source -OutputPath $second
+$identity=& "$PSScriptRoot/New-ToolkitDistribution.ps1" -RepositoryRoot $repository -SourceCommit $source -OutputPath $first -ReleaseVersion $version
+$repeat=& "$PSScriptRoot/New-ToolkitDistribution.ps1" -RepositoryRoot $repository -SourceCommit $source -OutputPath $second -ReleaseVersion $version
 if ($identity.distributionSha256 -cne $repeat.distributionSha256) { throw 'The exact toolkit build did not reproduce.' }
 $extraction=& "$PSScriptRoot/Expand-ToolkitDistribution.ps1" -ArchivePath $first -ExpectedSha256 $identity.distributionSha256 -ExpectedSourceCommit $source -ExpectedVersion $identity.moduleVersion -DestinationRoot (Join-Path $OutputRoot 'toolkit')
 Import-Module $extraction.moduleManifestPath -Force

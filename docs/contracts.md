@@ -65,6 +65,12 @@ Restrict untrusted writers on the shared parent. Depending on the rights granted
 
 New binaries inherit from the destination directory. Replacement preserves the existing file's Windows access list when its path is retained. Verify application runtime permissions through startup and acceptance. Diagnose staging, backup, and publication errors against the path and operation reported by Windows.
 
+## Independent component identity
+
+The toolkit version and pinned builder commit identify deployment code. The application source commit identifies the release being deployed. A direct `Clc.Deployment.AspNetCore` dependency has its own exact NuGet version, repository commit and integrity evidence. The [policy](../src/Clc.Deployment/compatibility.json) uses format 1 with readiness 2, validation 2 and application schema 4. A matching major, minor or earlier version establishes no compatibility.
+
+The source and module inventories in toolkit distribution 4 cover the same policy bytes. The [component release manifest](releasing.md#publish-and-verify) uses format 2 to distinguish exactly one publication from the supported-package list. It is separate from the application ZIP manifest below. Verify against independent trusted workflow evidence.
+
 ## Release and readiness formats
 
 Application metadata and manifests use `schemaVersion: 4`. They describe the source, build, target, toolkit, entry-point DLL and file inventory. `validateConfiguration` is a Boolean in the package. Publication requires it to match the protected consumer setting, which defaults to false. [Metadata schema](../schemas/release-metadata.schema.json) · [Manifest schema](../schemas/release-manifest.schema.json)

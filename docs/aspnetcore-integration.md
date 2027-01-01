@@ -1,6 +1,6 @@
 # Integrate an ASP.NET Core application
 
-Use a .NET 10 Web SDK project, the exact published companion version and the corresponding reviewed toolkit commit. Until beta.26 is published and indexed, substitute your published version in these examples. Only the toolkit's isolated tests use the candidate from a temporary feed. [Caller files and locks](shared-release-orchestration.md)
+Use a .NET 10 Web SDK project with a direct, exact package reference supported by your [pinned toolkit](shared-release-orchestration.md#upgrade-a-pin). The beta.27 toolkit candidate accepts published `[0.1.0-beta.25]` and `[0.1.0-beta.26]`. Its workflow SHA can differ from the package source commit. With central package management put the bracketed version in `PackageVersion` and keep the direct `PackageReference` in the web project. [Caller files and locks](shared-release-orchestration.md)
 
 ## Minimal integration
 
@@ -11,7 +11,7 @@ In the web project, add the application ID and a direct reference. [Complete pro
   <ClcApplicationId>example</ClcApplicationId>
 </PropertyGroup>
 <ItemGroup>
-  <PackageReference Include="Clc.Deployment.AspNetCore" Version="[0.1.0-beta.26]" />
+  <PackageReference Include="Clc.Deployment.AspNetCore" Version="[0.1.0-beta.25]" />
 </ItemGroup>
 ```
 
