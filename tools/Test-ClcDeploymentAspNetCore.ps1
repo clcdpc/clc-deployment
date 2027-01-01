@@ -17,7 +17,12 @@ if (-not [IO.File]::Exists($dotnet)) { throw 'The pinned .NET SDK executable was
 . "$PSScriptRoot/Sdk.Common.ps1"
 Assert-ClcSdkVersion (& $dotnet --version) $LASTEXITCODE
 
-$version = if ($ReleaseVersion) { Assert-DistVersion $ReleaseVersion; $ReleaseVersion } else { Get-DistVersionFromBytes ([IO.File]::ReadAllBytes((Join-Path $repository 'VERSION'))) }
+$version = $ReleaseVersion
+if (!$version) {
+    $version=& $dotnet msbuild "$repository/src/Clc.Deployment.AspNetCore/Clc.Deployment.AspNetCore.csproj" -nologo -getProperty:PackageVersion
+    if ($LASTEXITCODE) { throw 'Cannot determine the companion development version.' }
+}
+Assert-DistVersion $version
 if (-not $SourceCommit) { $SourceCommit = Get-DistGit $repository @('rev-parse','HEAD') }
 if ($SourceCommit -cnotmatch '\A[a-f0-9]{40}\z') { throw 'The companion source commit identity is invalid.' }
 
@@ -47,11 +52,11 @@ if (-not $PackagePath) {
 } else {
     $package = [IO.Path]::GetFullPath($PackagePath)
     if (-not [IO.File]::Exists($package)) { throw 'The supplied companion package was not found.' }
-    if ([IO.Path]::GetFileName($package) -cne $packageName) { throw 'The supplied package filename does not match the shared version.' }
+    if ([IO.Path]::GetFileName($package) -cne $packageName) { throw 'The supplied package filename does not match the companion version.' }
     $feedPackage = Join-Path $feed $packageName
     [IO.File]::Copy($package,$feedPackage,$false)
 }
-if (-not [IO.File]::Exists($package)) { throw 'The exact shared-version companion package was not created.' }
+if (-not [IO.File]::Exists($package)) { throw 'The expected companion package was not created.' }
 
 $packageIdentity=Get-DistNuGetPackageIdentity $package
 if ($packageIdentity.id -cne 'Clc.Deployment.AspNetCore' -or $packageIdentity.version -cne $version -or
@@ -62,7 +67,12 @@ if ($packageIdentity.id -cne 'Clc.Deployment.AspNetCore' -or $packageIdentity.ve
 }
 
 $digest = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
-$expectedContentHash = [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes($package)))
+. "$PSScriptRoot/release/Restore.Common.ps1"
+$sdk=Import-ClcNuGetProjectModel $dotnet (Get-ClcSdkPin).version
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $sdk 'NuGet.Packaging.dll'))
+$reader=[NuGet.Packaging.PackageArchiveReader]::new($package)
+try { $expectedContentHash=$reader.GetContentHash([Threading.CancellationToken]::None,$null) }
+finally { $reader.Dispose() }
 
 & $dotnet restore $testProject --source $feed --packages $packageCache --lock-file-path $candidateLockFile --no-http-cache --nologo -p:ClcReleaseVersion=$version | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Packed ASP.NET Core companion restore failed.' }

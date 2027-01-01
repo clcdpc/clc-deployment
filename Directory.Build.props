@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <ClcReleaseVersion Condition="'$(ClcReleaseVersion)' == ''">$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)VERSION').Trim())</ClcReleaseVersion>
+    <ClcReleaseVersion Condition="'$(ClcReleaseVersion)' == ''">0.0.0-local</ClcReleaseVersion>
     <Version>$(ClcReleaseVersion)</Version>
     <PackageVersion>$(ClcReleaseVersion)</PackageVersion>
   </PropertyGroup>

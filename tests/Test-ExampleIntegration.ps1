@@ -1,10 +1,13 @@
-param([string] $DotnetPath,[string] $Feed,[string] $Work,[string] $ToolsRoot,[string] $Substitute)
+param([string] $DotnetPath,[string] $Feed,[string] $Work,[string] $ToolsRoot,$Companion)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $repository=Split-Path $PSScriptRoot
 $examples=Join-Path $repository 'docs/examples'
 $toolkit=$repository
-$revision=git -C $toolkit rev-parse HEAD
+$candidate=git -C $toolkit rev-parse HEAD
+$revision=$Companion.sourceCommit
+$version=$Companion.version
+$exampleProject=[IO.File]::ReadAllText("$examples/Example.csproj").Replace('[0.1.0-beta.25]',"[$version]")
 $consumer=Join-Path $Work 'consumer'
 foreach ($path in '.clc','.github/workflows','src/Example/config','src/Shared Library','tests/Example.Tests','tests/Integration.Tests') {
     $null=[IO.Directory]::CreateDirectory((Join-Path $consumer $path))
@@ -17,7 +20,7 @@ Install-Example shared-host-commissioning.yml .github/workflows/initialize-deplo
 Install-Example shared-verify.yml .github/workflows/verify-deployment.yml
 Install-Example shared-conventional-build.yml .github/workflows/release.yml
 Install-Example shared-release.json .clc/release.json
-Install-Example Example.csproj src/Example/Example.csproj
+[IO.File]::WriteAllText("$consumer/src/Example/Example.csproj",$exampleProject)
 Install-Example Program.cs src/Example/Program.cs
 $configExample=[Text.Encoding]::UTF8.GetBytes('{"Endpoint":"https://example.invalid/"}')
 [IO.File]::WriteAllBytes("$consumer/src/Example/config/example.json",$configExample)
@@ -39,7 +42,7 @@ $project=Join-Path $consumer 'src/Example/Example.csproj'
 [IO.File]::WriteAllText("$consumer/src/Shared Library/Library.csproj",'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>')
 $env:NUGET_PACKAGES=Join-Path $Work 'cache'
 Copy-Item "$PSScriptRoot/Fixtures/Conventional/NuGet.Config" $consumer
-# Keep the candidate source available during the real locked restores.
+# The isolated feed contains the verified, repository-signed package.
 & $DotnetPath nuget add source $Feed --name candidate --configfile "$consumer/NuGet.Config"
 if ($LASTEXITCODE) { throw 'Cannot configure the isolated feed.' }
 foreach ($name in 'Example.Tests','Integration.Tests') {
@@ -62,8 +65,30 @@ public class Integration
     & $DotnetPath restore $path --use-lock-file --runtime win-x64 --configfile "$consumer/NuGet.Config" -p:Configuration=Release -p:SelfContained=false -p:ClcIdentityKind=Release
     if ($LASTEXITCODE) { throw 'Cannot generate example locks.' }
 }
+# Start with committed old pins and matching dependency locks, then change pins only.
 . "$toolkit/tools/Distribution.Common.ps1"
+function Get-ConsumerInputs {
+    Get-ChildItem "$consumer/src","$consumer/tests" -File -Recurse |
+        Where-Object FullName -NotMatch '[\\/](obj|bin)[\\/]' | Sort-Object FullName |
+        ForEach-Object { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash)" }
+}
+function Update-ExamplePin {
+    foreach ($file in Get-ChildItem "$consumer/.clc","$consumer/.github/workflows" -File) {
+        $text=[IO.File]::ReadAllText($file.FullName)
+        if (!$text.Contains($Companion.sourceCommit)) { throw "Missing old pin in $($file.Name)." }
+        [IO.File]::WriteAllText($file.FullName,$text.Replace($Companion.sourceCommit,$candidate))
+    }
+}
+$inputs=Get-ConsumerInputs
+$appLock=(Get-Content "$consumer/src/Example/packages.lock.json" -Raw | ConvertFrom-Json).dependencies.'net10.0'.'Clc.Deployment.AspNetCore'
+if ($appLock.type -cne 'Direct' -or $appLock.requested -cne "[$version, $version]" -or $appLock.contentHash -cne $Companion.nuGetContentHashSha512) {
+    throw 'Initial exact companion lock differs from published evidence.'
+}
 $null=Get-DistGit $consumer @('init','--initial-branch=master')
+$null=Get-DistGit $consumer @('add','.clc','.github','src','tests',':!**/obj/**',':!**/bin/**')
+$null=Get-DistGit $consumer @('-c','user.name=Example','-c','user.email=example@example.invalid','-c','commit.gpgsign=false','commit','-m','Original pins and locked consumer')
+Update-ExamplePin
+$revision=$candidate
 $null=Get-DistGit $consumer @('add','.clc','.github')
 $null=Get-DistGit $consumer @('-c','user.name=Example','-c','user.email=example@example.invalid','-c','commit.gpgsign=false','commit','-m','Fixture identity')
 & "$PSScriptRoot/Test-ConsumerWorkflows.ps1" -SourceRoot $consumer -ToolsRoot $ToolsRoot -Work $Work -DotnetPath $DotnetPath
@@ -79,8 +104,13 @@ foreach ($example in 'shared-release','shared-multiple','shared-no-tests') {
 foreach ($tag in 'v1.2.3-dev.1','v1.2.3','v1.2.3-beta.1','v1.2.3-rc.1') {
     if (-not [IO.File]::Exists("$Work/shared-no-tests/$tag/qualified/release.zip")) { throw "Full qualification omitted $tag." }
 }
+$revision=$Companion.sourceCommit
+Install-Example shared-host-commissioning.yml .github/workflows/initialize-deployment.yml
+Install-Example shared-verify.yml .github/workflows/verify-deployment.yml
 Install-Example shared-prequalified-build.yml .github/workflows/release.yml
 Install-Example shared-prequalified.json .clc/release.json
+Update-ExamplePin
+$revision=$candidate
 $verification=Join-Path $consumer '.github/workflows/verify-deployment.yml'
 $caller=[IO.File]::ReadAllText($verification)
 $custom=[IO.File]::ReadAllText($release)
@@ -104,8 +134,7 @@ try {
 }
 $params=@{QualifiedPublishRoot=(Join-Path $Work 'shared-release/v1.2.3-dev.1/publish');ApplicationEntryPoint='Example.dll'
     Reference='v1.2.3-dev.1';SdkVersion=(& $DotnetPath --version)}
-$withoutLock=& $verify @common @params -OutputDirectory (Join-Path $Work 'custom') 6>&1
-if (($withoutLock -join ' ') -notlike '*NOT RUN*lock*DLL*revision*') { throw 'Missing custom evidence was not reported.' }
+Assert-RejectedExample 'custom-missing-lock' '*requires the selected application dependency lock*' $params
 Assert-RejectedExample 'traversal' '*canonical*' ($params+@{DependencyLockPath='src/Example/../Example/packages.lock.json'})
 if (Test-Path "$Work/traversal/$($params.Reference)/qualified/release.zip") { throw 'A noncanonical lock path produced an archive.' }
 $params.DependencyLockPath='src/Example/packages.lock.json'
@@ -119,10 +148,14 @@ foreach ($case in 'shared-release','locked') {
         }
     } finally { $zip.Dispose() }
 }
+if (Compare-Object $inputs (Get-ConsumerInputs)) { throw 'Pin-only migration changed application source, references or locks.' }
+Write-Host "Pin-only $version upgrade passed with byte-identical consumer inputs and locks."
 $dll=Join-Path $params.QualifiedPublishRoot 'Clc.Deployment.AspNetCore.dll'
 $original=[IO.File]::ReadAllBytes($dll)
 try {
-    [IO.File]::Copy($Substitute,$dll,$true)
+    [IO.File]::Delete($dll)
+    Assert-RejectedExample 'missing-companion' '*one companion DLL*' $params
+    [IO.File]::Copy((Join-Path $params.QualifiedPublishRoot 'Example.dll'),$dll)
     Assert-RejectedExample 'substitution' '*companion differs*' $params
 } finally { [IO.File]::WriteAllBytes($dll,$original) }
 $params.ProjectAssetsPath=Join-Path $consumer 'src/Example/obj/project.assets.json'
@@ -133,7 +166,7 @@ $evidence=@{entryPoint='Example.dll';lockPath=(Join-Path $consumer $params.Depen
 $restore=Read-ClcApplicationRestore $evidence $DotnetPath
 try {
     Assert-ClcArchiveDependencies (Join-Path $Work 'locked/v1.2.3-dev.1/qualified/release.zip') $evidence ('b'*40) $restore
-    throw 'Companion from another commit passed verification.'
+    throw 'Wrong toolkit revision passed verification.'
 } catch { if ($_.Exception.Message -notlike '*reviewed toolkit revision*') { throw } }
 
 # NuGet uses the project alias in the runtime graph and a normalized framework in the lock.
@@ -161,7 +194,7 @@ try {
     [IO.File]::WriteAllText($evidence.assets,($broken | ConvertTo-Json -Depth 64))
     Assert-RejectedExample 'different-framework' '*restore framework*' $params
     $broken=$assets | ConvertFrom-Json -AsHashtable
-    $broken.targets['net10.0-windows/win-x64'].Remove('Clc.Deployment.AspNetCore/0.1.0-beta.26')
+    $broken.targets['net10.0-windows/win-x64'].Remove("Clc.Deployment.AspNetCore/$version")
     [IO.File]::WriteAllText($evidence.assets,($broken | ConvertTo-Json -Depth 64))
     Assert-RejectedExample 'no-runtime-companion' '*matching application lock*' $params
 } finally {
@@ -175,7 +208,7 @@ $mock=[IO.Directory]::CreateDirectory((Join-Path $consumer 'src/Mock')).FullName
 Copy-Item "$consumer/src/Shared Library/Library.csproj" "$mock/Mock.csproj"
 Install-Example Program.cs src/Selected/Program.cs
 $project=Join-Path $app 'Example.csproj'
-[IO.File]::WriteAllText($project,[IO.File]::ReadAllText("$examples/Example.csproj").Replace('</Project>',@'
+[IO.File]::WriteAllText($project,$exampleProject.Replace('</Project>',@'
   <ItemGroup Condition="'$(ClcIdentityKind)' != 'Release'">
     <ProjectReference Include="../Mock/Mock.csproj" />
   </ItemGroup>
@@ -229,7 +262,7 @@ foreach ($version in '1.0.0','2.0.0') {
 $app=[IO.Directory]::CreateDirectory((Join-Path $consumer 'src/SharedLock')).FullName
 Install-Example Program.cs src/SharedLock/Program.cs
 $project=Join-Path $app 'Example.csproj'
-[IO.File]::WriteAllText($project,[IO.File]::ReadAllText("$examples/Example.csproj").Replace('</ItemGroup>',@'
+[IO.File]::WriteAllText($project,$exampleProject.Replace('</ItemGroup>',@'
     <PackageReference Include="Example.Support" Version="[1.0.0]" Condition="'$(ClcIdentityKind)' != 'Release'" />
     <PackageReference Include="Example.Support" Version="[2.0.0]" Condition="'$(ClcIdentityKind)' == 'Release'" />
   </ItemGroup>

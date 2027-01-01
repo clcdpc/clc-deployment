@@ -35,7 +35,7 @@ try {
     $moduleName='Clc.Deployment'
     if ((Get-DistInventoryHash $record.files) -cne $record.inventorySha256 -or (Get-DistInventoryHash $record.sourceFiles) -cne $record.sourceInventorySha256 -or $entries.Count -ne $record.files.Count+2) { throw 'Distribution inventory differs.' }
     foreach ($file in $record.files) {
-        if ($file.path -cnotmatch ('^('+[regex]::Escape($moduleName)+'\.ps[dm]1|Private/ReleaseTag\.cs|(Private|Public)/[A-Za-z0-9.-]+\.ps1)$')) { throw 'Unexpected module runtime file.' }
+        if ($file.path -cnotmatch ('^('+[regex]::Escape($moduleName)+'\.ps[dm]1|compatibility\.json|Private/ReleaseTag\.cs|(Private|Public)/[A-Za-z0-9.-]+\.ps1)$')) { throw 'Unexpected module runtime file.' }
         $name=$moduleName+'/'+$file.path
         if (-not $entries.ContainsKey($name)) { throw 'Missing module file.' }
         $bytes=Read-DistEntry $entries[$name]
@@ -44,6 +44,9 @@ try {
         # The output manifest is version-stamped; all substantive module files remain source-exact.
         if ($sourceFile.Count -ne 1 -or ($file.path -cne ($moduleName+'.psd1') -and ($sourceFile[0].length -ne $file.length -or $sourceFile[0].sha256 -cne $file.sha256))) { throw 'Module/source inventory differs.' }
     }
+    $policyName="$moduleName/compatibility.json"
+    if (!$entries.ContainsKey($policyName)) { throw 'Missing toolkit compatibility declaration.' }
+    $compatibility=Read-DistCompatibility (Read-DistEntry $entries[$policyName] 4194304)
     $moduleManifest=[Text.UTF8Encoding]::new($false,$true).GetString((Read-DistEntry $entries[$moduleName+'/'+$moduleName+'.psd1']))
     if ((Get-DistModuleVersion $moduleManifest) -cne $ExpectedVersion) { throw 'Module manifest version differs from distribution identity.' }
     if ($ExtractedModuleRoot) {
@@ -76,5 +79,5 @@ try {
         }
     }
     [pscustomobject]@{integrityVerified=$true;authenticatedByThisCheck=$false;sourceCommit=$record.sourceCommit;moduleVersion=$record.moduleVersion;
-        distributionSha256=$ExpectedSha256;inventorySha256=$record.inventorySha256;sourceInventorySha256=$record.sourceInventorySha256;fileCount=$record.files.Count;formatVersion=$record.formatVersion;moduleName=$moduleName}
+        distributionSha256=$ExpectedSha256;inventorySha256=$record.inventorySha256;sourceInventorySha256=$record.sourceInventorySha256;fileCount=$record.files.Count;formatVersion=$record.formatVersion;moduleName=$moduleName;compatibility=$compatibility}
 } finally { if ($null -ne $zip) { $zip.Dispose() }; $stream.Dispose() }

@@ -6,6 +6,8 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot '../../src/Clc.Deployment/Private/ReleaseTag.ps1')
 . (Join-Path $PSScriptRoot '../../src/Clc.Deployment/Private/Paths.ps1')
 . (Join-Path $PSScriptRoot '../SharedReleasePublisher.Common.ps1')
+. (Join-Path $PSScriptRoot '../Distribution.Common.ps1')
+. (Join-Path $PSScriptRoot 'CompanionVerification.ps1')
 . (Join-Path $PSScriptRoot '../Application.Metadata.ps1')
 . (Join-Path $PSScriptRoot '../PrivateRepository.ps1')
 
@@ -277,6 +279,8 @@ function Get-ClcVerifiedPackage {
     if ($inspection.targetId -cne $route.targetId -or $inspection.applicationId -cne $Configuration.applicationId -or $inspection.releaseId -cne $s.releaseId -or $inspection.sourceCommit -cne $s.sourceCommit -or
         $manifest.source.repository -cne $s.repository -or $manifest.build.workflowPath -cne $p.workflowPath -or $manifest.build.runId -ne $p.runId -or $manifest.build.runAttempt -ne $p.runAttempt -or $manifest.build.job -cne $p.buildJob) { throw 'Package bytes do not bind the qualified source and producer.' }
     if (-not $Configuration.Contains('orchestration') -or $manifest.builder.sourceCommit -cne $Configuration.orchestration.sharedRevision) { throw 'Package builder revision differs from protected orchestration.sharedRevision.' }
+    $published=@{entryPoint=$manifest.entryPoint;lockHash=$manifest.build.dependencyLockSha256}
+    Assert-ClcArchiveDependencies $ArchivePath $published $manifest.builder.sourceCommit
     $validateConfiguration=$false
     if ($Configuration.Contains('validateConfiguration')) {
         $validateConfiguration=$Configuration.validateConfiguration

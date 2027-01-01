@@ -1,5 +1,7 @@
 function New-ClcQualifiedArchive {
-    param($c,$source,$qualified,[string] $OutputDirectory,[long] $RunId,[long] $RunAttempt)
+    param($c,$source,$qualified,[string] $OutputDirectory,[long] $RunId,[long] $RunAttempt,[string] $DotnetPath)
+    $restore=Read-ClcApplicationRestore $qualified $DotnetPath
+    if ($restore) { $qualified.lockHash=$restore.lockHash }
     $publish=$qualified.publishRoot
     $embedded=Get-ClcEmbeddedMetadata (Join-Path $publish $qualified.entryPoint)
     Assert-ClcCompiledApplicationIdentity $embedded $c.applicationId $source.identity.releaseId $source.identity.sourceCommit
@@ -14,7 +16,10 @@ function New-ClcQualifiedArchive {
     $parameters=@{PublishRoot=$publish;MetadataPath=(Join-Path $OutputDirectory 'metadata.json')}
     [IO.File]::WriteAllText($parameters.MetadataPath,($metadata | ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
     $bundle=Join-Path $OutputDirectory 'qualified'; $null=[IO.Directory]::CreateDirectory($bundle)
-    $parameters.OutputPath=Join-Path $bundle 'release.zip'
+    $parameters.OutputPath=Join-Path $OutputDirectory 'candidate.zip'
     $result=New-ClcRelease @parameters
+    Assert-ClcArchiveDependencies $result.archivePath $qualified $c.orchestration.sharedRevision $restore
+    $result.archivePath=Join-Path $bundle 'release.zip'
+    [IO.File]::Move($parameters.OutputPath,$result.archivePath)
     return $result
 }

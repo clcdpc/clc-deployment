@@ -16,12 +16,10 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot/../Distribution.Common.ps1"
 . "$PSScriptRoot/Workflow.Common.ps1"
 . "$PSScriptRoot/ConventionalBuild.ps1"
 . "$PSScriptRoot/Package.Common.ps1"
 . "$PSScriptRoot/ConsumerWorkflows.ps1"
-. "$PSScriptRoot/CompanionVerification.ps1"
 if (($ProjectAssetsPath -or $DependencyLockSha256) -and -not $DependencyLockPath) { throw 'Supply the application lock with restore evidence.' }
 $toolkit=[IO.Path]::GetFullPath("$PSScriptRoot/../..")
 $SourceRoot=[IO.Path]::GetFullPath($SourceRoot)
@@ -66,12 +64,9 @@ foreach ($tag in $tags) {
                 else { Join-Path (Split-Path $qualified.lockPath) 'obj/project.assets.json' }
         }
     }
-    $restore=Read-ClcApplicationRestore $qualified $DotnetPath
-    if ($restore) { $qualified.lockHash=$restore.lockHash }
-    $null=New-ClcQualifiedArchive $c $source $qualified $directory 1 1
+    $null=New-ClcQualifiedArchive $c $source $qualified $directory 1 1 $DotnetPath
     $producer=@{workflowPath=$c.producer.workflowPath;buildJob=$c.producer.job;runId=1;runAttempt=1}
     $archive=Join-Path $directory 'qualified/release.zip'
     $inspection=Get-ClcVerifiedPackage $c $source $producer $archive
-    Assert-ClcArchiveDependencies $archive $qualified $pin $restore
     Write-Host "Verified $tag package SHA-256 $($inspection.archiveSha256). No publication or deployment."
 }

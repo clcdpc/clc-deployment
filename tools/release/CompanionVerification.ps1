@@ -1,12 +1,3 @@
-# Inspect release.zip itself. A custom producer need not use the conventional build.
-function Assert-ClcCompanionPackage([string] $Path,[string] $Version,[string] $Revision) {
-    $companion=Get-DistNuGetPackageIdentity $Path
-    if ($companion.id -cne 'Clc.Deployment.AspNetCore' -or $companion.version -cne $Version -or
-        $companion.repositoryCommit -cne $Revision -or $companion.repositoryUrl -cne 'https://github.com/clcdpc/clc-deployment') {
-        throw 'Select the companion built from the reviewed toolkit revision.'
-    }
-}
-
 function Get-ClcApplicationFramework($Assets,$Lock) {
     # The application publish selects one framework. Lock keys use NuGet's
     # normalized name, while project and RID targets use its evaluated alias.
@@ -71,56 +62,93 @@ function Read-ClcApplicationRestore($Qualified,$DotnetPath) {
     return @{sdk=$sdk;assets=$assets;framework=$framework;lockHash=$digest}
 }
 
+function Get-ClcSupportedCompanion($Policy,[string] $Version) {
+    $selected=@($Policy.packages | Where-Object version -CEQ $Version)
+    if ($selected.Count -ne 1) { throw "Clc.Deployment.AspNetCore $Version is unsupported by this toolkit. Select a declared exact package version." }
+    return $selected[0]
+}
+
+function Assert-ClcCompanionPackage([string] $Path,$Expected) {
+    $companion=Get-DistNuGetPackageIdentity $Path
+    if ($companion.id -cne 'Clc.Deployment.AspNetCore' -or $companion.version -cne $Expected.version -or
+        $companion.repositoryCommit -cne $Expected.sourceCommit -or $companion.repositoryType -cne 'git' -or
+        $companion.repositoryUrl -cne 'https://github.com/clcdpc/clc-deployment' -or
+        (Get-FileHash -LiteralPath $Path).Hash.ToLowerInvariant() -cnotin @($Expected.nugetSha256,$Expected.githubSha256)) {
+        throw "Restored companion identity or package bytes differ from the reviewed $($Expected.version) release."
+    }
+}
+
+# Recheck the actual application archive at publication, even for custom producers
+# whose restore cache is available only during qualification.
 function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Restore) {
     $zip=[IO.Compression.ZipFile]::OpenRead($ArchivePath)
     try {
+        $id='Clc.Deployment.AspNetCore'
+        $dlls=@($zip.Entries | Where-Object Name -EQ "$id.dll")
         $assembly=[IO.Path]::GetFileNameWithoutExtension($Qualified.entryPoint)
         $json=$zip.GetEntry("application/$assembly.deps.json")
-        if (-not $json) { throw 'Missing packaged application dependencies.' }
-        $deps=[Text.Encoding]::UTF8.GetString((Read-DistEntry $json)) | ConvertFrom-Json -AsHashtable
-        $runtime=$deps.runtimeTarget.name
-        if ($runtime -cne '.NETCoreApp,Version=v10.0/win-x64') { throw 'Expected .NET 10 win-x64 publish dependencies.' }
-        if (-not $Qualified.ContainsKey('lockPath')) {
-            Write-Host 'Companion checks NOT RUN. No application lock supplied to establish dependency consistency, DLL bytes or toolkit revision.'
+        if (!$json) {
+            if ($dlls.Count -or $Restore) { throw 'Missing packaged application dependencies.' }
             return
         }
-        $assets=$Restore.assets
-        $id='Clc.Deployment.AspNetCore'
-        $framework=$Restore.framework
-        $package=$framework.dependencies | Where-Object Id -CEQ $id
-        $request=$framework['requests']?[$id]
-        $dll=$zip.GetEntry("application/$id.dll")
+        $deps=[Text.Encoding]::UTF8.GetString((Read-DistEntry $json)) | ConvertFrom-Json -AsHashtable
+        $runtime=$deps.runtimeTarget.name
         $target=$deps.targets[$runtime]
-        if (-not $package) {
-            if ($dll -or $request -or $deps.libraries.Keys -like "$id/*" -or $target.Keys -like "$id/*" -or $framework.target.Keys -like "$id/*") {
+        $libraries=@($deps.libraries.Keys -like "$id/*")
+        $targets=@($target.Keys -like "$id/*")
+        $application=@($target.Values | Where-Object { $_['runtime']?[$Qualified.entryPoint] })
+        $direct=@($application | Where-Object { $_['dependencies']?[$id] })
+        $package=$null
+        if ($Restore) {
+            $framework=$Restore.framework
+            $package=$framework.dependencies | Where-Object Id -CEQ $id
+            $request=$framework['requests']?[$id]
+            if (!$package -and ($request -or $framework.target.Keys -like "$id/*" -or $Restore.assets.libraries.Keys -like "$id/*")) {
                 throw 'Companion dependency missing from the application lock.'
             }
+        }
+        if (!$package -and !$dlls.Count -and !$libraries.Count -and !$targets.Count -and !$direct.Count) {
             Write-Host 'No companion dependency selected. Companion DLL and source checks NOT RUN.'
             return
         }
-        $version=$package.ResolvedVersion.ToNormalizedString()
+        if ($runtime -cne '.NETCoreApp,Version=v10.0/win-x64' -or $libraries.Count -ne 1 -or $targets.Count -ne 1 -or
+            $dlls.Count -ne 1 -or $dlls[0].FullName -cne "application/$id.dll" -or $application.Count -ne 1 -or $direct.Count -ne 1) {
+            throw 'Expected one direct companion dependency, matching publish metadata and one companion DLL.'
+        }
+        $version=$direct[0].dependencies[$id]
         Assert-DistVersion $version
+        $root=[IO.Path]::GetFullPath("$PSScriptRoot/../..")
+        $expected=Get-ClcSupportedCompanion (Get-DistCompatibility $root $Revision) $version
         $key="$id/$version"
         $asset="lib/net10.0/$id.dll"
         $relative=$key.ToLowerInvariant()
         $library=$deps.libraries[$key]
+        if ($libraries[0] -cne $key -or $targets[0] -cne $key -or $library.type -cne 'package' -or $library.path -cne $relative -or
+            $library.sha512 -cne "sha512-$($expected.nuGetContentHashSha512)" -or !$target[$key]['runtime']?[$asset]) {
+            throw 'Published companion dependencies differ from the declared package.'
+        }
+        if ((Get-DistHash (Read-DistEntry $dlls[0])) -cne $expected.dllSha256) {
+            throw 'Packaged companion differs from the selected NuGet package.'
+        }
+        if (!$Qualified['lockHash']) { throw 'Companion qualification requires the selected application dependency lock.' }
+        if (!$Restore) {
+            Write-Host "Archived companion $version ($($expected.sourceCommit)) verified against toolkit $Revision."
+            return
+        }
+        $assets=$Restore.assets
         $restored=$assets.libraries[$key]
         $selected=$framework.target[$key]
-        $application=@($target.Values | Where-Object { $_['runtime']?[$Qualified.entryPoint] })
-        if ($package.Type -cne 'Direct' -or -not $request -or $request.version -cne "[$version, $version]" -or
-            $application.Count -ne 1 -or $application[0]['dependencies']?[$id] -cne $version -or
-            -not $restored -or $restored.type -cne 'package' -or $restored.path -cne $relative -or
-            $restored.sha512 -cne $package.contentHash -or -not $selected -or -not $selected['runtime']?[$asset] -or
-            -not $library -or $library.type -cne 'package' -or $library.path -cne $relative -or
-            $library.sha512 -cne "sha512-$($package.contentHash)" -or -not $target[$key] -or
-            -not $target[$key]['runtime']?[$asset] -or -not $dll) {
+        if (!$package -or $package.Type -cne 'Direct' -or $package.ResolvedVersion.ToNormalizedString() -cne $version -or
+            !$request -or $request.version -cne "[$version, $version]" -or $package.contentHash -cne $expected.nuGetContentHashSha512 -or
+            !$restored -or $restored.type -cne 'package' -or $restored.path -cne $relative -or
+            $restored.sha512 -cne $package.contentHash -or !$selected -or !$selected['runtime']?[$asset]) {
             throw 'Use an exact companion PackageReference and matching application lock, restore and publish dependencies.'
         }
         $cache=Join-Path $assets.project.restore.packagesPath $relative
         $nupkg=Join-Path $cache "clc.deployment.aspnetcore.$version.nupkg"
-        Assert-ClcCompanionPackage $nupkg $version $Revision
+        Assert-ClcCompanionPackage $nupkg $expected
 
-        # Use NuGet's own content hash so repository-signed packages work too.
+        # Use NuGet's content hash for both original and repository-signed bytes.
         $null=[Reflection.Assembly]::LoadFrom((Join-Path $Restore.sdk 'NuGet.Packaging.dll'))
         $reader=[NuGet.Packaging.PackageArchiveReader]::new($nupkg)
         try {
@@ -128,12 +156,11 @@ function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Restor
                 throw 'Restored companion package content differs from the application lock.'
             }
             $stream=$reader.GetStream($asset)
-            try { $expected=(Get-FileHash -InputStream $stream).Hash } finally { $stream.Dispose() }
+            try { $dllHash=(Get-FileHash -InputStream $stream).Hash } finally { $stream.Dispose() }
         } finally { $reader.Dispose() }
-        if ((Get-FileHash -LiteralPath (Join-Path $cache $asset)).Hash -cne $expected -or
-            (Get-DistHash (Read-DistEntry $dll)) -ine $expected) {
-            throw 'Packaged or restored companion differs from the selected NuGet package.'
+        if ((Get-FileHash -LiteralPath (Join-Path $cache $asset)).Hash -cne $dllHash -or $dllHash -ine $expected.dllSha256) {
+            throw 'Restored companion differs from the selected NuGet package.'
         }
-        Write-Host "Companion $version matches the application lock, restored package, reviewed toolkit revision and archived DLL."
+        Write-Host "Companion $version ($($expected.sourceCommit)) matches lock, restore and archive for toolkit $Revision."
     } finally { $zip.Dispose() }
 }
