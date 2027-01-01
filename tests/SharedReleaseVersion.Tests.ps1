@@ -20,7 +20,14 @@ Describe 'Tag-authoritative release version' {
     It 'uses <Version> without editing development metadata' -ForEach @(
         @{Version='1.2.3';Prerelease=$false}, @{Version='2.0.0-beta.1';Prerelease=$true}
     ) {
+        $null=[IO.Directory]::CreateDirectory((Join-Path $repo 'tools'))
+        [IO.File]::WriteAllText((Join-Path $repo 'tools/release-plan.json'),(@{component='toolkit';version=$Version}|ConvertTo-Json -Compress))
+        $null=Get-DistGit $repo @('add','tools')
+        $null=Get-DistGit $repo @('commit','-m','Approve toolkit version')
+        $commit=Get-DistGit $repo @('rev-parse','HEAD')
         $null=Get-DistGit $repo @('tag',('v'+$Version))
+        $null=Get-DistGit $repo @('tag',('v-companion-'+$Version))
+        { & $tagVerifier -RepositoryRoot $repo -Tag ('v-companion-'+$Version) -SourceCommit $commit } | Should -Throw '*reviewed component*'
         $result=& $tagVerifier -RepositoryRoot $repo -Tag ('v'+$Version) -SourceCommit $commit
         $result.version | Should -BeExactly $Version
         $result.prerelease | Should -Be $Prerelease

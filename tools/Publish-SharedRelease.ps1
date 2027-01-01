@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string] $RepositoryRoot,
     [Parameter(Mandatory)][string] $BundleRoot,
     [Parameter(Mandatory)][string] $Tag,
+    [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{64}$')][string] $ExpectedManifestSha256,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string] $SourceCommit,
     [Parameter(Mandatory)][ValidatePattern('^clc-release-[a-f0-9]{40}-[1-9][0-9]*$')][string] $ArtifactName,
     [Parameter(Mandatory)][ValidateRange(1,[long]::MaxValue)][long] $ProducerRunId,
@@ -17,11 +18,12 @@ $root=[IO.Path]::GetFullPath($RepositoryRoot)
 $bundle=[IO.Path]::GetFullPath($BundleRoot)
 . (Join-Path $PSScriptRoot 'Distribution.Common.ps1')
 . (Join-Path $PSScriptRoot 'SharedReleasePublisher.Common.ps1')
-$identity=& (Join-Path $PSScriptRoot 'Test-SharedReleaseArtifacts.ps1') -RepositoryRoot $root -BundleRoot $bundle -Tag $Tag -SourceCommit $SourceCommit -ArtifactName $ArtifactName -ProducerRunId $ProducerRunId -ProducerRunAttempt $ProducerRunAttempt
-$manifest=Read-DistJson (Read-DistFileBytes (Join-Path $bundle 'release-manifest.json') 4194304)
-$packagePath=Join-Path $bundle $manifest.companion.file
+$identity=& (Join-Path $PSScriptRoot 'Test-SharedReleaseArtifacts.ps1') -RepositoryRoot $root -BundleRoot $bundle -ExpectedManifestSha256 $ExpectedManifestSha256 -Tag $Tag -SourceCommit $SourceCommit -ArtifactName $ArtifactName -ProducerRunId $ProducerRunId -ProducerRunAttempt $ProducerRunAttempt
+$manifest=$identity.manifest
+$publishPackage=$manifest.component -ceq 'companion'
+$component=$manifest[$manifest.component]
+$componentPath=Join-Path $bundle $component.file
 $manifestPath=Join-Path $bundle 'release-manifest.json'
-$toolkitPath=Join-Path $bundle $manifest.toolkit.file
 $version=$manifest.version
 $prerelease=$version.Contains('-')
 
@@ -32,8 +34,7 @@ if ([string]::IsNullOrWhiteSpace($githubToken)) { throw 'The GitHub release toke
 
 $githubClient=New-SharedReleaseHttpClient
 $githubClient.Timeout=[TimeSpan]::FromMinutes(10)
-$nugetClient=New-SharedReleaseHttpClient
-$nugetClient.Timeout=[TimeSpan]::FromMinutes(10)
+$nugetClient=$null
 try {
     $githubClient.DefaultRequestHeaders.UserAgent.ParseAdd('clc-deployment-release/1')
 
@@ -63,9 +64,8 @@ try {
     }
     $githubIdentity=@{repository=$Repository;tag=$Tag;sourceCommit=$SourceCommit;prerelease=$prerelease}
     $githubAssets=@(
-        @{name='release-manifest.json';path=$manifestPath;length=(Get-Item -LiteralPath $manifestPath).Length;sha256=(Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()},
-        @{name=$manifest.toolkit.file;path=$toolkitPath;length=(Get-Item -LiteralPath $toolkitPath).Length;sha256=$manifest.toolkit.sha256},
-        @{name=$manifest.companion.file;path=$packagePath;length=(Get-Item -LiteralPath $packagePath).Length;sha256=$manifest.companion.sha256}
+        @{name='release-manifest.json';path=$manifestPath;length=(Get-Item -LiteralPath $manifestPath).Length;sha256=$identity.manifestSha256},
+        @{name=$component.file;path=$componentPath;length=(Get-Item -LiteralPath $componentPath).Length;sha256=$component.sha256}
     )
     function Upload-ReleaseAsset($Release,[string] $Path) {
         $name=[IO.Path]::GetFileName($Path)
@@ -85,52 +85,80 @@ try {
         } finally { $request.Dispose() }
     }
 
-    $existingNuGetPackage=Get-SharedReleasePublishedNuGetPackage -Client $nugetClient -PackageVersion $version
-    if ($null -ne $existingNuGetPackage -and -not (Test-SharedReleaseNuGetPackage -ExpectedPackagePath $packagePath -PublishedPackageBytes $existingNuGetPackage -ExpectedPackageId $manifest.companion.packageId -ExpectedVersion $version -ExpectedSourceCommit $SourceCommit)) {
-        throw 'NuGet already contains this version with different identity or package contents; refusing publication.'
+    $existing=$null
+    $nuGetResult='intentionally-omitted'
+    if ($publishPackage) {
+        $nugetClient=New-SharedReleaseHttpClient
+        $existing=Get-SharedReleasePublishedNuGetPackage $nugetClient $version
+        if ($null -ne $existing -and !(Test-SharedReleaseNuGetPackage $componentPath $existing $component.packageId $version $SourceCommit)) {
+            throw 'NuGet already contains a different package. Inspect the retained evidence.'
+        }
+        $nuGetResult=if ($null -eq $existing) { 'version-not-downloadable' } else { 'already-published-identical' }
     }
-
     $release=Get-SharedReleaseByTag $Repository $Tag {
         param($path,$token,$pageInfo)
         Get-GitHubJson GET $path -NotFoundIsNull -CancellationToken $token -PageInfo $pageInfo
     }
-    $releaseAlreadyPublished=$false
     if ($null -ne $release) {
-        $null=Assert-SharedReleaseGitHubAssets $release $githubIdentity $githubAssets $assetHash -AllowMissing:$release.draft
-        $releaseAlreadyPublished=-not $release.draft
+        $null=Assert-SharedReleaseGitHubAssets $release $githubIdentity $githubAssets $assetHash -AllowMissing:$release.draft -RequireImmutable
+        if (!$release.draft -and $publishPackage -and !$existing) { throw 'Published release lacks a downloadable NuGet package. Inspect before retrying.' }
     }
     if ($PreflightOnly) {
-        [pscustomobject]@{
-            preflightComplete=$true
-            nuGet=$(if ($null -eq $existingNuGetPackage) {'version-not-downloadable'} else {'matching-contents-already-present'})
-            githubRelease=$(if ($null -eq $release) {'absent'} elseif ($releaseAlreadyPublished) {'published-identical-assets'} else {'draft-compatible'})
-            tag=$Tag
-            version=$version
-        }
+        [pscustomobject]@{preflightComplete=$true;nuGet=$nuGetResult;tag=$Tag;version=$version
+            githubRelease=$(if (!$release) {'absent'} elseif ($release.draft) {'draft-compatible'} else {'published-identical-assets'})}
         return
     }
-    $nugetApiKey=$env:CLC_NUGET_API_KEY
-    if ([string]::IsNullOrWhiteSpace($nugetApiKey)) { throw 'The NuGet trusted publishing action did not provide its temporary key.' }
-
-    $nuGetResult='already-published-identical'
-    if ($null -eq $existingNuGetPackage) {
-        $dotnetPath=$env:CLC_RELEASE_DOTNET
-        if ([string]::IsNullOrWhiteSpace($dotnetPath) -or -not [IO.File]::Exists($dotnetPath)) { throw 'The pinned .NET SDK executable is unavailable for NuGet publication.' }
-        $pushPackage={
-            param([string] $Path,[string] $ApiKey,[string] $DotnetExecutable)
-            $null=& $DotnetExecutable nuget push $Path --api-key $ApiKey --source 'https://api.nuget.org/v3/index.json' 2>&1
-            return [int]$LASTEXITCODE
-        }
-        $nuGetResult=Invoke-SharedReleaseNuGetPublication -PackagePath $packagePath -PackageId $manifest.companion.packageId -Version $version -SourceCommit $SourceCommit -NuGetClient $nugetClient -PushPackage $pushPackage -ApiKey $nugetApiKey -DotnetPath $dotnetPath
+    $publication=@{
+        Identity=$githubIdentity;Assets=$githubAssets;AssetHash=$assetHash;RequireImmutable=$true
+        Api={param($method,$path,$body,[Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None,[hashtable] $PageInfo)
+            Get-GitHubJson $method $path $body -NotFoundIsNull:($method -ceq 'GET') -CancellationToken $CancellationToken -PageInfo $PageInfo}
+        Upload={param($release,$asset) Upload-ReleaseAsset $release $asset.path}
     }
-
-    $githubResult=Invoke-SharedReleaseGitHubPublication $githubIdentity $githubAssets `
-        {param($method,$path,$body,[Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None,[hashtable] $PageInfo)
-            Get-GitHubJson $method $path $body -NotFoundIsNull:($method -ceq 'GET') -CancellationToken $CancellationToken -PageInfo $PageInfo} `
-        $assetHash `
-        {param($release,$asset) Upload-ReleaseAsset $release $asset.path}
-    [pscustomobject]@{nuGet=$nuGetResult;githubRelease=$(if ($githubResult.status -ceq 'Preserved') {'already-published-identical'} else {'published'});tag=$Tag;version=$version}
+    if (!$publishPackage) {
+        $supported=$manifest.compatibility.packages.version -join ', '
+        $publication.ReleaseNotes="Toolkit only. Supported Clc.Deployment.AspNetCore versions are $supported. No NuGet publication. Consumers already on a supported package can update the toolkit and workflow SHA pins together and retain their package references and dependency locks. See https://github.com/$Repository/blob/$SourceCommit/docs/releasing.md"
+    } else {
+        $publication.ReleaseNotes="Clc.Deployment.AspNetCore $version only. Toolkit support requires a separate reviewed compatibility update."
+        $dotnetPath=$env:CLC_RELEASE_DOTNET
+        if (![IO.File]::Exists($dotnetPath)) { throw 'The pinned .NET SDK executable is unavailable for NuGet verification.' }
+        if (!$existing) {
+            $key=$env:CLC_NUGET_API_KEY
+            if ([string]::IsNullOrWhiteSpace($key)) { throw 'The NuGet trusted publishing action did not provide its temporary key.' }
+            # Keep the exact tested bytes in a verified draft through indexing and retries.
+            $draft=Invoke-SharedReleaseGitHubPublication @publication -StageOnly
+            if ($draft.status -cne 'Staged') { throw 'Publication raced a completed release. Retry after inspecting it.' }
+            $push={
+                param([string] $Path,[string] $ApiKey,[string] $DotnetExecutable)
+                $stream=[IO.File]::OpenRead($Path)
+                try {
+                    if ((Get-FileHash -InputStream $stream).Hash -ine $component.sha256) { throw 'Package bytes changed before NuGet publication.' }
+                    $null=& $DotnetExecutable nuget push $Path --api-key $ApiKey --source 'https://api.nuget.org/v3/index.json' 2>&1
+                    return [int]$LASTEXITCODE
+                } finally { $stream.Dispose() }
+            }
+            $nuGetResult=Invoke-SharedReleaseNuGetPublication $componentPath $component.packageId $version $SourceCommit $nugetClient $push $key $dotnetPath
+            for ($attempt=0; $attempt -lt 20 -and !$existing; $attempt++) {
+                if ($attempt) { Start-Sleep -Seconds 15 }
+                $existing=Get-SharedReleasePublishedNuGetPackage $nugetClient $version
+            }
+            if (!$existing) { throw 'NuGet indexing pending. Retry the failed publication job using the retained bundle.' }
+        }
+        if (!(Test-SharedReleaseNuGetPackage $componentPath $existing $component.packageId $version $SourceCommit)) {
+            throw 'NuGet package differs from the tested bytes. Retain the draft for inspection.'
+        }
+        $download=Join-Path ([IO.Path]::GetTempPath()) ("clc-verified-" + [guid]::NewGuid() + '.nupkg')
+        try {
+            [IO.File]::WriteAllBytes($download,$existing)
+            & $dotnetPath nuget verify $download --all | Out-Host
+            if ($LASTEXITCODE -or (Get-DistNuGetContentHash $dotnetPath $download) -cne $component.nuGetContentHashSha512) {
+                throw 'NuGet signature or content hash verification failed.'
+            }
+        } finally { [IO.File]::Delete($download) }
+        $nuGetResult='published-and-verified'
+    }
+    $githubResult=Invoke-SharedReleaseGitHubPublication @publication
+    [pscustomobject]@{nuGet=$nuGetResult;githubRelease=$githubResult.status;tag=$Tag;version=$version}
 } finally {
     $githubClient.Dispose()
-    $nugetClient.Dispose()
+    if ($nugetClient) { $nugetClient.Dispose() }
 }

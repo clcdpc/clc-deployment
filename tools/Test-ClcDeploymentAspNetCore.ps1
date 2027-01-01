@@ -67,13 +67,7 @@ if ($packageIdentity.id -cne 'Clc.Deployment.AspNetCore' -or $packageIdentity.ve
 }
 
 $digest = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
-. "$PSScriptRoot/release/Restore.Common.ps1"
-$sdk=Import-ClcNuGetProjectModel $dotnet (Get-ClcSdkPin).version
-$null=[Reflection.Assembly]::LoadFrom((Join-Path $sdk 'NuGet.Packaging.dll'))
-$reader=[NuGet.Packaging.PackageArchiveReader]::new($package)
-try { $expectedContentHash=$reader.GetContentHash([Threading.CancellationToken]::None,$null) }
-finally { $reader.Dispose() }
-
+$expectedContentHash=Get-DistNuGetContentHash $dotnet $package
 & $dotnet restore $testProject --source $feed --packages $packageCache --lock-file-path $candidateLockFile --no-http-cache --nologo -p:ClcReleaseVersion=$version | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Packed ASP.NET Core companion restore failed.' }
 $candidateLock = Get-Content -LiteralPath $candidateLockFile -Raw | ConvertFrom-Json -AsHashtable

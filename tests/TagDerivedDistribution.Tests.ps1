@@ -65,6 +65,20 @@ Describe 'Tag-derived module distribution versions' {
         (Get-DistModuleVersion ([IO.File]::ReadAllText($expanded.moduleManifestPath))) | Should -BeExactly $Version
         Test-Path -LiteralPath $expanded.moduleManifestPath | Should -BeTrue
     }
+    It 'rejects changed compatibility bytes after recomputing the outer digest' {
+        $archive=Join-Path $fixture.root 'modified.zip'
+        $built=& "$script:RepositoryRoot/tools/New-ToolkitDistribution.ps1" -RepositoryRoot $fixture.repo -SourceCommit $fixture.commit -OutputPath $archive
+        $digest=Rewrite-TaggedDistribution $archive {
+            param($record,$zip)
+            $name='Clc.Deployment/compatibility.json'
+            $zip.GetEntry($name).Delete()
+            $entry=$zip.CreateEntry($name)
+            $entry.ExternalAttributes=0
+            $stream=$entry.Open()
+            try { $stream.Write([Text.Encoding]::UTF8.GetBytes('{}')) } finally { $stream.Dispose() }
+        }
+        { & "$script:RepositoryRoot/tools/Test-ToolkitDistribution.ps1" -ArchivePath $archive -ExpectedSha256 $digest -ExpectedSourceCommit $fixture.commit -ExpectedVersion $built.moduleVersion } | Should -Throw '*Module bytes differ*'
+    }
     It 'rejects an incorrect stamped version even when the output inventory is recomputed' {
         $archive=Join-Path $fixture.root 'tampered.zip'
         $identity=& "$script:RepositoryRoot/tools/New-ToolkitDistribution.ps1" -RepositoryRoot $fixture.repo -SourceCommit $fixture.commit -OutputPath $archive -ReleaseVersion '7.8.9'

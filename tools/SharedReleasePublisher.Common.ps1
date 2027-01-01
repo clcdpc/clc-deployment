@@ -337,7 +337,7 @@ function Invoke-SharedReleaseNuGetPublication {
 
     $pushExit = [int](& $PushPackage $PackagePath $ApiKey $DotnetPath)
     # A successful push means NuGet accepted these exact bytes. Its asynchronous
-    # signing/indexing must not delay the independently verified GitHub assets.
+    # signing/indexing is verified by the publisher before it completes the draft.
     if ($pushExit -eq 0) { return 'submitted-processing' }
 
     # A retry can race an earlier accepted upload. Never treat an unavailable
@@ -444,7 +444,8 @@ function Assert-SharedReleaseGitHubAssets {
 }
 
 function Invoke-SharedReleaseGitHubPublication {
-    param($Identity,$Assets,[scriptblock] $Api,[scriptblock] $AssetHash,[scriptblock] $Upload,[switch] $RequireImmutable)
+    param($Identity,$Assets,[scriptblock] $Api,[scriptblock] $AssetHash,[scriptblock] $Upload,[switch] $RequireImmutable,
+        [switch] $StageOnly,[string] $ReleaseNotes='Verified application release. Publication does not authorize deployment.')
     $repo=$Identity.repository
     if ($repo -cnotmatch '^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$' -or $Identity.sourceCommit -cnotmatch '^[a-f0-9]{40}$' -or $Identity.prerelease -isnot [bool]) { throw 'Publication identity is invalid.' }
     if ($Assets.Count -lt 1 -or $Assets.Count -gt 8) { throw 'Publication requires a bounded asset set.' }
@@ -460,7 +461,7 @@ function Invoke-SharedReleaseGitHubPublication {
     }
     $release=Get-SharedReleaseByTag $repo $Identity.tag $get
     if ($null -eq $release) {
-        $body=@{tag_name=$Identity.tag;target_commitish=$Identity.sourceCommit;name=$Identity.tag;draft=$true;prerelease=($Identity.prerelease);body='Verified application release. Publication does not authorize deployment.'}
+        $body=@{tag_name=$Identity.tag;target_commitish=$Identity.sourceCommit;name=$Identity.tag;draft=$true;prerelease=($Identity.prerelease);body=$ReleaseNotes}
         try { $release=& $Api POST ('/repos/'+$repo+'/releases') $body }
         catch { $release=Get-SharedReleaseByTag $repo $Identity.tag $get; if ($null -eq $release) { throw 'Release creation failed; retry after inspecting retained evidence.' } }
     }
@@ -479,6 +480,7 @@ function Invoke-SharedReleaseGitHubPublication {
         $release=Get-SharedReleaseById $repo $release.id $get
         $null=Assert-SharedReleaseGitHubAssets $release $Identity $Assets $AssetHash -RequireImmutable:$RequireImmutable
     } elseif ($remaining.Count -gt 0) { throw 'Draft is missing expected assets after upload. Inspect the retained release.' }
+    if ($StageOnly -and $release.draft) { return @{status='Staged';releaseId=$release.id} }
     if ($release.draft) {
         $releaseId=$release.id
         $patchFailed=$false

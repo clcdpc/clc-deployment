@@ -25,9 +25,14 @@ function Get-DistVersionFromBytes([byte[]] $Bytes) {
     Assert-DistVersion $value
     return $value
 }
-function Assert-DistReleaseTag([string] $Tag,[string] $Version) {
-    Assert-DistVersion $Version
-    if ($Tag -cne ('v'+$Version)) { throw 'Release tag does not match the shared repository version.' }
+function Get-DistNuGetContentHash([string] $DotnetPath,[string] $PackagePath) {
+    . "$PSScriptRoot/Sdk.Common.ps1"
+    . "$PSScriptRoot/release/Restore.Common.ps1"
+    $sdk=Import-ClcNuGetProjectModel $DotnetPath (Get-ClcSdkPin).version
+    $null=[Reflection.Assembly]::LoadFrom((Join-Path $sdk 'NuGet.Packaging.dll'))
+    $reader=[NuGet.Packaging.PackageArchiveReader]::new($PackagePath)
+    try { return $reader.GetContentHash([Threading.CancellationToken]::None,$null) }
+    finally { $reader.Dispose() }
 }
 function Get-DistModuleVersion([string] $ManifestText) {
     if ($ManifestText -isnot [string]) { throw 'Module manifest text is invalid.' }

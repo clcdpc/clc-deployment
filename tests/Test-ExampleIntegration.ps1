@@ -169,6 +169,43 @@ try {
     throw 'Wrong toolkit revision passed verification.'
 } catch { if ($_.Exception.Message -notlike '*reviewed toolkit revision*') { throw } }
 
+# Mutate one layer of the otherwise matching real restore at a time.
+$evidence.lockHash=$restore.lockHash
+$archive=Join-Path $Work 'locked/v1.2.3-dev.1/qualified/release.zip'
+function Assert-CompanionRejected($Message) {
+    try { Assert-ClcArchiveDependencies $archive $evidence $candidate $restore }
+    catch { if ($_.Exception.Message -like $Message) { return }; throw }
+    throw "Unexpectedly accepted invalid companion evidence ($Message)."
+}
+$id='Clc.Deployment.AspNetCore'
+$request=$restore.framework.requests[$id]
+$exact=$request.version
+foreach ($bad in '*',"$version", "[$version, )") {
+    $request.version=$bad
+    Assert-CompanionRejected '*exact companion*'
+}
+$request.version=$exact
+$dependencies=$restore.framework.dependencies
+$restore.framework.dependencies=@([pscustomobject]@{Id=$id;Type='Transitive'})
+Assert-CompanionRejected '*exact companion*'
+$restore.framework.dependencies=$dependencies
+$cache=Join-Path $restore.assets.project.restore.packagesPath "clc.deployment.aspnetcore/$version"
+foreach ($name in "clc.deployment.aspnetcore.$version.nupkg","lib/net10.0/$id.dll") {
+    $path=Join-Path $cache $name
+    $bytes=[IO.File]::ReadAllBytes($path)
+    try {
+        [IO.File]::WriteAllBytes($path,($bytes+[byte]1))
+        Assert-CompanionRejected '*Restored companion*'
+    } finally { [IO.File]::WriteAllBytes($path,$bytes) }
+}
+Assert-ClcArchiveDependencies $archive $evidence $candidate $restore
+$depsPath=Join-Path $params.QualifiedPublishRoot 'Example.deps.json'
+$depsText=[IO.File]::ReadAllText($depsPath)
+try {
+    [IO.File]::WriteAllText($depsPath,$depsText.Replace($Companion.nuGetContentHashSha512,'invalid'))
+    Assert-RejectedExample 'published-hash' '*Published companion dependencies differ*' $params
+} finally { [IO.File]::WriteAllText($depsPath,$depsText) }
+
 # NuGet uses the project alias in the runtime graph and a normalized framework in the lock.
 Install-Example shared-conventional-build.yml .github/workflows/release.yml
 Install-Example shared-no-tests.json .clc/release.json
@@ -206,9 +243,21 @@ try {
 $app=[IO.Directory]::CreateDirectory((Join-Path $consumer 'src/Selected')).FullName
 $mock=[IO.Directory]::CreateDirectory((Join-Path $consumer 'src/Mock')).FullName
 Copy-Item "$consumer/src/Shared Library/Library.csproj" "$mock/Mock.csproj"
+$revision=$Companion.sourceCommit
+Install-Example shared-host-commissioning.yml .github/workflows/initialize-deployment.yml
+Install-Example shared-verify.yml .github/workflows/verify-deployment.yml
+Install-Example shared-prequalified-build.yml .github/workflows/release.yml
+Install-Example shared-prequalified.json .clc/release.json
 Install-Example Program.cs src/Selected/Program.cs
+[IO.File]::WriteAllText("$app/Directory.Packages.props",@"
+<Project>
+  <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
+  <ItemGroup><PackageVersion Include="Clc.Deployment.AspNetCore" Version="[$version]" /></ItemGroup>
+</Project>
+"@)
+$centralProject=$exampleProject.Replace((' Version="['+$version+']"'),'')
 $project=Join-Path $app 'Example.csproj'
-[IO.File]::WriteAllText($project,$exampleProject.Replace('</Project>',@'
+[IO.File]::WriteAllText($project,$centralProject.Replace('</Project>',@'
   <ItemGroup Condition="'$(ClcIdentityKind)' != 'Release'">
     <ProjectReference Include="../Mock/Mock.csproj" />
   </ItemGroup>
@@ -230,6 +279,9 @@ if ($ordinary.mock.type -cne 'Project' -or $selected.PSObject.Properties['mock']
     $ordinary.'Clc.Deployment.AspNetCore'.contentHash -cne $selected.'Clc.Deployment.AspNetCore'.contentHash) {
     throw 'Expected an ordinary-only mock and the same packed companion in both graphs.'
 }
+$inputs=Get-ConsumerInputs
+Update-ExamplePin
+$revision=$candidate
 $params.ProjectAssetsPath='src/Selected/obj/selected/project.assets.json'
 foreach ($name in $releaseName,'packages.Example.lock.json') {
     $selection=@()
@@ -250,6 +302,9 @@ foreach ($name in $releaseName,'packages.Example.lock.json') {
     try { $manifest=Read-DistJson (Read-DistEntry $zip.GetEntry('manifest.json')) }
     finally { $zip.Dispose() }
     if ($manifest.build.dependencyLockSha256 -cne $digest) { throw "Manifest did not record the selected $name." }
+    if ($name -ceq $releaseName -and (Compare-Object $inputs (Get-ConsumerInputs))) {
+        throw 'Custom pin upgrade changed central package configuration, source or selected locks.'
+    }
 }
 
 # An ordinary restore can overwrite the selected path without touching the release assets.

@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 120
     outputs:
       release_artifact_name: ${{ steps.release_bundle.outputs.artifact_name }}
+      release_manifest_sha256: ${{ steps.release_bundle.outputs.manifest_sha256 }}
       release_run_attempt: ${{ steps.release_bundle.outputs.run_attempt }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -62,11 +63,18 @@ jobs:
           'DOTNET_CLI_TELEMETRY_OPTOUT=1' | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
           'DOTNET_NOLOGO=1' | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Pack and test Clc.Deployment.AspNetCore
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         shell: pwsh
         run: |
           & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tests/Test-PackedCompanion.ps1 -ToolsRoot $env:CLC_VERIFICATION_TOOLS -DotnetPath $env:CLC_PINNED_DOTNET -OutputRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'companion')
           if ($LASTEXITCODE -ne 0) { throw 'Packed companion matrix failed' }
+      - name: Qualify the published companion compatibility matrix
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tools/Test-PublishedCompanions.ps1 -SourceCommit $env:CLC_SOURCE_COMMIT -ToolsRoot $env:CLC_VERIFICATION_TOOLS -DotnetPath $env:CLC_PINNED_DOTNET -OutputRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'published')
+          if ($LASTEXITCODE -ne 0) { throw 'Published companion qualification failed' }
       - name: Qualify conventional and prequalified application packaging
         shell: pwsh
         run: |
@@ -126,11 +134,12 @@ jobs:
         shell: pwsh
         env:
           CLC_RELEASE_TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           $artifactName = 'clc-release-' + $env:CLC_SOURCE_COMMIT + '-' + $env:GITHUB_RUN_ATTEMPT
           "artifact_name=$artifactName" | Out-File -LiteralPath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "run_attempt=$env:GITHUB_RUN_ATTEMPT" | Out-File -LiteralPath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tools/New-SharedReleaseArtifacts.ps1 -RepositoryRoot $PWD.Path -Tag $env:CLC_RELEASE_TAG -SourceCommit $env:CLC_SOURCE_COMMIT -DotnetPath $env:CLC_PINNED_DOTNET -BundleRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'bundle') -ProducerRunId $env:GITHUB_RUN_ID -ProducerRunAttempt ([int]$env:GITHUB_RUN_ATTEMPT) -ProducerJob foundation -ArtifactName $artifactName
+          & $env:CLC_FOUNDATION_PWSH -NoLogo -NoProfile -NonInteractive -File tools/New-SharedReleaseArtifacts.ps1 -RepositoryRoot $PWD.Path -Tag $env:CLC_RELEASE_TAG -SourceCommit $env:CLC_SOURCE_COMMIT -DotnetPath $env:CLC_PINNED_DOTNET -ToolsRoot $env:CLC_VERIFICATION_TOOLS -BundleRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'bundle') -ProducerRunId $env:GITHUB_RUN_ID -ProducerRunAttempt ([int]$env:GITHUB_RUN_ATTEMPT) -ProducerJob foundation -ArtifactName $artifactName
           if ($LASTEXITCODE -ne 0) { throw 'Shared release artifact build and verification failed' }
       - name: Retain tested candidate distribution
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -153,7 +162,7 @@ jobs:
 
   publish:
     needs: foundation
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && startsWith(github.ref, 'refs/tags/v-companion-')
     runs-on: windows-2022
     timeout-minutes: 30
     environment: nuget-production
@@ -161,12 +170,14 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - &release-checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
           fetch-depth: 0
           ref: ${{ env.CLC_SOURCE_COMMIT }}
-      - name: Select writable NTFS for publication
+      - &release-scratch
+        name: Select writable NTFS for publication
         shell: pwsh
         run: |
           . tools/HostedScratch.ps1
@@ -174,46 +185,77 @@ jobs:
           "CLC_HOSTED_SCRATCH=$scratch" >> $env:GITHUB_ENV
           "TEMP=$scratch" >> $env:GITHUB_ENV
           "TMP=$scratch" >> $env:GITHUB_ENV
-      - name: Download the exact tested artifact from this workflow run
+      - &release-download
+        name: Download the exact tested artifact from this workflow run
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0, Node.js 24
         with:
           name: ${{ needs.foundation.outputs.release_artifact_name }}
           path: ${{ env.CLC_HOSTED_SCRATCH }}/bundle
-      - name: Verify source, tag, package and toolkit bytes
+      - &release-verify
+        name: Verify source, tag and component bytes
         shell: pwsh
         env:
           CLC_RELEASE_TAG: ${{ github.ref_name }}
+          CLC_MANIFEST_SHA256: ${{ needs.foundation.outputs.release_manifest_sha256 }}
           CLC_ARTIFACT_NAME: ${{ needs.foundation.outputs.release_artifact_name }}
           CLC_PRODUCER_RUN_ATTEMPT: ${{ needs.foundation.outputs.release_run_attempt }}
         run: |
-          & tools/Test-SharedReleaseArtifacts.ps1 -RepositoryRoot $PWD.Path -BundleRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'bundle') -Tag $env:CLC_RELEASE_TAG -SourceCommit $env:CLC_SOURCE_COMMIT -ArtifactName $env:CLC_ARTIFACT_NAME -ProducerRunId ([long]$env:GITHUB_RUN_ID) -ProducerRunAttempt ([int]$env:CLC_PRODUCER_RUN_ATTEMPT)
+          & tools/Test-SharedReleaseArtifacts.ps1 -RepositoryRoot $PWD.Path -BundleRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'bundle') -Tag $env:CLC_RELEASE_TAG -SourceCommit $env:CLC_SOURCE_COMMIT -ExpectedManifestSha256 $env:CLC_MANIFEST_SHA256 -ArtifactName $env:CLC_ARTIFACT_NAME -ProducerRunId ([long]$env:GITHUB_RUN_ID) -ProducerRunAttempt ([int]$env:CLC_PRODUCER_RUN_ATTEMPT)
       - name: Provision pinned .NET SDK for package push
         shell: pwsh
         run: |
           $sdk = & tools/Initialize-PinnedSdk.ps1 -DestinationRoot (Join-Path $env:RUNNER_TEMP 'release-sdk')
           if ($LASTEXITCODE -ne 0) { throw 'Pinned .NET SDK setup failed' }
           "CLC_RELEASE_DOTNET=$($sdk.dotnetPath)" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: Check immutable publication state
+      - &release-preflight
+        name: Check immutable publication state
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           CLC_RELEASE_TAG: ${{ github.ref_name }}
+          CLC_MANIFEST_SHA256: ${{ needs.foundation.outputs.release_manifest_sha256 }}
           CLC_ARTIFACT_NAME: ${{ needs.foundation.outputs.release_artifact_name }}
           CLC_PRODUCER_RUN_ATTEMPT: ${{ needs.foundation.outputs.release_run_attempt }}
         run: |
-          & tools/Publish-SharedRelease.ps1 -RepositoryRoot $PWD.Path -BundleRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'bundle') -Tag $env:CLC_RELEASE_TAG -SourceCommit $env:CLC_SOURCE_COMMIT -ArtifactName $env:CLC_ARTIFACT_NAME -ProducerRunId ([long]$env:GITHUB_RUN_ID) -ProducerRunAttempt ([int]$env:CLC_PRODUCER_RUN_ATTEMPT) -Repository $env:GITHUB_REPOSITORY -PreflightOnly
+          & tools/Publish-SharedRelease.ps1 -RepositoryRoot $PWD.Path -BundleRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'bundle') -Tag $env:CLC_RELEASE_TAG -SourceCommit $env:CLC_SOURCE_COMMIT -ExpectedManifestSha256 $env:CLC_MANIFEST_SHA256 -ArtifactName $env:CLC_ARTIFACT_NAME -ProducerRunId ([long]$env:GITHUB_RUN_ID) -ProducerRunAttempt ([int]$env:CLC_PRODUCER_RUN_ATTEMPT) -Repository $env:GITHUB_REPOSITORY -PreflightOnly
       - name: Obtain short-lived NuGet publishing key
         id: nuget-login
         uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: mfields
-      - name: Publish exact package and toolkit bytes
+      - name: Publish the tested companion
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           CLC_NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
           CLC_RELEASE_TAG: ${{ github.ref_name }}
+          CLC_MANIFEST_SHA256: ${{ needs.foundation.outputs.release_manifest_sha256 }}
           CLC_ARTIFACT_NAME: ${{ needs.foundation.outputs.release_artifact_name }}
           CLC_PRODUCER_RUN_ATTEMPT: ${{ needs.foundation.outputs.release_run_attempt }}
         run: |
-          & tools/Publish-SharedRelease.ps1 -RepositoryRoot $PWD.Path -BundleRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'bundle') -Tag $env:CLC_RELEASE_TAG -SourceCommit $env:CLC_SOURCE_COMMIT -ArtifactName $env:CLC_ARTIFACT_NAME -ProducerRunId ([long]$env:GITHUB_RUN_ID) -ProducerRunAttempt ([int]$env:CLC_PRODUCER_RUN_ATTEMPT) -Repository $env:GITHUB_REPOSITORY
+          & tools/Publish-SharedRelease.ps1 -RepositoryRoot $PWD.Path -BundleRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'bundle') -Tag $env:CLC_RELEASE_TAG -SourceCommit $env:CLC_SOURCE_COMMIT -ExpectedManifestSha256 $env:CLC_MANIFEST_SHA256 -ArtifactName $env:CLC_ARTIFACT_NAME -ProducerRunId ([long]$env:GITHUB_RUN_ID) -ProducerRunAttempt ([int]$env:CLC_PRODUCER_RUN_ATTEMPT) -Repository $env:GITHUB_REPOSITORY
+
+  publish-toolkit:
+    needs: foundation
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v-companion-')
+    runs-on: windows-2022
+    timeout-minutes: 30
+    environment: nuget-production
+    permissions:
+      contents: write
+    steps:
+      - *release-checkout
+      - *release-scratch
+      - *release-download
+      - *release-verify
+      - *release-preflight
+      - name: Publish toolkit only (NuGet intentionally omitted)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLC_RELEASE_TAG: ${{ github.ref_name }}
+          CLC_MANIFEST_SHA256: ${{ needs.foundation.outputs.release_manifest_sha256 }}
+          CLC_ARTIFACT_NAME: ${{ needs.foundation.outputs.release_artifact_name }}
+          CLC_PRODUCER_RUN_ATTEMPT: ${{ needs.foundation.outputs.release_run_attempt }}
+        run: |
+          & tools/Publish-SharedRelease.ps1 -RepositoryRoot $PWD.Path -BundleRoot (Join-Path $env:CLC_HOSTED_SCRATCH 'bundle') -Tag $env:CLC_RELEASE_TAG -SourceCommit $env:CLC_SOURCE_COMMIT -ExpectedManifestSha256 $env:CLC_MANIFEST_SHA256 -ArtifactName $env:CLC_ARTIFACT_NAME -ProducerRunId ([long]$env:GITHUB_RUN_ID) -ProducerRunAttempt ([int]$env:CLC_PRODUCER_RUN_ATTEMPT) -Repository $env:GITHUB_REPOSITORY
