@@ -63,8 +63,8 @@ Describe 'Deployment filesystem boundaries' {
 
 Describe 'Persistent storage isolation on NTFS' {
     BeforeEach {
-        $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'namespace')).FullName
-        $layout=@{root=$root;application=(Join-Path $root 'Application');deployment=(Join-Path $root 'Deployment')}
+        $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'clc/namespace')).FullName
+        $layout=@{root=$root;parent=(Split-Path $root);application=(Join-Path $root 'Application');deployment=(Join-Path $root 'Deployment')}
         $keys=Join-Path $root 'Keys'
         $separate=Join-Path $TestDrive 'data'
         foreach ($path in @($layout.application,$layout.deployment,$keys,$separate)) {

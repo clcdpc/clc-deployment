@@ -5,7 +5,7 @@
 Use the conventional build for a single framework-dependent .NET 10 web application on win-x64 with in-process IIS hosting. The [example project](examples/Example.csproj) can target `net10.0` or `net10.0-windows`. Include referenced projects as usual. Choose the custom path if you need specialized SQL, browser or accessibility qualification, a different pinned SDK, or a custom publish layout.
 
 1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. Use the matching exact version of the [companion](aspnetcore-integration.md). The beta.24 version is a candidate until published. [Beta.23](https://github.com/clcdpc/clc-deployment/releases/tag/v0.1.0-beta.23) uses `a981e65ca4c9791a372d33523b3138974541c8f6`.
-2. Choose an application ID, independently of the repository name. For repository `clc-api`, ID `api` gives `%ProgramData%\clc-api`, `api-dev` and `api-production`. The same `clc-<application-id>` rule applies everywhere.
+2. Choose an application ID, independently of the repository name. ID `carousels` gives native `ProgramData\clc\carousels`, `carousels-dev` and `carousels-production`. Keep CLC API on its current `api` identity and pin until the [separate identity cutover](programdata-migration.md#clc-api).
 3. Install these files, substituting the repository, ID, project paths, DEV runtime and pin. Record your application checks and prerequisites alongside them.
 
 | Consumer path | Conventional source |
@@ -113,6 +113,8 @@ After the usual pin upgrade, the shared workflows read `CLC_HOSTNAME` directly. 
 The GitHub.com commissioning caller has only contents read permission. The hosted job uses the [caller and job workflow identities](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context) to require a master dispatch at the caller commit and a full SHA for the reusable workflow. It reads the repository, application ID and toolkit pin from that revision's configuration before routing. The elevated job checks out only the toolkit and reads that same configuration through the API. No OIDC grant, inherited secrets or consumer script is needed for commissioning. The tagged build and publication retain their OIDC checks. [Reusable workflow permissions and runner access](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations)
 
 ## Upgrade a pin
+
+Check the layout before changing pins. A flat installation requires a [coordinated move](programdata-migration.md) before the first nested deployment. Freeze old dispatches and release retries during cutover. The workflow inputs and release formats stay the same.
 
 In a consumer PR, change the release, commissioning and verification workflow pins, custom toolkit checkout references, configuration revision and exact PackageReference together. Regenerate affected locks and review any manual metadata. The [optional setup diagnostic](github-setup-check.md) can be pinned independently. Run the full consumer check locally against the selected checkout before merging, or dispatch the verification caller on the upgrade branch when available. Confirm normal application tests, validator behavior if enabled and real readiness integration in the consumer. After review, follow the normal DEV release and [acceptance procedure](iis-verification.md) before Production.
 

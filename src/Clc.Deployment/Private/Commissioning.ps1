@@ -215,11 +215,16 @@ function Assert-ClcInitialBindingState {
     if ($null -ne $State.pending -or $null -ne $State.current) {
         Stop-ClcError Clc.InvalidState 'ConfigureHttps requires a host with no deployed release or pending attempt. Inspect deployment history and resolve recovery first.'
     }
+    Assert-ClcMaintenanceState $Manager $Resources 'ConfigureHttps'
+}
+
+function Assert-ClcMaintenanceState {
+    param($Manager,$Resources,[string] $Operation)
     $unbound=$Resources.site.Bindings.Count -eq 0
     $iis=Get-ClcIisState $Manager $Resources -UnboundInitialization:$unbound
     if ($iis.siteAutoStart -or $iis.poolAutoStart -or $iis.workerCount -or $iis.poolState -cne 'Stopped' -or
         ($iis.siteState -cne 'Stopped' -and (-not $unbound -or $iis.siteState -cne 'Unavailable'))) {
-        Stop-ClcError Clc.IisStateUnknown 'ConfigureHttps requires a stopped pool and site with automatic startup disabled and no workers. Only an unbound site may be Unavailable.'
+        Stop-ClcError Clc.IisStateUnknown "$Operation requires a stopped pool and site with automatic startup disabled and no workers. Only an unbound site may be Unavailable."
     }
 }
 

@@ -2,6 +2,8 @@
 
 ## Prepare the host
 
+Use this revision for new standard hosts and completed [flat-to-standard migrations](programdata-migration.md). Reserve lowercase `clc` for independent application directories. Verify that no other IIS site serves the shared parent. Never initialize a second root to upgrade a flat host.
+
 Use Windows Server 2022 x64, stable x64 PowerShell 7.6.6 or later within 7.x, IIS management tools, and the x64 .NET 10 Hosting Bundle. Install IIS before the Hosting Bundle and repair the bundle if installation order differed. Add Application Initialization when requested by the site's settings. Confirm the native x64 host lists stable 10.0.x releases of Microsoft.NETCore.App and Microsoft.AspNetCore.App with `dotnet --list-runtimes`. Check the AspNetCoreModuleV2 registration and the installed x64 module (file major 20). [Hosting Bundle setup](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/iis/hosting-bundle?view=aspnetcore-10.0)
 
 Use a dedicated site, root application, and one-worker pool. Give DEV and Production separate dedicated servers. Enable access for the approved elevated deployment identity, and use a separately managed runtime identity for the pool.
@@ -12,11 +14,11 @@ Keep other IIS content roots separate from the managed `Application` directory. 
 
 ## Choose HTTPS settings
 
-Set the variables independently in each approved GitHub deployment environment. For example, `api-dev` could use the following values.
+Set the variables independently in each approved GitHub deployment environment. For example, `example-dev` could use the following values.
 
 ```text
-CLC_RUNTIME_ACCOUNT=clcdpc\clc-api
-CLC_HOSTNAME=devapi.clcohio.org
+CLC_RUNTIME_ACCOUNT=EXAMPLE\portal-worker
+CLC_HOSTNAME=portal.example.org
 ```
 
 | Settings | Behavior |
@@ -48,7 +50,7 @@ Initialize-ClcDeploymentHost -Operation Initialize @hostInputs
 
 For GitHub commissioning, dispatch **Preview** from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility) using the [commissioning workflow](shared-release-orchestration.md#host-commissioning). Verify routing and the planned target. For `AlreadyInitialized`, keep the records and [check the planned bindings](#enable-https-on-a-managed-host). Run **Initialize** for a new namespace with unused site and pool names or for [explicit adoption](#adopt-an-existing-host). If initialization stops partway, preserve the scaffold and original findings. Have the host owner reconcile the resources independently before retrying.
 
-The toolkit creates one native ProgramData root `clc-<application-id>` with `Application`, `Config`, `Keys`, `Logs`, `Inbox`, and `Deployment`. The new pool and any bound site are stopped with automatic startup disabled. Verify these states before provisioning. Inspect both hostname bindings in IIS Manager, including SNI on 443. If the summary reports **Deferred** for the certificate, [provision it manually](#provision-a-deferred-certificate). Use the [recommended ACLs](contracts.md#runtime-access-policy) when granting or maintaining runtime access.
+The toolkit creates one native ProgramData root `clc\<application-id>` with `Application`, `Config`, `Keys`, `Logs`, `Inbox`, and `Deployment`. The new pool and any bound site are stopped with automatic startup disabled. Verify these states before provisioning. Inspect both hostname bindings in IIS Manager, including SNI on 443. If the summary reports **Deferred** for the certificate, [provision it manually](#provision-a-deferred-certificate). Use the [recommended ACLs](contracts.md#runtime-access-policy) when granting or maintaining runtime access.
 
 ## Enable HTTPS on a managed host
 
@@ -87,11 +89,11 @@ Set the pool's approved SpecificUser credentials in IIS Manager or supply a loca
 
 Use the environment binding array or replace the entire list for this dispatch. To leave the entire site unbound, omit both HTTPS variables and the override. Give the runtime account access to the application resources it needs.
 
-Supply the consumer's external configuration, normally at `Config\application.json`, and provision its keys and dependencies. Application and database owners manage database provisioning, migrations, external service credentials and runtime grants separately. Keep persistent resources outside `Application` and `Deployment`. Redirects within `Config`, `Keys`, and `Logs` must resolve to separate local storage. The toolkit checks nested redirects and refuses targets that contain or overlap either managed directory. Use the consumer's instructions for its configuration, secrets and startup prerequisites.
+Supply the consumer's external configuration, normally at `Config\application.json`, and provision its keys and dependencies. Application and database owners manage database provisioning, migrations, external service credentials and runtime grants separately. Keep persistent resources outside `Application` and `Deployment`. Redirects within `Config`, `Keys`, and `Logs` must resolve to separate local storage. The toolkit checks nested redirects and refuses targets that contain or overlap either managed directory or enter a sibling namespace. Standard Clc.Configuration reads require a direct path through `Config\application.json`. The migration utility requires a link-free tree. Use the consumer's instructions for its configuration, secrets and startup prerequisites.
 
 ## Adopt an existing host
 
-Select the matching site, pool, native application directory and runtime account. Reserve an exclusive maintenance window. Check the Actions queue and local activity, including recovery and the target lock. Resolve any pending cutover first. Only when replacing obsolete records, preserve the prior deployment evidence and manually archive the entire obsolete `Deployment` directory outside the managed application root. Keep the application directory and persistent resources in place. Use `-AdoptExisting` with Preview and Initialize to create fresh deployment records. The tool refuses to adopt over existing records and keeps the existing IIS resources and ACLs.
+Adoption applies only at the standard root. Select the matching site, pool, native application directory and runtime account. Reserve an exclusive maintenance window. Check the Actions queue and local activity, including recovery and the target lock. Resolve any pending cutover first. Only when replacing obsolete records, preserve the prior deployment evidence and manually archive the entire obsolete `Deployment` directory outside the managed application root. Keep the application directory and persistent resources in place. Use `-AdoptExisting` with Preview and Initialize to create fresh deployment records. The tool refuses to adopt over existing records and keeps the existing IIS resources and ACLs.
 
 ```powershell
 Initialize-ClcDeploymentHost -Operation Preview @hostInputs -AdoptExisting

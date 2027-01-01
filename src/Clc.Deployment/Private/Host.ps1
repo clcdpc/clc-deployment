@@ -1,17 +1,85 @@
 
 $script:ClcHostDirectories = @('Application','Config','Keys','Logs','Inbox','Deployment')
 
+$script:ClcTraversal = [Security.AccessControl.FileSystemRights]'Traverse, ReadAttributes'
+
 function Get-ClcHostLayout {
-    param([string] $ApplicationId)
+    param([string] $ApplicationId,[switch] $Flat)
     Assert-ClcId $ApplicationId
     $programData=Get-ClcProgramDataRoot
-    $root=[IO.Path]::Combine($programData,('clc-'+$ApplicationId))
+    $parent=[IO.Path]::Combine($programData,'clc')
+    $legacy=[IO.Path]::Combine($programData,'clc-'+$ApplicationId)
+    $root=if ($Flat) { $legacy } else { [IO.Path]::Combine($parent,$ApplicationId) }
     Assert-ClcPathSpelling $root
     $deployment=[IO.Path]::Combine($root,'Deployment')
-    return @{root=$root;programData=$programData;deployment=$deployment;application=([IO.Path]::Combine($root,'Application'));
+    return @{root=$root;parent=$parent;legacy=$legacy;programData=$programData;deployment=$deployment;application=([IO.Path]::Combine($root,'Application'));
         config=([IO.Path]::Combine($root,'Config\application.json'));keys=([IO.Path]::Combine($root,'Keys'));logs=([IO.Path]::Combine($root,'Logs'));
         inbox=([IO.Path]::Combine($root,'Inbox'));hostRecord=([IO.Path]::Combine($deployment,'host.json'));state=([IO.Path]::Combine($deployment,'state.json'));
         lock=([IO.Path]::Combine($deployment,'deployment.lock'))}
+}
+
+function Assert-ClcNamespaceDirectory {
+    param([string] $Path)
+    Assert-ClcStoragePath $Path -Directory -AllowMissing
+    if ((Test-ClcStorageEntry $Path) -and
+        [IO.Path]::GetFileName([Clc.Deployment.NativeStorage]::PhysicalPath($Path)) -cne [IO.Path]::GetFileName($Path)) {
+        Stop-ClcError Clc.UnsafePath "Use the exact lowercase directory name at '$Path'."
+    }
+}
+
+function Assert-ClcStandardLayout {
+    param($Layout)
+    if (Test-ClcStorageEntry $Layout.legacy) {
+        Stop-ClcError Clc.ExistingResources 'Flat storage exists for this ID. Keep the matching old toolkit pin or complete the explicit ProgramData migration. Never initialize over it.'
+    }
+    Assert-ClcNamespaceDirectory $Layout.parent
+    if (Test-ClcStorageEntry $Layout.parent) {
+        Set-ClcTraversal $Layout.parent -Shared -Preview
+        Assert-ClcNamespaceDirectory $Layout.root
+    }
+}
+
+function Set-ClcTraversal {
+    param([string] $Path,[string] $RuntimeSid,[switch] $Shared,[switch] $Preview)
+    if (-not (Test-ClcStorageEntry $Path)) {
+        if (-not $Preview) { New-ClcHostDirectory $Path $RuntimeSid $script:ClcTraversal }
+        return
+    }
+    Assert-ClcStoragePath $Path -Directory
+    $directory=[IO.DirectoryInfo]::new($Path)
+    $acl=[IO.FileSystemAclExtensions]::GetAccessControl($directory)
+    $remaining=[int]$script:ClcTraversal
+    $unsafe=[Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+    $sidType=[Security.Principal.SecurityIdentifier]
+    $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $trusted=@('S-1-5-18','S-1-5-32-544',$identity.User.Value) }
+    finally { $identity.Dispose() }
+    if ($Shared -and $acl.GetOwner($sidType).Value -notin $trusted) {
+        Stop-ClcError Clc.InsufficientAccess 'Review the shared parent owner. Use SYSTEM, Administrators or the commissioning administrator. Ownership will not be changed.'
+    }
+    foreach ($rule in $acl.GetAccessRules($true,$true,$sidType)) {
+        $id=$rule.IdentityReference.Value
+        $worker=$id -eq $RuntimeSid
+        $broad=$id -in 'S-1-1-0','S-1-5-11','S-1-5-32-545','S-1-5-32-568'
+        if ($rule.AccessControlType -eq 'Allow') {
+            if ((($worker -or $broad) -and (($rule.FileSystemRights -band $unsafe) -or
+                ($Shared -and $rule.InheritanceFlags -ne 'None'))) -or
+                ($Shared -and $id -notin $trusted -and ($rule.FileSystemRights -band $unsafe))) {
+                Stop-ClcError Clc.InsufficientAccess "Review unsafe write or inheritable runtime access on '$Path'. No existing grants will be removed."
+            }
+            if ($worker -and -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) {
+                $remaining=$remaining -band (-bnot [int]$rule.FileSystemRights)
+            }
+        } elseif (($worker -or $broad) -and ($rule.FileSystemRights -band $script:ClcTraversal) -and
+            -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) {
+            Stop-ClcError Clc.InsufficientAccess "Review the existing traversal or metadata deny on '$Path'."
+        }
+    }
+    if ($RuntimeSid -and $remaining -and -not $Preview) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($RuntimeSid),$remaining,'None','None','Allow'))
+        [Clc.Deployment.NativeStorage]::SetDirectoryDacl($Path,$acl.GetSecurityDescriptorBinaryForm())
+    }
 }
 
 function Assert-ClcPlatform {
@@ -105,6 +173,10 @@ function Assert-ClcPersistentIsolation {
                     Stop-ClcError Clc.UnsafePath "Persistent storage '$($entry.FullName)' overlaps managed content at '$($managed[$i])'."
                 }
             }
+            $shared=Get-ClcIisPhysicalRoot $Layout.parent
+            if ((Test-ClcPathAncestry $shared $path) -and -not (Test-ClcPathAncestry (Get-ClcIisPhysicalRoot $Layout.root) $path)) {
+                Stop-ClcError Clc.UnsafePath 'Persistent storage must not redirect into another application namespace.'
+            }
             if (-not $visited.Add($path)) { continue }
         }
         if ($attributes -band [IO.FileAttributes]::Directory) {
@@ -123,6 +195,7 @@ function Assert-ClcPersistentIsolation {
 
 function Read-ClcTarget {
     param($Layout,[string] $ApplicationId,[string] $TargetId)
+    Assert-ClcStandardLayout $Layout
     if (-not (Test-ClcStorageEntry $Layout.root)) {
         Stop-ClcError Clc.NotInitialized "Initialize the deployment target at '$($Layout.root)'."
     }

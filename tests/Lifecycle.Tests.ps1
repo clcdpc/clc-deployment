@@ -21,7 +21,8 @@ BeforeAll {
 Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS target' {
     BeforeEach {
         $script:hostInput=@{ApplicationId='probe';TargetId='probe-dev';ExpectedRuntimeAccount='test-worker';RuntimeEnvironment='Production'}
-        $global:ClcLifecycle=@{root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName}
+        $global:ClcLifecycle=@{root=(Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))}
+        New-TestPrivateDirectory $global:ClcLifecycle.root
         Mock Get-ClcProgramDataRoot -ModuleName Clc.Deployment { $global:ClcLifecycle.root }
         $global:ClcLifecycle.layout=Invoke-TestPrivate Get-ClcHostLayout @('probe')
         $script:layout=$global:ClcLifecycle.layout
@@ -92,6 +93,48 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
     }
 
     AfterEach { Remove-Variable -Name ClcLifecycle -Scope Global -ErrorAction SilentlyContinue }
+
+    It 'preserves release ordering, restore and repair-forward across a flat host migration' {
+        $prior=New-LifecycleRelease 2
+        $null=Invoke-ClcIisDeployment @prior
+        $receipt=(Get-FileHash $layout.state).Hash
+        $flat=& (Get-Module Clc.Deployment) { Get-ClcHostLayout probe -Flat }
+        $record=Get-Content $layout.hostRecord -Raw | ConvertFrom-Json -AsHashtable
+        $record.applicationRoot=$flat.application
+        [IO.Directory]::Move($layout.root,$flat.root)
+        Write-TestJson $flat.hostRecord $record
+        $backup=Join-Path $TestDrive ([guid]::NewGuid())
+        New-TestPrivateDirectory $backup
+        Get-ChildItem -LiteralPath $flat.root | Copy-Item -Destination $backup -Recurse
+        $global:ClcLifecycle.iis=@{siteState='Stopped';poolState='Stopped';workerCount=0;workerIds=@();siteAutoStart=$false;poolAutoStart=$false}
+        $global:ClcLifecycle.directory=@{PhysicalPath=$flat.application}
+        Mock Resolve-ClcRuntimeSid -ModuleName Clc.Deployment { 'S-1-5-21-123-456-789-1001' }
+        Mock Open-ClcIis -ModuleName Clc.Deployment -ParameterFilter { $global:ClcLifecycle.ContainsKey('directory') } {
+            [pscustomobject]@{} | Add-Member ScriptMethod Dispose {} -PassThru | Add-Member ScriptMethod CommitChanges {} -PassThru
+        }
+        Mock Get-ClcIisResources -ModuleName Clc.Deployment -ParameterFilter { $global:ClcLifecycle.ContainsKey('directory') } {
+            @{site=@{Id=1;Bindings=@();Applications=@{'/'=@{VirtualDirectories=@{'/'=$global:ClcLifecycle.directory}}}}
+                pool=@{ProcessModel=@{IdentityType='SpecificUser';UserName='test-worker'}}}
+        }
+        $migration=@{ApplicationId='probe';TargetId='probe-dev';ExpectedRuntimeAccount='test-worker';BackupRoot=$backup}
+        (& "$PSScriptRoot/../tools/Move-ClcDeploymentLayout.ps1" @migration -Operation Apply -MaintenanceConfirmed).status | Should -Be Migrated
+        $global:ClcLifecycle.directory.PhysicalPath | Should -BeExactly $layout.application
+        $global:ClcLifecycle.Remove('directory')
+        (Get-FileHash $layout.state).Hash | Should -BeExactly $receipt
+        (Test-ClcDeploymentHost @hostInput).status | Should -Be ReadyForDeployment
+        $older=New-LifecycleRelease 1
+        { Invoke-ClcIisDeployment @older } | Should -Throw -ErrorId 'Clc.SupersededRelease*'
+        $upgrade=New-LifecycleRelease 3
+        $global:ClcLifecycle.reject='v1-0-0-dev-3'
+        { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        (Restore-ClcIisDeployment @hostInput -AttemptId (Get-LifecycleState).pending.attemptId -Reason rehearsal).status | Should -Be RestoredPrevious
+        { Invoke-ClcIisDeployment @upgrade } | Should -Throw -ErrorId 'Clc.ReadinessFailed*'
+        $fixed=New-LifecycleRelease 4
+        $result=Invoke-ClcIisDeployment @fixed -RepairFromAttempt (Get-LifecycleState).pending.attemptId
+        [IO.File]::ReadAllText((Join-Path $result.backupPath 'Probe.dll')) | Should -BeExactly 'release-2'
+        (Get-LifecycleState).current.release.tag | Should -BeExactly $fixed.ReleaseTag
+        $flat.root | Should -Not -Exist
+    }
 
     It 'reports hostname validation on success without pinning it in the receipt' {
         Mock Get-ClcIisBindingSnapshot -ModuleName Clc.Deployment -ParameterFilter { $Hostname -ceq 'app.example.org' } {

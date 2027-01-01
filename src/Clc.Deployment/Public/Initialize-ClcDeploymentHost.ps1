@@ -53,6 +53,7 @@ function Initialize-ClcDeploymentHost {
             try { $held=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held=$true }
             if (-not $held) { Stop-ClcError Clc.DeploymentLocked 'Another initialization is running on this server.' }
         }
+        Assert-ClcStandardLayout $layout
         $rootExists=Test-ClcStorageEntry $layout.root
         if ($configure) {
             $null=Read-ClcTarget $layout $ApplicationId $TargetId
@@ -213,15 +214,18 @@ function Initialize-ClcDeploymentHost {
             @($layout.state,$layout.hostRecord,('IIS site '+$SiteName),('IIS pool '+$ApplicationPoolName))
         if ($null -ne $configuration) { $result.planned+=@($layout.config) }
         $runtimeRights=[ordered]@{Application='ReadAndExecute';Config='ReadAndExecute';Keys='Modify';Logs='Modify'}
+        Set-ClcTraversal $layout.parent $sid -Shared -Preview
+        if (Test-ClcStorageEntry $layout.parent) { $result.present+=$layout.parent }
+        else { $result.planned=@($layout.parent)+$result.planned }
         $result.runtimeAccount=$null
         $result.runtimeGrants=[ordered]@{}
         $logonSettings=$null
         if ($sid) {
             $result.runtimeAccount=$ExpectedRuntimeAccount
             $result.runtimeGrants=$runtimeRights
-            $result.runtimeRootAccess='Traverse'
+            $result.runtimeRootAccess='Traverse, ReadAttributes'
             $logonSettings=Get-ClcIisLogonSettings $resources.pool
-        } else { $result.administratorActions+=@('Grant the expected IIS worker inherited Read and Execute on Application and Config and Modify on Keys and Logs.') }
+        } else { $result.administratorActions+=@('Grant the expected IIS worker Traverse and ReadAttributes on the shared parent and namespace only, inherited Read and Execute on Application and Config and Modify on Keys and Logs.') }
         if ($null -eq $RuntimeCredential) { $result.administratorActions+=@('Set the dedicated pool to the expected specific Windows account using approved credentials.') }
         if (-not $RuntimeEnvironment) { $result.administratorActions+=@('Confirm or set the expected ASP.NET Core runtime environment on the dedicated pool.') }
         if (-not $bindings.Count) { $result.administratorActions+=@('Configure dedicated HTTPS bindings with existing trusted local certificates.') }
@@ -252,7 +256,8 @@ function Initialize-ClcDeploymentHost {
 
         $mutating=$true
         try {
-            New-ClcHostDirectory $layout.root $sid Traverse
+            Set-ClcTraversal $layout.parent $sid -Shared
+            New-ClcHostDirectory $layout.root $sid $script:ClcTraversal
             foreach ($name in $script:ClcHostDirectories) {
                 $rights=if ($runtimeRights.Contains($name)) { $runtimeRights[$name] } else { 0 }
                 New-ClcHostDirectory (Join-Path $layout.root $name) $sid $rights -InheritRuntimeRights
