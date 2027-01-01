@@ -41,7 +41,7 @@ The pinned toolkit owns [compatibility.json](../src/Clc.Deployment/compatibility
 
 ## Publish and verify
 
-After review and merge, verify the actual protected master commit and its successful checks, unused intended tag, release controls below and, for a companion, an unused NuGet version. An authorized operator pushes only the matching tag at that commit. The hosted build checks the exact clean source, tag and plan. PRs exercise unreleased companion source and the published matrix independently. Release builds test the bytes they retain.
+After review and merge, verify the [release controls](#release-authorization) and successful checks on the actual protected `master` commit. Confirm the intended tag is unused and, for a companion, the NuGet version is unused. An authorized operator pushes only the matching tag at that commit. The hosted build checks the exact clean source, tag and plan. PRs exercise unreleased companion source and the published matrix independently. Release builds test the bytes they retain.
 
 - **Toolkit** qualifies every published companion before building, verifying and extracting the ZIP. Its publication job retains the GitHub environment and has only `contents: write`. No NuGet login, publishing key, OIDC grant or package push occurs.
 - **Companion** tests the exact pack from an isolated feed with a locked restore and application metadata checks. Only the companion publisher uses NuGet trusted publishing. It stages the tested assets in a verified GitHub draft before pushing. It requires a downloadable, signature-verified package with matching contents and NuGet content hash before completing the draft.
@@ -63,17 +63,31 @@ Beta.23 moves deployment and commissioning to [two shared organization runner gr
 
 The [published release](https://github.com/clcdpc/clc-deployment/releases/tag/v0.1.0-beta.23) uses `a981e65ca4c9791a372d33523b3138974541c8f6`. Existing beta.23 consumers can update the [optional diagnostic](github-setup-check.md) independently.
 
+## Release authorization
+
+**One authorized release operator is sufficient** for either component. CLC does not require a second person's approval. Organizations may optionally add independent GitHub environment reviewers, prevent self-review or disable administrator bypass of environment approvals.
+
+Before pushing either tag, verify these required controls.
+
+- Review changes to the release workflow, version and build metadata through pull requests to protected `master`. Keep immutable GitHub releases enabled.
+- Restrict creation of `refs/tags/v*` to authorized release operators. Separately block updates, force pushes and deletion with no bypass, including for tag creators.
+- Restrict the shared `nuget-production` environment to **tags** matching `v*`, with no branch access. This covers both `v<version>` and `v-companion-<version>`. The workflow checks the exact tag, source commit and [release plan](../tools/release-plan.json).
+- Verify the [NuGet publication controls](#nuget-publication-controls) below. Only the companion publisher requests a NuGet key.
+
+The [NuGetPackage profile](https://github.com/clcdpc/clc-github-policies/blob/303f2dd0e13b5ef71507fe067f29c7e6e1874dd8/profiles/nuget-package.json) specifies the environment restriction. From the `clc-github-policies` checkout, run this read-only audit in PowerShell 7 with an authenticated GitHub CLI.
+
+```powershell
+./scripts/Set-ClcRepositoryPolicy.ps1 -Repository clcdpc/clc-deployment -Profile NuGetPackage -Area Environments -Audit
+```
+
+Expect `Compliant` (exit 0). Exit 1 indicates drift or a conflict. Exit 2 means the audit could not verify the settings. Resolve either result and repeat the audit before publication. This command checks only environment refs. Verify the tag rulesets separately. The publication workflow does not configure these settings.
+
 ## NuGet publication controls
 
-The repository-wide Actions permission is `contents: read`. Both tag-only jobs have `contents: write`. Only the companion publisher has `id-token: write`. NuGet's [trusted publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing) exchanges GitHub OIDC for a short-lived publishing key. The workflow passes it to the pinned `NuGet/login` action and the package push; it has no long-lived NuGet API key. The workflow pattern follows the organization's [`clcdpc/rest-client` package workflow at a fixed revision](https://github.com/clcdpc/rest-client/blob/acfd54fd513a7033e8742bcf98ece5f9ad0bc082/.github/workflows/build-test-publish.yaml).
-
-Before either release, verify the following administrative controls.
+The workflow defaults to `contents: read`. Both tag-only jobs have `contents: write`. Only the companion publisher has `id-token: write`. The pinned `NuGet/login` action uses [trusted publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing) to exchange GitHub OIDC for a short-lived publishing key for the package push. The workflow pattern follows the organization's [`clcdpc/rest-client` package workflow at a fixed revision](https://github.com/clcdpc/rest-client/blob/acfd54fd513a7033e8742bcf98ece5f9ad0bc082/.github/workflows/build-test-publish.yaml).
 
 - Confirm the organization owns and controls the `Clc.Deployment.AspNetCore` NuGet package ID and has assigned its maintainers.
-- Configure NuGet.org trusted publishing for `clcdpc/clc-deployment`, workflow file `build-test-publish.yaml` (NuGet's policy form takes the filename without `.github/workflows/`), and the `nuget-production` GitHub environment. The workflow uses NuGet profile `mfields`, matching the other packages; no username secret or durable API key is needed.
-- Create the exact GitHub `nuget-production` environment. Require an independent reviewer, prevent self-review and administrator bypass where available, and limit deployments to approved `v*` tags. Verify coverage for both families, including `v-companion-*`. If required protection is absent, resolve it before publication.
-- Protect `v*` tags with a repository ruleset: restrict who may create them, prohibit updates/deletion, and apply the organization's required review/bypass policy. Require reviewed changes to the release workflow and version/build metadata on `master`.
-- Verify the repository plan and organization policy support the required environment reviewers and tag rules. The workflow does not create or weaken these settings.
+- Verify NuGet.org trusted publishing for `clcdpc/clc-deployment`, workflow file `build-test-publish.yaml` (NuGet's policy form takes the filename without `.github/workflows/`), and the `nuget-production` GitHub environment. The workflow uses NuGet profile `mfields` and needs no username secret or durable API key.
 
 The current repository, toolkit source and companion package use the MIT License, matching the companion package expression. The previously published `0.1.0-beta.2` artifacts came from the predecessor repository and remain licensed under AGPL-3.0-only; their source revision is not part of this repository. Consumer teams own acceptance for their applications. Live acceptance for this candidate remains **NOT RUN**. [MIT License](../LICENSE) · [IIS acceptance](iis-verification.md)
 
