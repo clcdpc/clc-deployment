@@ -2,7 +2,7 @@
 
 The reusable checker is a read-only diagnostic for one-time setup. It runs on GitHub-hosted Windows and uses bounded, GET-only settings requests. Its diagnostic output shows configuration findings and omits sensitive request and response data. Routine releases rely on the repository's GitHub controls. [Reusable checker](../.github/workflows/check-github-setup.yml) · [Setup guide](setup-guide.md)
 
-Pin the [manual diagnostic example](examples/check-github-setup.yml) to a reviewed commit. The reusable workflow pins its own checker source. To use capability detection with beta.23, update only the optional `check-github-setup.yml@<full-sha>` call to a revision containing the fix. Keep release, companion and commissioning pins together at their existing version.
+Pin the [manual diagnostic example](examples/check-github-setup.yml) to a reviewed commit. The reusable workflow pins its own checker source. To use capability detection with beta.23, update only the optional `check-github-setup.yml@<full-sha>` call to a revision containing the fix. Leave existing release and commissioning pins and application dependencies unchanged.
 
 Supply `application_id`, optionally `channel` (DEV by default or Production), `integration_branch` (master by default) and `check_release_immutability` (true by default). The application and channel determine the environment. Only the channel selects the [organization runner group](github-setup.md#5-register-deployment-runners).
 

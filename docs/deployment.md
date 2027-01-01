@@ -2,6 +2,8 @@
 
 ## Routine deployment
 
+For a [toolkit-only upgrade](shared-release-orchestration.md#upgrade-a-pin) keep a supported companion and its dependency locks. A retry uses the exact original publication. Changing tooling does not requalify or rewrite an older release.
+
 Use the toolkit pin matching the layout throughout deployment and recovery. This revision reads only `<CommonApplicationData>\clc\<application-id>`. For an interrupted storage move, keep writers stopped and follow the [migration procedure](programdata-migration.md) before using normal recovery. A release built for flat storage can fail or write to the old path even after its files have been restored. Confirm path compatibility before activating any prior release.
 
 1. For a new target, [commission the host](setup-guide.md) and provision application configuration and dependencies. Keep existing managed records for upgrades.

@@ -16,6 +16,8 @@ The [optional GitHub diagnostic](docs/github-setup-check.md) checks settings. [C
 
 Set the optional [CLC_HOSTNAME](docs/setup-guide.md#choose-https-settings) in each GitHub target environment to create HTTP on port 80 and SNI HTTPS on port 443. The toolkit assigns an eligible installed certificate when available. Otherwise, complete [manual certificate provisioning](docs/setup-guide.md#provision-a-deferred-certificate) before Validate. Deployment readiness always uses HTTPS.
 
+**Preparing toolkit v0.1.0-beta.27.** This toolkit-only candidate supports the published `Clc.Deployment.AspNetCore` packages `[0.1.0-beta.25]` and `[0.1.0-beta.26]`. After publication, [upgrade the toolkit pins](docs/shared-release-orchestration.md#upgrade-a-pin) together. Keep an already supported exact package reference and its locks. The pinned toolkit owns the [compatibility declaration](src/Clc.Deployment/compatibility.json).
+
 Use an [immutable checkout or verified toolkit distribution](docs/installation.md). Application packages use contract 4. Toolkit distributions use format 4. [Release details](docs/releasing.md)
 
-The SSRS Web pilot completed managed DEV deployments [dev.3](https://github.com/clcdpc/ssrs-web/actions/runs/48892177537) and [dev.4](https://github.com/clcdpc/ssrs-web/actions/runs/51609135729) on earlier pins. Beta.26 live host, recovery and consumer acceptance are **NOT RUN**.
+The SSRS Web pilot completed managed DEV deployments [dev.3](https://github.com/clcdpc/ssrs-web/actions/runs/48892177537) and [dev.4](https://github.com/clcdpc/ssrs-web/actions/runs/51609135729) on earlier pins. Beta.27 live host, recovery and consumer acceptance are **NOT RUN**.

@@ -10,6 +10,8 @@
 | Missing, foreign, partial or obsolete records | Preserve the evidence and investigate ownership with the original pin. Do not initialize or adopt to bypass a failed move. |
 | CLC API | Stop here and use the [identity plan](#clc-api). |
 
+A beta.25 or beta.26 installation already on the standard layout needs only the [toolkit pin upgrade](shared-release-orchestration.md#upgrade-a-pin) for beta.27. Retain a supported companion and locks. The package version alone does not establish the installed layout.
+
 ## Prepare the change
 
 1. Inventory the consumer, toolkit commit, package versions, application and target IDs, IIS site ID, root path, pool, runtime SID, bindings, certificates, service accounts and startup settings. Record any overrides, key directories, dependencies and collectors. Check other sites, including remote aliases and shares, for overlap. Verify effective access and sibling isolation. Keep sensitive inventory private.

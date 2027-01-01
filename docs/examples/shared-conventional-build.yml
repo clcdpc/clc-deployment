@@ -1,3 +1,4 @@
+# The toolkit SHA must match orchestration.sharedRevision. Keep a supported companion pin independent.
 # Consumer .github/workflows/release.yml. Replace every synthetic SHA with the
 # same reviewed immutable revision and set orchestration.sharedRevision to it.
 name: Application release

@@ -4,7 +4,7 @@
 
 Use the conventional build for a single framework-dependent .NET 10 web application on win-x64 with in-process IIS hosting. The [example project](examples/Example.csproj) can target `net10.0` or `net10.0-windows`. Include referenced projects as usual. Choose the custom path if you need specialized SQL, browser or accessibility qualification, a different pinned SDK, or a custom publish layout.
 
-1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. Use the matching exact version of the [companion](aspnetcore-integration.md). The beta.26 example is for isolated candidate tests until publication. For normal consumer validation use a published pair, such as [beta.25](https://github.com/clcdpc/clc-deployment/releases/tag/v0.1.0-beta.25) and `92f4c59ec5a749cfe24cc56b8f05e00ed22530b0` for the standard layout.
+1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. If using the [companion](aspnetcore-integration.md), choose an exact version listed by the pinned toolkit. The synthetic SHA in the [configuration](examples/shared-release.json) selects only the toolkit. Never add a package allowlist to consumer configuration.
 2. Choose an application ID, independently of the repository name. ID `carousels` gives native `ProgramData\clc\carousels`, `carousels-dev` and `carousels-production`. Keep CLC API on its current `api` identity and pin until the [separate identity cutover](programdata-migration.md#clc-api).
 3. Install these files, substituting the repository, ID, project paths, DEV runtime and pin. Record your application checks and prerequisites alongside them.
 
@@ -17,11 +17,11 @@ Use the conventional build for a single framework-dependent .NET 10 web applicat
 
 Contract 4 defaults to integration branch `master`, required toolkit contract 4 and, for a project, `release.yml` calling `package` with shared job `build`. GitHub reports that producer as `package / build`. Set `producer.workflowPath`, `job` and optionally `jobName` explicitly for a different chain. Keep `devRuntimeEnvironment` explicit, even when it is Production. Omit `commissioning` for fresh defaults and `validateConfiguration` to disable predeployment validation.
 
-For a custom producer use the [prequalified configuration](examples/shared-prequalified.json) and [complete caller](examples/shared-prequalified-build.yml). Insert application-specific tests before packaging. Supply the qualified directory, evaluated entry DLL, actual SDK version and, when available, SHA-256 of the exact application lock. Omit the digest if there is no lock evidence. Never reconstruct it from a different restore. Keep the selected output intact through packaging. The plain producer job is `package`. Publication consumes that attempt's outputs.
+For a custom producer use the [prequalified configuration](examples/shared-prequalified.json) and [complete caller](examples/shared-prequalified-build.yml). Insert application-specific tests before packaging. Supply the qualified directory, evaluated entry DLL, actual SDK version and the SHA-256 of the exact application lock. Only applications without the companion can omit the digest if there is no lock evidence. Never reconstruct it from a different restore. Keep the selected output intact through packaging. The plain producer job is `package`. Publication consumes that attempt's outputs.
 
 ## Create and maintain the locks
 
-Use the exact SDK from [sdk.lock.json](../tools/sdk.lock.json) (10.0.405 for beta.26). If the consumer's `global.json` cannot resolve that version, align the pins or use a prequalified producer. Run from the consumer root with the selected SDK. Include each configured test project in `$projects`, or just the application when there are none.
+Use the exact SDK from [sdk.lock.json](../tools/sdk.lock.json) (10.0.405 for the beta.27 candidate). If the consumer's `global.json` cannot resolve that version, align the pins or use a prequalified producer. Run from the consumer root with the selected SDK. Include each configured test project in `$projects`, or just the application when there are none.
 
 ```powershell
 $projects = 'src/Example/Example.csproj', 'tests/Example.Tests/Example.Tests.csproj'
@@ -76,9 +76,9 @@ For a locked custom publish, pass the selected application lock as `-DependencyL
 
 Before creating an archive, the verifier uses the producer SDK's NuGet libraries to select the ordinary, project-specific or explicit lock and compare its contents with the restore assets. This covers direct requests, resolved versions, dependency entries and package content hashes. If another restore overwrites the same path, recover the reviewed release lock and repeat the locked restore, publish and qualification. A separate intermediate directory alone leaves the shared lock exposed to rewrites.
 
-The [prequalified example](examples/shared-prequalified-build.yml) captures the lock SHA-256 before restore and checks it after restore. After application qualification it passes that original digest as `-DependencyLockSha256` to `Test-ClcApplicationIntegration.ps1`. This optional check catches even a formatting change. Verification records the digest of the exact bytes it inspected and checks the archived companion DLL and dependencies against the exact direct reference, restored NuGet package and toolkit commit.
+The [prequalified example](examples/shared-prequalified-build.yml) captures the lock SHA-256 before restore and checks it after restore. After application qualification it passes that original digest as `-DependencyLockSha256` to `Test-ClcApplicationIntegration.ps1`. This optional check catches even a formatting change. Verification records the digest of the exact bytes it inspected and checks the archived companion DLL and dependencies against the exact direct reference, restored NuGet package and [toolkit-owned compatibility declaration](../src/Clc.Deployment/compatibility.json). The package repository commit is checked against its own entry.
 
-Pass the same captured digest to `New-ClcApplicationPackage.ps1` with the unchanged qualified directory. Standalone packaging can run after the restore files are gone. If the producer has no lock evidence, omit both paths and the digest from verification and omit the digest from packaging. Verification reports which checks did not run.
+Pass the same captured digest to `New-ClcApplicationPackage.ps1` with the unchanged qualified directory. Standalone packaging can run after the restore files are gone. For a companion publish, retain the selected lock and restore assets through verification and supply the digest for packaging. Custom application tests and locked qualification remain the producer’s responsibility. The publisher can recheck the packaged DLL and dependency metadata against its own trusted pin, but it cannot reconstruct a restore from a digest. A producer without a companion can still omit both paths and the digest when there is no lock evidence.
 
 The consumer decides which application files to publish and must exclude operational configuration, secrets and persistent data. Sanitized examples such as `config/example.json` can ship with the application. Applications that use Clc.Configuration can rely on its applicable publish safeguards. The toolkit applies the same [packaging exclusions](../src/Clc.Deployment/Private/Inventory.ps1) during verification and release.
 
@@ -116,12 +116,15 @@ The GitHub.com commissioning caller has only contents read permission. The hoste
 
 Check the layout before changing pins. A flat installation requires a [coordinated move](programdata-migration.md) before the first nested deployment. Freeze old dispatches and release retries during cutover. The workflow inputs and release formats stay the same.
 
-After beta.26 is published and indexed, update the following together in a consumer PR.
+**Beta.25 to toolkit beta.27.** Wait for the immutable toolkit release. In one consumer PR replace the old toolkit commit `92f4c59ec5a749cfe24cc56b8f05e00ed22530b0` with the actual full commit from that release in all of these locations.
 
-| Component | Required change |
-| --- | --- |
-| Deployment toolkit | Use the full commit from the verified `v0.1.0-beta.26` release manifest for `.clc/release.json` → `orchestration.sharedRevision`, all applicable `application-build.yml`, `application-release.yml`, `application-initialize.yml` and `application-verify.yml` calls, and any custom toolkit checkout. For manual use select the verified matching ZIP or checkout. The migration script requires the checkout. |
-| Companion, where used | Pin the direct `Clc.Deployment.AspNetCore` reference to `[0.1.0-beta.26]`, including a centrally managed version if applicable. Regenerate affected application, library and test locks, including separate release locks, and review manual metadata. Qualification checks the restored package's source commit against the toolkit pin. The permission fix requires no application API change or new package dependency. |
+- `.clc/release.json` → `orchestration.sharedRevision`
+- Applicable `application-build.yml`, `application-release.yml`, `application-initialize.yml` and `application-verify.yml` references
+- Each custom toolkit checkout, including a prequalified producer
+
+Keep application source, the direct `[0.1.0-beta.25]` reference, any central package setting and all application, library, test and separate release locks unchanged. The same procedure works for `[0.1.0-beta.26]`. Run locked restores and [verify the consumer](#verify-a-consumer). Inspect the diff for lock changes before approval. Use the verified toolkit ZIP or matching checkout for manual work.
+
+**Deliberate companion upgrade.** Check support in the pinned toolkit, change the exact reference or central version, review startup and validation changes and [regenerate only affected locks](#create-and-maintain-the-locks). Old paired toolkit pins still require their own package. If verification reports an undeclared package, choose a supporting toolkit or a declared package. For source, hash or DLL differences, preserve evidence, compare the release and NuGet downloads, then repeat the locked restore with an isolated cache. Never edit the policy in the application or accept a new hash to silence verification.
 
 The [optional setup diagnostic](github-setup-check.md) can be pinned independently. Run the full consumer check locally against the selected checkout before merging, or dispatch the verification caller on the upgrade branch when available. Confirm normal application tests, validator behavior if enabled and real readiness integration in the consumer. After review, follow the normal DEV release and [acceptance procedure](iis-verification.md) before Production.
 
@@ -136,4 +139,4 @@ env:
 
 The shared publication, routing and deployment jobs independently check the repository and source. A producer cannot grant them an exemption. Synthetic consumer verification needs no opt-in or GitHub settings access.
 
-The host records, package and consumer contracts (4), toolkit format (4), readiness and validation (2) remain compatible. Use the matching distribution verifier, which recognizes the shared tag parser in the module inventory. No record reset or repeat commissioning is required for an existing managed target.
+The host records, package and consumer contracts (4), toolkit format (4), readiness and validation (2) remain compatible. Use the matching distribution verifier, which recognizes the compatibility file and shared tag parser in the module inventory. No record reset or repeat commissioning is required for an existing managed target.

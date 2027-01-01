@@ -66,6 +66,11 @@ other consumer repositories requires separate scope.
   runner and workflow restrictions authorize releases. Keep qualification on hosted runners.
   Admit authorized operations before scheduling privileged runners. Keep target environments,
   runner selection and concurrency consistent between commissioning and deployment.
+- Review the single component and version in [the release plan](tools/release-plan.json).
+  Qualify every [supported companion](src/Clc.Deployment/compatibility.json) against both
+  immutable GitHub and repository-signed NuGet evidence. Test unreleased companion source
+  separately. Toolkit-only publication must never request a NuGet key. Follow [releasing](docs/releasing.md)
+  for coordinated changes. Retain supported exact package references and locks on toolkit upgrades.
 - Use an immutable toolkit checkout or verified versioned distribution. Verify the exact artifact
   bytes, producer run and attempt, application, target, source and tag against trusted workflow
   evidence. Archive metadata alone cannot establish authenticity. Publish the qualified bytes
