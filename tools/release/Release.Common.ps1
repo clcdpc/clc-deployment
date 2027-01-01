@@ -273,14 +273,14 @@ function Get-ClcVerifiedPackage {
             $embedded=[Clc.Release.Metadata]::Read($assembly)
             Assert-ClcCompiledApplicationIdentity $embedded $Configuration.applicationId $Source.identity.releaseId $Source.identity.sourceCommit
         } finally { $input.Dispose(); $assembly.Dispose() }
+        if (-not $Configuration.Contains('orchestration') -or $manifest.builder.sourceCommit -cne $Configuration.orchestration.sharedRevision) { throw 'Package builder revision differs from protected orchestration.sharedRevision.' }
         $published=@{entryPoint=$manifest.entryPoint;lockHash=$manifest.build.dependencyLockSha256}
-        Assert-ClcArchiveDependencies $ArchivePath $published $manifest.builder.sourceCommit
+        Assert-ClcArchiveDependencies $ArchivePath $published $Configuration.orchestration.sharedRevision
     } finally { if ($null -ne $zip) { $zip.Dispose() }; $stream.Dispose() }
     $s=$Source.identity; $p=$Provenance
     $route=Get-ClcDeploymentRoute $Configuration $Source
     if ($inspection.targetId -cne $route.targetId -or $inspection.applicationId -cne $Configuration.applicationId -or $inspection.releaseId -cne $s.releaseId -or $inspection.sourceCommit -cne $s.sourceCommit -or
         $manifest.source.repository -cne $s.repository -or $manifest.build.workflowPath -cne $p.workflowPath -or $manifest.build.runId -ne $p.runId -or $manifest.build.runAttempt -ne $p.runAttempt -or $manifest.build.job -cne $p.buildJob) { throw 'Package bytes do not bind the qualified source and producer.' }
-    if (-not $Configuration.Contains('orchestration') -or $manifest.builder.sourceCommit -cne $Configuration.orchestration.sharedRevision) { throw 'Package builder revision differs from protected orchestration.sharedRevision.' }
     $validateConfiguration=$false
     if ($Configuration.Contains('validateConfiguration')) {
         $validateConfiguration=$Configuration.validateConfiguration

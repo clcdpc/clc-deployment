@@ -57,6 +57,8 @@ foreach ($tag in $tags) {
         $qualified=Invoke-ClcConventionalBuild $c $source $SourceRoot $directory $DotnetPath
     } else {
         $qualified=Get-ClcQualifiedPublishInputs $c $SourceRoot $QualifiedPublishRoot $SdkVersion $ApplicationEntryPoint
+        # Integration verifies the publish target even without a dependency lock.
+        $qualified.requireDependencies=$true
         if ($DependencyLockPath) {
             $qualified.lockPath=Resolve-ClcDependencyLockPath $SourceRoot $DependencyLockPath
             if ($DependencyLockSha256) { $qualified.lockHash=$DependencyLockSha256 }

@@ -54,6 +54,21 @@ Describe 'Toolkit-owned companion policy' {
         [IO.File]::Delete($path)
         { Get-DistCompatibility $repo $pin } | Should -Throw
     }
+    It 'checks custom publish dependencies even without a companion or lock' {
+        $qualified=@{entryPoint='Probe.dll';requireDependencies=$true}
+        $runtime='.NETCoreApp,Version=v10.0/win-x64'
+        $deps=@{runtimeTarget=@{name=$runtime};targets=@{$runtime=@{}};libraries=@{}} | ConvertTo-Json -Depth 5
+        $archive=Join-Path $TestDrive 'custom.zip'
+        New-TestZip $archive @(@{name='application/Probe.deps.json';bytes=[Text.Encoding]::UTF8.GetBytes($deps)})
+        Assert-ClcArchiveDependencies $archive $qualified ('b'*40)
+        $wrong=Join-Path $TestDrive 'wrong.zip'
+        New-TestZip $wrong @(@{name='application/Probe.deps.json';bytes=[Text.Encoding]::UTF8.GetBytes($deps.Replace('win-x64','win-x86'))})
+        { Assert-ClcArchiveDependencies $wrong $qualified ('b'*40) } | Should -Throw '*win-x64*'
+        $missing=Join-Path $TestDrive 'missing.zip'
+        New-TestZip $missing @(@{name='application/Probe.dll';bytes=[byte[]]@(0)})
+        { Assert-ClcArchiveDependencies $missing $qualified ('b'*40) } | Should -Throw '*dependencies*'
+        Assert-ClcArchiveDependencies $missing @{entryPoint='Probe.dll'} ('b'*40)
+    }
     It 'rejects an unexpected DLL without companion dependencies' {
         $archive=Join-Path $TestDrive 'unexpected.zip'
         New-TestZip $archive @(@{name='application/Clc.Deployment.AspNetCore.dll';bytes=[byte[]]@(0)})

@@ -88,11 +88,14 @@ function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Restor
         $assembly=[IO.Path]::GetFileNameWithoutExtension($Qualified.entryPoint)
         $json=$zip.GetEntry("application/$assembly.deps.json")
         if (!$json) {
-            if ($dlls.Count -or $Restore) { throw 'Missing packaged application dependencies.' }
+            if ($dlls.Count -or $Restore -or $Qualified['requireDependencies']) {
+                throw 'Missing packaged application dependencies.'
+            }
             return
         }
         $deps=[Text.Encoding]::UTF8.GetString((Read-DistEntry $json)) | ConvertFrom-Json -AsHashtable
         $runtime=$deps.runtimeTarget.name
+        if ($runtime -cne '.NETCoreApp,Version=v10.0/win-x64') { throw 'Expected .NET 10 win-x64 publish dependencies.' }
         $target=$deps.targets[$runtime]
         $libraries=@($deps.libraries.Keys -like "$id/*")
         $targets=@($target.Keys -like "$id/*")
@@ -111,7 +114,7 @@ function Assert-ClcArchiveDependencies($ArchivePath,$Qualified,$Revision,$Restor
             Write-Host 'No companion dependency selected. Companion DLL and source checks NOT RUN.'
             return
         }
-        if ($runtime -cne '.NETCoreApp,Version=v10.0/win-x64' -or $libraries.Count -ne 1 -or $targets.Count -ne 1 -or
+        if ($libraries.Count -ne 1 -or $targets.Count -ne 1 -or
             $dlls.Count -ne 1 -or $dlls[0].FullName -cne "application/$id.dll" -or $application.Count -ne 1 -or $direct.Count -ne 1) {
             throw 'Expected one direct companion dependency, matching publish metadata and one companion DLL.'
         }
