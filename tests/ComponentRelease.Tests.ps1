@@ -8,8 +8,14 @@ BeforeAll {
         $null=Get-DistGit $repo @('tag',$Tag)
         $params=@{Tag=$Tag;SourceCommit=$commit;RepositoryRoot=$repo;BundleRoot=(Join-Path $TestDrive $Name)
             ArtifactName="clc-release-$commit-2";ProducerRunId=456;ProducerRunAttempt=2}
-        $null=& "$repo/tools/New-SharedReleaseArtifacts.ps1" @params -ProducerJob foundation -DotnetPath unused -ToolsRoot unused
+        $originalOutput=$env:GITHUB_OUTPUT
+        $output=Join-Path $TestDrive "$Name-output.txt"
+        try {
+            $env:GITHUB_OUTPUT=$output
+            $null=& "$repo/tools/New-SharedReleaseArtifacts.ps1" @params -ProducerJob foundation -DotnetPath unused -ToolsRoot unused
+        } finally { $env:GITHUB_OUTPUT=$originalOutput }
         $params.ExpectedManifestSha256=(Get-FileHash (Join-Path $params.BundleRoot 'release-manifest.json')).Hash.ToLowerInvariant()
+        (Get-Content -LiteralPath $output) | Should -BeExactly "manifest_sha256=$($params.ExpectedManifestSha256)"
         return $params
     }
     function Add-ReleaseResponse($Release,$Bundle=$toolkit.BundleRoot) {

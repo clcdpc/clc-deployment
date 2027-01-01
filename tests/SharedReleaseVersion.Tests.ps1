@@ -25,6 +25,8 @@ Describe 'Tag-authoritative release version' {
         $null=Get-DistGit $repo @('add','tools')
         $null=Get-DistGit $repo @('commit','-m','Approve toolkit version')
         $commit=Get-DistGit $repo @('rev-parse','HEAD')
+        $null=Get-DistGit $repo @('branch',('v'+$Version))
+        { & $tagVerifier -RepositoryRoot $repo -Tag ('v'+$Version) -SourceCommit $commit } | Should -Throw '*absent*'
         $null=Get-DistGit $repo @('tag',('v'+$Version))
         $null=Get-DistGit $repo @('tag',('v-companion-'+$Version))
         { & $tagVerifier -RepositoryRoot $repo -Tag ('v-companion-'+$Version) -SourceCommit $commit } | Should -Throw '*reviewed component*'

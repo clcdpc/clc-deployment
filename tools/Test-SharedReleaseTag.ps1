@@ -20,7 +20,7 @@ $head=Get-DistGit $root @('rev-parse','HEAD')
 if ($head -cne $SourceCommit) { throw 'Release source HEAD differs from the event commit.' }
 if (Get-DistGit $root @('status','--porcelain=v1','--untracked-files=normal')) { throw 'Release source checkout is not clean.' }
 try {
-    $tagCommit=Get-DistGit $root @('rev-parse','--verify',($Tag+'^{commit}'))
+    $tagCommit=Get-DistGit $root @('rev-parse','--verify',('refs/tags/'+$Tag+'^{commit}'))
 } catch {
     throw 'The release tag is absent from the checked-out source.'
 }
