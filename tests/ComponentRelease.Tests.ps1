@@ -12,10 +12,10 @@ BeforeAll {
         $params.ExpectedManifestSha256=(Get-FileHash (Join-Path $params.BundleRoot 'release-manifest.json')).Hash.ToLowerInvariant()
         return $params
     }
-    function Add-ReleaseResponse($Release) {
+    function Add-ReleaseResponse($Release,$Bundle=$toolkit.BundleRoot) {
         $http.Enqueue(200,$null,[Text.Encoding]::UTF8.GetBytes(($Release | ConvertTo-Json -Depth 6)))
         foreach ($asset in $Release.assets) {
-            $http.Enqueue(200,$null,[IO.File]::ReadAllBytes((Join-Path $toolkit.BundleRoot $asset.name)))
+            $http.Enqueue(200,$null,[IO.File]::ReadAllBytes((Join-Path $Bundle $asset.name)))
         }
     }
 }
@@ -42,6 +42,11 @@ New-TestZip $path @(@{name='Clc.Deployment.AspNetCore.nuspec';bytes=[Text.Encodi
 '@)
         $null=[IO.Directory]::CreateDirectory("$repo/tests")
         [IO.File]::WriteAllText("$repo/tests/Test-ConsumerMetadata.ps1",'param($DotnetPath,$Feed,$Version,$Work)')
+        # Simulate the SDK service boundary for the synthetic signed ZIP.
+        [IO.File]::AppendAllText("$repo/tools/Distribution.Common.ps1",@'
+
+function Get-DistNuGetContentHash { return $scriptedContentHash }
+'@)
         $null=Get-DistGit $repo @('add','.')
         $null=Get-DistGit $repo @('commit','-m','Isolated release inputs')
         $publish="$repo/tools/Publish-SharedRelease.ps1"
@@ -114,7 +119,7 @@ New-TestZip $path @(@{name='Clc.Deployment.AspNetCore.nuspec';bytes=[Text.Encodi
         { & $publish @toolkit -Repository $repository } | Should -Throw '*unexpected files*'
         $http.RequestUris.Count | Should -Be 0
     }
-    It 'selects a declared companion and rejects a substituted package before network access' {
+    It 'stages the declared package, verifies the signed download and refuses substitution on retry' {
         [IO.File]::WriteAllText("$repo/tools/release-plan.json",'{"component":"companion","version":"3.2.1"}')
         $null=Get-DistGit $repo @('commit','-am','Approve companion')
         $companion=New-ComponentFixture 'v-companion-3.2.1' 'companion'
@@ -124,9 +129,51 @@ New-TestZip $path @(@{name='Clc.Deployment.AspNetCore.nuspec';bytes=[Text.Encodi
         $manifest.companion.packageVersion | Should -BeExactly '3.2.1'
         $manifest.companion.sourceCommit | Should -BeExactly $companion.SourceCommit
         $path=Join-Path $companion.BundleRoot $manifest.companion.file
+        $http.Enqueue(404,$null,$null)
+        $http.Enqueue(404,$null,$null)
+        $http.Enqueue(200,$null,[Text.Encoding]::UTF8.GetBytes('[]'))
+        (& $publish @companion -Repository $repository -PreflightOnly).nuGet | Should -BeExactly 'version-not-downloadable'
+        @($http.RequestMethods -ne 'GET').Count | Should -Be 0
+        $signed=Join-Path $TestDrive 'signed.nupkg'
+        New-TestZip $signed (@(Get-TestZipEntries $path)+@(@{name='.signature.p7s';bytes=[byte[]]@(1)}))
+        $release=@{id=200;target_commitish=$companion.SourceCommit;tag_name=$companion.Tag;prerelease=$false
+            draft=$true;immutable=$false;assets=@()}
+        foreach ($name in 'release-manifest.json',$manifest.companion.file) {
+            $release.assets+=@{id=11+$release.assets.Count;name=$name;size=(Get-Item (Join-Path $companion.BundleRoot $name)).Length}
+        }
+        $priorSdk=$env:CLC_RELEASE_DOTNET
+        $env:CLC_RELEASE_DOTNET=Join-Path $TestDrive 'fake-dotnet.ps1'
+        $env:CLC_NUGET_API_KEY='fixture-only'
+        $scriptedContentHash=$manifest.companion.nuGetContentHashSha512
+        $calls=[Collections.Generic.List[string]]::new()
+        [IO.File]::WriteAllText($env:CLC_RELEASE_DOTNET,@'
+if ($args[0] -cne 'nuget') { throw 'Unexpected SDK command.' }
+$calls.Add($args[1])
+if ($args[1] -ceq 'push' -and (Get-FileHash $args[2]).Hash -ine $component.sha256) { throw 'Wrong package pushed.' }
+exit 0
+'@)
+        try {
+            $http.Enqueue(404,$null,$null)
+            foreach ($i in 1..3) { Add-ReleaseResponse $release $companion.BundleRoot }
+            $http.Enqueue(404,$null,$null)
+            $http.Enqueue(200,$null,[IO.File]::ReadAllBytes($signed))
+            foreach ($i in 1..2) { Add-ReleaseResponse $release $companion.BundleRoot }
+            $release.draft=$false
+            $release.immutable=$true
+            $http.Enqueue(200,$null,[Text.Encoding]::UTF8.GetBytes('{}'))
+            Add-ReleaseResponse $release $companion.BundleRoot
+            (& $publish @companion -Repository $repository).nuGet | Should -BeExactly 'published-and-verified'
+            ($calls -join ',') | Should -BeExactly 'push,verify'
+            $http.Responses.Count | Should -Be 0
+            @($http.RequestMethods -eq 'PATCH').Count | Should -Be 1
+        } finally {
+            $env:CLC_RELEASE_DOTNET=$priorSdk
+            $env:CLC_NUGET_API_KEY=$null
+        }
+        $before=$http.RequestUris.Count
         $zip=[IO.Compression.ZipFile]::Open($path,'Update')
         try { $null=$zip.CreateEntry('extra') } finally { $zip.Dispose() }
         { & $publish @companion -Repository $repository } | Should -Throw '*manifest differs*'
-        $http.RequestUris.Count | Should -Be 0
+        $http.RequestUris.Count | Should -Be $before
     }
 }
