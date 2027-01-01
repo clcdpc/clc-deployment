@@ -20,6 +20,14 @@ function New-TestPrivateDirectory {
     [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$acl)
 }
 
+function Add-TestAccess($Path,$Sid,$Rights,$Type='Allow') {
+    $directory=[IO.DirectoryInfo]::new($Path)
+    $acl=[IO.FileSystemAclExtensions]::GetAccessControl($directory,'Access')
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        [Security.Principal.SecurityIdentifier]::new($Sid),$Rights,'None','None',$Type))
+    [IO.FileSystemAclExtensions]::SetAccessControl($directory,$acl)
+}
+
 function New-TestWorkspace {
     $path = Join-Path ([IO.Path]::GetTempPath()) ('clc-' + [guid]::NewGuid().ToString('N').Substring(0,16))
     [void] [IO.Directory]::CreateDirectory($path)

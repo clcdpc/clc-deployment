@@ -34,51 +34,23 @@ function Assert-ClcStandardLayout {
     }
     Assert-ClcNamespaceDirectory $Layout.parent
     if (Test-ClcStorageEntry $Layout.parent) {
-        Set-ClcTraversal $Layout.parent -Shared -Preview
         Assert-ClcNamespaceDirectory $Layout.root
     }
 }
 
 function Set-ClcTraversal {
-    param([string] $Path,[string] $RuntimeSid,[switch] $Shared,[switch] $Preview)
+    param([string] $Path,[string] $RuntimeSid)
     if (-not (Test-ClcStorageEntry $Path)) {
-        if (-not $Preview) { New-ClcHostDirectory $Path $RuntimeSid $script:ClcTraversal }
+        New-ClcHostDirectory $Path $RuntimeSid $script:ClcTraversal
         return
     }
     Assert-ClcStoragePath $Path -Directory
-    $directory=[IO.DirectoryInfo]::new($Path)
-    $acl=[IO.FileSystemAclExtensions]::GetAccessControl($directory)
-    $remaining=[int]$script:ClcTraversal
-    $unsafe=[Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
-    $sidType=[Security.Principal.SecurityIdentifier]
-    $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
-    try { $trusted=@('S-1-5-18','S-1-5-32-544',$identity.User.Value) }
-    finally { $identity.Dispose() }
-    if ($Shared -and $acl.GetOwner($sidType).Value -notin $trusted) {
-        Stop-ClcError Clc.InsufficientAccess 'Review the shared parent owner. Use SYSTEM, Administrators or the commissioning administrator. Ownership will not be changed.'
-    }
-    foreach ($rule in $acl.GetAccessRules($true,$true,$sidType)) {
-        $id=$rule.IdentityReference.Value
-        $worker=$id -eq $RuntimeSid
-        $broad=$id -in 'S-1-1-0','S-1-5-11','S-1-5-32-545','S-1-5-32-568'
-        if ($rule.AccessControlType -eq 'Allow') {
-            if ((($worker -or $broad) -and (($rule.FileSystemRights -band $unsafe) -or
-                ($Shared -and $rule.InheritanceFlags -ne 'None'))) -or
-                ($Shared -and $id -notin $trusted -and ($rule.FileSystemRights -band $unsafe))) {
-                Stop-ClcError Clc.InsufficientAccess "Review unsafe write or inheritable runtime access on '$Path'. No existing grants will be removed."
-            }
-            if ($worker -and -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) {
-                $remaining=$remaining -band (-bnot [int]$rule.FileSystemRights)
-            }
-        } elseif (($worker -or $broad) -and ($rule.FileSystemRights -band $script:ClcTraversal) -and
-            -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) {
-            Stop-ClcError Clc.InsufficientAccess "Review the existing traversal or metadata deny on '$Path'."
-        }
-    }
-    if ($RuntimeSid -and $remaining -and -not $Preview) {
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            [Security.Principal.SecurityIdentifier]::new($RuntimeSid),$remaining,'None','None','Allow'))
-        [Clc.Deployment.NativeStorage]::SetDirectoryDacl($Path,$acl.GetSecurityDescriptorBinaryForm())
+    if (-not $RuntimeSid) { return }
+    try {
+        [Clc.Deployment.NativeStorage]::AddDirectoryAccess($Path,
+            [Security.Principal.SecurityIdentifier]::new($RuntimeSid),[int]$script:ClcTraversal)
+    } catch {
+        Stop-ClcError Clc.InsufficientAccess "Could not add directory-only traversal on '$Path'. Check the commissioning account's access to read and update permissions."
     }
 }
 

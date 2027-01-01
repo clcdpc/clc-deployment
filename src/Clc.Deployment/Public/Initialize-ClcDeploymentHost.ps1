@@ -214,7 +214,6 @@ function Initialize-ClcDeploymentHost {
             @($layout.state,$layout.hostRecord,('IIS site '+$SiteName),('IIS pool '+$ApplicationPoolName))
         if ($null -ne $configuration) { $result.planned+=@($layout.config) }
         $runtimeRights=[ordered]@{Application='ReadAndExecute';Config='ReadAndExecute';Keys='Modify';Logs='Modify'}
-        Set-ClcTraversal $layout.parent $sid -Shared -Preview
         if (Test-ClcStorageEntry $layout.parent) { $result.present+=$layout.parent }
         else { $result.planned=@($layout.parent)+$result.planned }
         $result.runtimeAccount=$null
@@ -256,13 +255,16 @@ function Initialize-ClcDeploymentHost {
 
         $mutating=$true
         try {
-            Set-ClcTraversal $layout.parent $sid -Shared
+            Set-ClcTraversal $layout.parent $sid
             New-ClcHostDirectory $layout.root $sid $script:ClcTraversal
             foreach ($name in $script:ClcHostDirectories) {
                 $rights=if ($runtimeRights.Contains($name)) { $runtimeRights[$name] } else { 0 }
                 New-ClcHostDirectory (Join-Path $layout.root $name) $sid $rights -InheritRuntimeRights
             }
-        } catch { Stop-ClcError Clc.IisInitializationFailed 'Could not create the protected host directories and their runtime grants.' }
+        } catch {
+            if ($_.FullyQualifiedErrorId -like 'Clc.*') { throw }
+            Stop-ClcError Clc.IisInitializationFailed "Could not create the protected host directories for '$($layout.root)'. Check create access and disk space."
+        }
         if ($null -ne $configuration) {
             try {
                 Write-ClcLocalBytes $layout.config $configuration.bytes

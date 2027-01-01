@@ -4,6 +4,8 @@ if ($null -eq ('Clc.Deployment.NativeStorage' -as [type])) {
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
@@ -44,21 +46,60 @@ namespace Clc.Deployment {
             return info.NumberOfLinks==1;
         }
 
-        // SetSecurityInfo can reapply inheritance throughout an existing tree. Change only
-        // this directory handle's DACL, even when its children have custom inherited entries.
+        // DirectorySecurity can merge and reorder existing ACEs. Keep the raw DACL and
+        // use handle security so Windows doesn't reapply inheritance to descendants.
+        [DllImport("advapi32.dll", SetLastError=true)]
+        private static extern bool GetKernelObjectSecurity(SafeFileHandle handle, uint information,
+            byte[] descriptor, uint length, out uint needed);
         [DllImport("advapi32.dll", SetLastError=true)]
         private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor);
 
-        public static void SetDirectoryDacl(string path, byte[] descriptor) {
-            const uint writeDac=0x40000, openExisting=3, directoryHandle=0x02000000, dacl=4;
-            using var handle=CreateFile(path,writeDac,3,IntPtr.Zero,openExisting,directoryHandle,IntPtr.Zero);
-            if (handle.IsInvalid || !SetKernelObjectSecurity(handle,dacl,descriptor)) {
+        private const uint directoryHandle=0x02000000, openExisting=3, dacl=4;
+
+        public static RawSecurityDescriptor ReadDirectoryDacl(string path) {
+            const uint readControl=0x20000;
+            using var reader=CreateFile(path,readControl,7,IntPtr.Zero,openExisting,directoryHandle,IntPtr.Zero);
+            if (reader.IsInvalid) { throw new Win32Exception(); }
+            GetKernelObjectSecurity(reader,dacl,null,0,out uint length);
+            var bytes=new byte[length];
+            if (length==0 || !GetKernelObjectSecurity(reader,dacl,bytes,length,out _)) {
+                throw new Win32Exception();
+            }
+            return new RawSecurityDescriptor(bytes,0);
+        }
+
+        public static void AddDirectoryAccess(string path, SecurityIdentifier sid, int rights) {
+            const uint writeDac=0x40000;
+            var descriptor=ReadDirectoryDacl(path);
+            var acl=descriptor.DiscretionaryAcl;
+            if (acl==null) { return; }
+            int insert=acl.Count;
+            for (int i=0; i<acl.Count; i++) {
+                if (acl[i].IsInherited && insert==acl.Count) { insert=i; }
+                if (acl[i] is not QualifiedAce ace || (ace.AceFlags & AceFlags.InheritOnly)!=0) { continue; }
+                // Don't repeat grants or counter a deny. An explicit allow could override
+                // an inherited deny, and we don't infer the worker's group memberships.
+                if ((ace.AceType==AceType.AccessAllowed && ace.SecurityIdentifier==sid) ||
+                    (ace.AceQualifier==AceQualifier.AccessDenied && (ace.IsInherited || ace.SecurityIdentifier==sid))) {
+                    rights &= ~ace.AccessMask;
+                }
+            }
+            if (rights==0) { return; }
+            acl.InsertAce(insert,new CommonAce(AceFlags.None,AceQualifier.AccessAllowed,rights,sid,false,null));
+            // Windows retains AUTO_INHERITED on a DACL write only with AUTO_INHERIT_REQ.
+            if ((descriptor.ControlFlags & ControlFlags.DiscretionaryAclAutoInherited)!=0) {
+                descriptor.SetFlags(descriptor.ControlFlags | ControlFlags.DiscretionaryAclAutoInheritRequired);
+            }
+            var bytes=new byte[descriptor.BinaryLength];
+            descriptor.GetBinaryForm(bytes,0);
+            using var writer=CreateFile(path,writeDac,7,IntPtr.Zero,openExisting,directoryHandle,IntPtr.Zero);
+            if (writer.IsInvalid || !SetKernelObjectSecurity(writer,dacl,bytes)) {
                 throw new Win32Exception();
             }
         }
 
         public static int GetDirectoryCreateAccessError(string path) {
-            const uint addFile=0x2, addSubdirectory=0x4, openExisting=3, directoryHandle=0x02000000;
+            const uint addFile=0x2, addSubdirectory=0x4;
             using var handle=CreateFile(path,addFile|addSubdirectory,7,IntPtr.Zero,openExisting,directoryHandle,IntPtr.Zero);
             return handle.IsInvalid ? Marshal.GetLastWin32Error() : 0;
         }

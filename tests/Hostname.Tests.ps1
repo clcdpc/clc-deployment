@@ -290,6 +290,8 @@ Describe 'Binding-only commissioning on a recorded target' {
     AfterEach { Remove-Variable -Name ClcBindingTest -Scope Global -ErrorAction SilentlyContinue }
 
     It 'previews and commits only the binding once and retains the files and records' {
+        Add-TestAccess $layout.parent 'S-1-5-32-545' Write
+        $permissions=(Get-Acl $layout.parent).Sddl
         Write-TestJson $layout.config @{kept=$true}
         $before=Get-TestTreeHashes $layout.root
         $preview=Initialize-ClcDeploymentHost @inputs -Operation Preview
@@ -307,6 +309,7 @@ Describe 'Binding-only commissioning on a recorded target' {
         $after=Get-TestTreeHashes $layout.root | ConvertFrom-Json -AsHashtable
         $after.Remove('\Deployment\deployment.lock')
         ($after | ConvertTo-Json -Compress) | Should -BeExactly $before
+        (Get-Acl $layout.parent).Sddl | Should -BeExactly $permissions
         Should -Invoke Get-ClcIisState -ModuleName Clc.Deployment -ParameterFilter { -not $UnboundInitialization } -Times 2 -Exactly
     }
 
