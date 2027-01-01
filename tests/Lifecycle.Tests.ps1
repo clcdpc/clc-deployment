@@ -95,6 +95,8 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
     AfterEach { Remove-Variable -Name ClcLifecycle -Scope Global -ErrorAction SilentlyContinue }
 
     It 'preserves release ordering, restore and repair-forward across a flat host migration' {
+        Add-TestAccess $layout.parent 'S-1-5-32-545' Write
+        Add-TestAccess $layout.parent 'S-1-5-21-123-456-789-1001' Traverse Deny
         $prior=New-LifecycleRelease 2
         $null=Invoke-ClcIisDeployment @prior
         $receipt=(Get-FileHash $layout.state).Hash
@@ -121,7 +123,11 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
         $global:ClcLifecycle.directory.PhysicalPath | Should -BeExactly $layout.application
         $global:ClcLifecycle.Remove('directory')
         (Get-FileHash $layout.state).Hash | Should -BeExactly $receipt
+        $parent=(Get-Acl $layout.parent).Sddl
+        $root=(Get-Acl $layout.root).Sddl
+        $before=Get-TestTreeHashes $layout.root
         (Test-ClcDeploymentHost @hostInput).status | Should -Be ReadyForDeployment
+        (Get-TestTreeHashes $layout.root) | Should -BeExactly $before
         $older=New-LifecycleRelease 1
         { Invoke-ClcIisDeployment @older } | Should -Throw -ErrorId 'Clc.SupersededRelease*'
         $upgrade=New-LifecycleRelease 3
@@ -133,6 +139,8 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
         $result=Invoke-ClcIisDeployment @fixed -RepairFromAttempt (Get-LifecycleState).pending.attemptId
         [IO.File]::ReadAllText((Join-Path $result.backupPath 'Probe.dll')) | Should -BeExactly 'release-2'
         (Get-LifecycleState).current.release.tag | Should -BeExactly $fixed.ReleaseTag
+        (Get-Acl $layout.parent).Sddl | Should -BeExactly $parent
+        (Get-Acl $layout.root).Sddl | Should -BeExactly $root
         $flat.root | Should -Not -Exist
     }
 

@@ -88,14 +88,30 @@ BeforeAll {
         $backup=Join-Path $TestDrive 'flat-backup'
         $migration=@{ApplicationId=$id;TargetId=$Inputs.TargetId;ExpectedRuntimeAccount=$Inputs.ExpectedRuntimeAccount;BackupRoot=$backup}
         $move="$PSScriptRoot/../tools/Move-ClcDeploymentLayout.ps1"
-        foreach ($path in $Layout.parent,$Layout.root,$Layout.inbox,$Layout.deployment) {
-            $rules=@((Get-Acl $path).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
-                Where-Object { $_.IdentityReference.Value -eq $Sid })
+        foreach ($path in $Layout.parent,$Layout.root,$Layout.inbox,$Layout.deployment,$Layout.application,
+            (Split-Path $Layout.config),$Layout.keys,$Layout.logs) {
+            $acl=Get-Acl $path
+            $acl.AreAccessRulesProtected | Should -BeTrue
+            $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value | Should -Be 'S-1-5-32-544'
+            $all=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+            foreach ($principal in 'S-1-5-18','S-1-5-32-544') {
+                $admin=$all | Where-Object { $_.IdentityReference.Value -eq $principal }
+                $admin.FileSystemRights | Should -Be FullControl
+                $admin.InheritanceFlags | Should -Be ([Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit')
+            }
+            $rules=@($all | Where-Object { $_.IdentityReference.Value -eq $Sid })
             if ($path -in $Layout.parent,$Layout.root) {
                 $rules.Count | Should -Be 1
                 $rules[0].InheritanceFlags | Should -Be None
                 $rules[0].FileSystemRights | Should -Be ([Security.AccessControl.FileSystemRights]'Traverse, ReadAttributes, Synchronize')
-            } else { $rules.Count | Should -Be 0 }
+            } elseif ($path -in $Layout.inbox,$Layout.deployment) {
+                $rules.Count | Should -Be 0
+            } else {
+                $rights=if ($path -in $Layout.keys,$Layout.logs) { 'Modify' } else { 'ReadAndExecute' }
+                $rules.Count | Should -Be 1
+                $rules[0].InheritanceFlags | Should -Be ([Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit')
+                $rules[0].FileSystemRights | Should -Be ([Security.AccessControl.FileSystemRights]"$rights, Synchronize")
+            }
         }
         # Convert only this new disposable fixture to the v3 flat baseline.
         $target=Get-Content $Layout.hostRecord -Raw | ConvertFrom-Json -AsHashtable

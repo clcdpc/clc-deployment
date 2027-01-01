@@ -15,18 +15,6 @@ $module=Import-Module "$PSScriptRoot/../src/Clc.Deployment/Clc.Deployment.psd1" 
 & $module {
     param($Options)
 
-    function Assert-MigrationPrivateDirectory {
-        param($Path,$Sid)
-        Assert-ClcStoragePath $Path -Directory
-        $acl=[IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($Path))
-        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-            if ($rule.AccessControlType -eq 'Allow' -and
-                $rule.IdentityReference.Value -in $Sid,'S-1-1-0','S-1-5-11','S-1-5-32-545','S-1-5-32-568') {
-                Stop-ClcError Clc.InsufficientAccess 'Review runtime or broad access to backup, Deployment or Inbox before migration.'
-            }
-        }
-    }
-
     function Assert-MigrationIis {
         param($Manager,$Plan,[string[]] $Allowed)
         $target=$Plan.target
@@ -104,12 +92,9 @@ $module=Import-Module "$PSScriptRoot/../src/Clc.Deployment/Clc.Deployment.psd1" 
             Stop-ClcError Clc.UnsafePath 'Supply a separate protected backup outside machine ProgramData.'
         }
         $sid=Resolve-ClcRuntimeSid $Options.ExpectedRuntimeAccount
-        Assert-MigrationPrivateDirectory $backup $sid
-        Assert-MigrationPrivateDirectory $source.deployment $sid
-        if (Test-ClcStorageEntry $source.inbox) { Assert-MigrationPrivateDirectory $source.inbox $sid }
+        Assert-ClcStoragePath $source.deployment -Directory
+        Assert-ClcStoragePath $source.inbox -Directory -AllowMissing
         Assert-ClcStoragePath $source.application -Directory
-        Set-ClcTraversal $standard.parent $sid -Shared -Preview
-        Set-ClcTraversal $source.root $sid -Preview
 
         $copy=Get-ClcTreeInventory $backup -Migration
         $lockName='application/Deployment/deployment.lock'
@@ -157,7 +142,7 @@ $module=Import-Module "$PSScriptRoot/../src/Clc.Deployment/Clc.Deployment.psd1" 
             $probe=[IO.File]::Open((Join-Path $source.deployment $recordName),'Open','ReadWrite','ReadWrite, Delete')
             $probe.Dispose()
         } catch {
-            Stop-ClcError Clc.InsufficientAccess 'Verify write access, attributes and sharing on the host record before migration.'
+            Stop-ClcError Clc.InsufficientAccess "Cannot open '$($source.deployment)\$recordName' for writing. Verify access, attributes and sharing before migration."
         }
         $manager=Open-ClcIis
         try { $null=Assert-MigrationIis $manager $plan $allowed }
@@ -178,7 +163,7 @@ $module=Import-Module "$PSScriptRoot/../src/Clc.Deployment/Clc.Deployment.psd1" 
             Sync-ClcLocalRecordVolume $pending
         }
         if (-not $Options['Rollback']) {
-            Set-ClcTraversal $standard.parent $sid -Shared
+            Set-ClcTraversal $standard.parent $sid
             Set-ClcTraversal $source.root $sid
         }
         if ($source.root -cne $destination.root) {

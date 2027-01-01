@@ -11,6 +11,12 @@ Use the toolkit pin matching the layout throughout deployment and recovery. This
 
 The workflow logs staging, optional application validation, shutdown, backup, installation, startup and readiness. It reports known errors without copying raw validator output, application configuration, or secrets into the log. The successful receipt in `Deployment\state.json` records the tag, source commit, archive digest, build run and attempt, toolkit identity, timestamp and backup attempt.
 
+## Filesystem access during deployment and recovery
+
+Administrators protect deployment records, backups and other elevated inputs and maintain [worker and sibling isolation](contracts.md#runtime-access-policy). Validate checks deployment-token creation access on Deployment and probes the lock. It does not certify ACLs or worker permissions. Deployment and recovery leave administrator-managed permissions in place. A denied lock, read, write, rename, replacement or verification still blocks the operation.
+
+For access failures, check the reported path, deployment token, attributes, open handles and free space. Preserve the attempt and its backup. Resolve the cause before choosing a retry or recovery below. For startup errors, check effective runtime permissions under the pool identity and follow [access troubleshooting](setup-guide.md#troubleshoot-access-failures).
+
 ## HTTPS checks and renewal
 
 With `CLC_HOSTNAME`, Validate and deployment preflight check the [standard binding](setup-guide.md#choose-https-settings) and the certificate currently bound to the recorded site. An unassigned or unsuitable certificate blocks both operations. HTTP may remain or be removed by the administrator. It never satisfies readiness. During startup only `https://<hostname>/health/ready` can establish readiness. The TLS name and HTTP Host stay intact while the connection uses a local address. A healthy alias cannot satisfy this check. Verify public DNS and the client route separately.

@@ -79,17 +79,17 @@ other consumer repositories requires separate scope.
 - Support Windows Server 2022 x64, stable PowerShell 7.6.6 or later within 7.x, .NET 10 in-process
   IIS hosting and a dedicated site, root application and one-worker pool. Use native ProgramData
   with one `clc\<application-id>` root per server. Keep DEV and Production on separate servers.
-  Use the ID verbatim. Protect the shared parent and grant traversal and metadata access only
-  on that directory. Use the [explicit migration procedure](docs/programdata-migration.md) for
+  Use the ID verbatim. Use the [explicit migration procedure](docs/programdata-migration.md) for
   flat roots. Preserve existing owners, permissions, inheritance, data and deployment history.
 - Keep Preview and Validate read-only. Fresh initialization provisions default ACLs, creates a
   stopped pool and disables automatic startup for the site and pool. Bind HTTPS only from explicit
   configuration and verify bound sites are stopped. Refuse unowned or partial installations during
   fresh initialization. Explicit adoption verifies the existing dedicated resources and preserves
   IIS settings, bindings, permissions and prior evidence.
-- Assume a trusted, administrator-managed host. Verify required access for the deployment token.
-  The administrator maintains runtime permissions, ownership, credentials, identity separation and
-  protection of elevated inputs. Respect inherited settings and operational tuning.
+- Trust administrators to manage filesystem security, runtime access, credentials, isolation and
+  backup and record protection. Verify required deployment operations. Keep existing ACL changes
+  additive and directory-local. Do not enforce owners, writer lists or ACL composition or simulate
+  worker access without an explicit design decision.
 - Keep preflight focused on safe deployment and clear, material configuration errors. Check readily
   available environment facts. Leave uncertain runtime behavior to application validation, startup
   and exact readiness. Establish operational need before expanding enforcement. Narrow or remove

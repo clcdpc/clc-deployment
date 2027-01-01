@@ -8,6 +8,8 @@ Use Windows Server 2022 x64, stable x64 PowerShell 7.6.6 or later within 7.x, II
 
 Use a dedicated site, root application, and one-worker pool. Give DEV and Production separate dedicated servers. Enable access for the approved elevated deployment identity, and use a separately managed runtime identity for the pool.
 
+Use a trusted, administrator-managed host. Review [filesystem permissions](contracts.md#runtime-access-policy), especially inherited write access on the shared parent. Restrict untrusted writers to protect siblings and deployment records. Existing ownership, inheritance and additional grants are supported. When initializing a new application under an existing parent, the only permission addition is missing traversal and metadata access for the selected runtime account on that parent alone.
+
 Select an [immutable toolkit revision or a verified distribution](installation.md). For GitHub, follow [application onboarding](github-setup.md#onboard-an-iis-application). Reuse the [server's shared runner](github-setup.md#5-register-deployment-runners). Administrators manage its service account and Windows permissions, target variables, IIS, certificates and ProgramData independently of GitHub policy automation.
 
 Keep other IIS content roots separate from the managed `Application` directory. The overlap check resolves drive paths, local administrative drive shares, and named local SMB shares with optional paths beneath them. It recognizes `localhost`, `127.0.0.1`, literal IP addresses assigned to active local interfaces, the Windows computer name, and the locally configured DNS host name and fully qualified name. Administrators must verify separation for content configured through custom aliases, DFS, or other remote paths.
@@ -63,7 +65,7 @@ Use **ConfigureHttps** or `Initialize-ClcDeploymentHost @hostInputs -Operation C
 | Neither binding or one missing | ConfigureHttps adds the missing standard bindings. It preserves the matching binding and any compliant certificate. |
 | Both bindings, certificate unassigned | If Preview reports **Assign**, run ConfigureHttps. Otherwise follow the manual steps below. |
 | Both bindings and compliant certificate | Complete application provisioning and run Validate. Repeating ConfigureHttps on an eligible host changes nothing. |
-| Blocked | Check ownership, stopped state, hostname, certificates, IIS bindings and HTTP.sys registrations, including centralized certificates. Preserve all files and records. Resolve conflicts or partial registrations before repeating Preview. |
+| Blocked | Check IIS resource ownership, stopped state, hostname, certificates, IIS bindings and HTTP.sys registrations, including centralized certificates. Preserve all files and records. Resolve conflicts or partial registrations before repeating Preview. |
 
 ConfigureHttps refuses unexpected bindings. After an uncertain commit, inspect the stored pair, listener, pool and site state. Once a release is installed, use Validate directly. Normal deployment permits additional bindings and does not require HTTP.
 
@@ -105,3 +107,7 @@ Pass `SiteName` and `ApplicationPoolName` when the existing names differ from th
 ## Validate and deploy
 
 Run `Test-ClcDeploymentHost @hostInputs` or dispatch **Validate** from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility). Expect `ReadyForFirstDeployment` before a first install or `ReadyForDeployment` on a healthy managed host. Resolve issues it identifies. Deploy by pushing an authorized tag and follow the [deployment guide](deployment.md) and [IIS acceptance checklist](iis-verification.md). IIS exercises the worker's application configuration, key access, logging, and dependencies at startup and during acceptance.
+
+### Troubleshoot access failures
+
+Preview and Validate are read-only. Neither certifies ACLs or exercises every later write. If Windows denies a directory creation, traversal addition or record publication, check the reported path under the actual elevated account. Preserve any partial scaffold and records. Resolve the specific failure before proceeding. Avoid resetting permissions across the tree. For worker startup failures, verify IIS credentials, logon rights, effective access including denies, and the application's configuration, keys and logs. Correct runtime access through normal administration.

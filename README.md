@@ -6,6 +6,8 @@ The runner stages the package, runs any application-supplied configuration valid
 
 Use one native ProgramData directory (`clc\<application-id>`) and a dedicated IIS site and one-worker pool per application and server. Keep DEV and Production on separate servers. The toolkit replaces only `Application`. Operational configuration, keys, logs, and other persistent data belong outside that directory. Administrators manage IIS, access, credentials, certificates, and deployment inputs.
 
+**Filesystem permissions are administrator-managed.** On trusted hosts the toolkit sets [secure defaults](docs/contracts.md#runtime-access-policy) on new directories. It preserves existing owners, inheritance and permissions, adding only missing directory-local traversal and metadata grants during setup or migration. Protect sibling applications, deployment records and backups. Validate checks deployment prerequisites. It does not certify filesystem security.
+
 **Upgrading an existing server?** Keep each flat installation on its original toolkit and consumer pins until its [coordinated storage migration](docs/programdata-migration.md). This revision uses only the lowercase nested path, including `clc\clc-api` for ID `clc-api`. Adoption does not move files or convert history.
 
 Start with [IIS application onboarding](docs/github-setup.md#onboard-an-iis-application). CLC provisions GitHub controls through [clc-github-policies](https://github.com/clcdpc/clc-github-policies). Independent provisioning is supported. Keep branch and tag protection wherever available. See [private repository compatibility](docs/github-setup.md#private-repository-compatibility) for the explicit administrator opt-in.
@@ -16,4 +18,4 @@ Set the optional [CLC_HOSTNAME](docs/setup-guide.md#choose-https-settings) in ea
 
 Use an [immutable checkout or verified toolkit distribution](docs/installation.md). Application packages use contract 4. Toolkit distributions use format 4. [Release details](docs/releasing.md)
 
-The SSRS Web pilot completed managed DEV deployments [dev.3](https://github.com/clcdpc/ssrs-web/actions/runs/48892177537) and [dev.4](https://github.com/clcdpc/ssrs-web/actions/runs/51609135729) on earlier pins. Beta.24 live host, recovery and consumer acceptance are **NOT RUN**.
+The SSRS Web pilot completed managed DEV deployments [dev.3](https://github.com/clcdpc/ssrs-web/actions/runs/48892177537) and [dev.4](https://github.com/clcdpc/ssrs-web/actions/runs/51609135729) on earlier pins. Beta.26 live host, recovery and consumer acceptance are **NOT RUN**.

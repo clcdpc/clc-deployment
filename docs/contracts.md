@@ -48,7 +48,7 @@ Validate checks local hosting prerequisites, target isolation, the configured po
 
 ## Runtime access policy
 
-Run the deployment under an enabled elevated local Administrators token. The infrastructure administrator maintains account separation, Windows ownership, permissions, inheritance, and credentials. Fresh initialization supplies these recommended ACLs.
+Run the deployment under an enabled elevated local Administrators token. The toolkit assumes a trusted, administrator-managed host. Administrators control ownership, permissions, inheritance, credentials, runtime access and application isolation. They protect deployment records, elevated inputs and backups. New directories start with protected ACLs owned by local Administrators. Fresh initialization supplies these defaults when a runtime account is specified.
 
 | Resource | Administrators and SYSTEM | Configured IIS worker |
 | --- | --- | --- |
@@ -57,7 +57,11 @@ Run the deployment under an enabled elevated local Administrators token. The inf
 | Keys and Logs | Full Control | Inheritable Modify |
 | Inbox and Deployment | Full Control | No default grant |
 
-Fresh directories start protected. On existing storage only additive traversal grants are made during commissioning or migration. Check the shared parent owner and writers before use. The toolkit accepts SYSTEM, local Administrators and the current administrator for ownership and write access. Prefer Administrators or SYSTEM across administrator and runner accounts. Other writers could replace a sibling directory. Review incompatible grants or denies separately. The checks do not calculate group membership or effective access.
+Existing permissions are administrator-managed. There is no filesystem owner or writer allowlist, ACL composition check or runtime access simulation. IIS resource ownership and the recorded application and target must still match. Read-only Preview and Validate do not change permissions. A successful Validate establishes the [functional checks](#iis-hosting-checks) at that time. It cannot certify filesystem security or guarantee future writes.
+
+Fresh Initialize can add missing Traverse and ReadAttributes for the specified account to an existing shared parent. Forward migration can also add them on the application root. These grants apply only to the directory itself. Existing entries, owners and inheritance are preserved. The toolkit counts applicable grants for the account, leaves denies in place and avoids adding rights denied directly to the account or by inherited denies that an explicit allow could override. Administrators resolve any resulting runtime access gaps. Adoption, matching Initialize, ConfigureHttps, deployment and restore do not provision traversal.
+
+Restrict untrusted writers on the shared parent. Depending on the rights granted, inherited write access can allow creation of competing application roots, alteration of sibling data or replacement of directories. Review permissions on each sibling, including access to Deployment and Inbox. The toolkit does not make this review a commissioning gate.
 
 New binaries inherit from the destination directory. Replacement preserves the existing file's Windows access list when its path is retained. Verify application runtime permissions through startup and acceptance. Diagnose staging, backup, and publication errors against the path and operation reported by Windows.
 
