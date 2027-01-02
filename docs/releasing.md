@@ -1,15 +1,15 @@
 # Toolkit and companion releases
 
-## Preparing v0.1.0-beta.27
+## Preparing v0.1.0-beta.28
 
-This is the first **toolkit-only candidate**. It keeps beta.26 administrator-managed permissions, the lowercase ProgramData layout, host v3, state v2 and the existing deployment and recovery operations. No companion beta.27 is needed. Use the full commit from the eventual protected release for the [pin-only consumer upgrade](shared-release-orchestration.md#upgrade-a-pin). Do not use a candidate or predict the merge SHA.
+This **toolkit-only candidate** changes the managed root to `clc-apps\<application-id>`. It keeps beta.26 administrator-managed permissions, host v3, state v2 and the existing deployment and recovery operations. No new companion is needed. Use the full commit from the eventual protected release for the [coordinated consumer upgrade](shared-release-orchestration.md#upgrade-a-pin). Do not use a candidate or predict the merge SHA.
 
 | Published companion | Reviewed source in clcdpc/clc-deployment | Package evidence |
 | --- | --- | --- |
 | [0.1.0-beta.25](https://github.com/clcdpc/clc-deployment/releases/tag/v0.1.0-beta.25) | `92f4c59ec5a749cfe24cc56b8f05e00ed22530b0` | [NuGet.org](https://www.nuget.org/packages/Clc.Deployment.AspNetCore/0.1.0-beta.25) |
 | [0.1.0-beta.26](https://github.com/clcdpc/clc-deployment/releases/tag/v0.1.0-beta.26) | `eaf018b06cad0a8d077de34bad6c777300befd27` | [NuGet.org](https://www.nuget.org/packages/Clc.Deployment.AspNetCore/0.1.0-beta.26) |
 
-Beta.25 introduced the nested storage layout. Beta.26 removed ongoing ACL enforcement. Both releases paired a toolkit and a package. Keep flat installations on their original pins through [coordinated migration](programdata-migration.md). Keep the [API identity transition](programdata-migration.md#clc-api) separate. Real-host and consumer acceptance for this candidate are **NOT RUN**.
+Beta.25 introduced the nested storage layout. Beta.26 removed ongoing ACL enforcement. Both releases paired a toolkit and a package. [Beta.27](https://github.com/clcdpc/clc-deployment/releases/tag/v0.1.0-beta.27) decoupled the releases and retained the previous `clc` layout. Keep flat and previous nested installations on compatible pins through [coordinated migration](programdata-migration.md). Keep the [API identity transition](programdata-migration.md#clc-api) separate. Real-host and consumer acceptance for this candidate are **NOT RUN**.
 
 ## Choose the component
 
@@ -25,7 +25,7 @@ The [release plan](../tools/release-plan.json) approves one component and one ex
 
 | Plan | Protected tag | GitHub assets in addition to `release-manifest.json` |
 | --- | --- | --- |
-| `{"component":"toolkit","version":"0.1.0-beta.27"}` | `v0.1.0-beta.27` | `Clc.Deployment-0.1.0-beta.27.zip` |
+| `{"component":"toolkit","version":"0.1.0-beta.28"}` | `v0.1.0-beta.28` | `Clc.Deployment-0.1.0-beta.28.zip` |
 | `{"component":"companion","version":"1.2.3"}` (example) | `v-companion-1.2.3` | `Clc.Deployment.AspNetCore.1.2.3.nupkg` |
 
 Use three numeric components within System.Version bounds, optionally with dot-separated SemVer prerelease identifiers. No leading zeroes on numeric components, build metadata or floating versions. Leave `VERSION` and the source module manifest at the untagged development fallback. The ZIP builder stamps only the output module. A Git checkout records its source module version and exact commit. The .NET development default is `0.0.0-local`. Only the companion route packs a publishable package from the approved version and tag commit.

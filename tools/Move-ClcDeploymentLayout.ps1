@@ -75,8 +75,7 @@ $module=Import-Module "$PSScriptRoot/../src/Clc.Deployment/Clc.Deployment.psd1" 
 
         $flat=Get-ClcHostLayout $Options.ApplicationId -Flat
         $standard=Get-ClcHostLayout $Options.ApplicationId
-        Assert-ClcNamespaceDirectory $standard.parent
-        if (Test-ClcStorageEntry $standard.parent) { Assert-ClcNamespaceDirectory $standard.root }
+        Assert-ClcStandardNamespace $standard
         Assert-ClcNamespaceDirectory $flat.root
         $hasFlat=Test-ClcStorageEntry $flat.root
         if ($hasFlat -eq (Test-ClcStorageEntry $standard.root)) {

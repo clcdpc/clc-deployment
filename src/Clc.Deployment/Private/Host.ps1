@@ -1,4 +1,5 @@
 
+$script:ClcStorageParent = 'clc-apps'
 $script:ClcHostDirectories = @('Application','Config','Keys','Logs','Inbox','Deployment')
 
 $script:ClcTraversal = [Security.AccessControl.FileSystemRights]'Traverse, ReadAttributes'
@@ -7,8 +8,11 @@ function Get-ClcHostLayout {
     param([string] $ApplicationId,[switch] $Flat)
     Assert-ClcId $ApplicationId
     $programData=Get-ClcProgramDataRoot
-    $parent=[IO.Path]::Combine($programData,'clc')
+    $parent=[IO.Path]::Combine($programData,$script:ClcStorageParent)
     $legacy=[IO.Path]::Combine($programData,'clc-'+$ApplicationId)
+    if ($Flat -and $legacy -ieq $parent) {
+        Stop-ClcError Clc.ExistingResources 'The flat apps root is the shared parent. Plan a separate cutover instead of moving it into itself.'
+    }
     $root=if ($Flat) { $legacy } else { [IO.Path]::Combine($parent,$ApplicationId) }
     Assert-ClcPathSpelling $root
     $deployment=[IO.Path]::Combine($root,'Deployment')
@@ -27,15 +31,36 @@ function Assert-ClcNamespaceDirectory {
     }
 }
 
+function Assert-ClcStandardNamespace {
+    param($Layout)
+    Assert-ClcNamespaceDirectory $Layout.parent
+    if (-not (Test-ClcStorageEntry $Layout.parent)) { return }
+
+    # A flat installation of ID apps owns the parent itself. A nested ID
+    # deployment keeps its records one level deeper, under deployment\Deployment.
+    $records=[IO.Path]::Combine($Layout.parent,'Deployment')
+    if (Test-ClcStorageEntry $records) {
+        Assert-ClcStoragePath $records -Directory
+        # A partly provisioned flat scaffold can predate both records.
+        if ([IO.Path]::GetFileName([Clc.Deployment.NativeStorage]::PhysicalPath($records)) -ceq 'Deployment' -and
+            (Test-ClcStorageEntry ([IO.Path]::Combine($Layout.parent,'Application')))) {
+            Stop-ClcError Clc.ExistingResources 'Possible flat apps scaffold at the shared parent. Preserve it and plan a separate cutover.'
+        }
+        foreach ($name in 'host.json','state.json','deployment.lock') {
+            if (Test-ClcStorageEntry ([IO.Path]::Combine($records,$name))) {
+                Stop-ClcError Clc.ExistingResources 'Possible flat apps installation at the shared parent. Preserve the records and plan a separate cutover.'
+            }
+        }
+    }
+    Assert-ClcNamespaceDirectory $Layout.root
+}
+
 function Assert-ClcStandardLayout {
     param($Layout)
-    if (Test-ClcStorageEntry $Layout.legacy) {
+    if ($Layout.legacy -ine $Layout.parent -and (Test-ClcStorageEntry $Layout.legacy)) {
         Stop-ClcError Clc.ExistingResources 'Flat storage exists for this ID. Keep the matching old toolkit pin or complete the explicit ProgramData migration. Never initialize over it.'
     }
-    Assert-ClcNamespaceDirectory $Layout.parent
-    if (Test-ClcStorageEntry $Layout.parent) {
-        Assert-ClcNamespaceDirectory $Layout.root
-    }
+    Assert-ClcStandardNamespace $Layout
 }
 
 function Set-ClcTraversal {
@@ -148,6 +173,9 @@ function Assert-ClcPersistentIsolation {
             $shared=Get-ClcIisPhysicalRoot $Layout.parent
             if ((Test-ClcPathAncestry $shared $path) -and -not (Test-ClcPathAncestry (Get-ClcIisPhysicalRoot $Layout.root) $path)) {
                 Stop-ClcError Clc.UnsafePath 'Persistent storage must not redirect into another application namespace.'
+            }
+            if (Test-ClcPathAncestry ([IO.Path]::Combine([IO.Path]::GetDirectoryName($shared),'clc')) $path) {
+                Stop-ClcError Clc.UnsafePath 'Persistent storage must not redirect into the previous CLC parent.'
             }
             if (-not $visited.Add($path)) { continue }
         }

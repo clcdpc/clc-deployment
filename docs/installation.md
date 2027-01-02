@@ -11,10 +11,10 @@ $toolkit = ./tools/Expand-ToolkitDistribution.ps1 -ArchivePath $downloadedToolki
 Import-Module $toolkit.moduleManifestPath
 ```
 
-Use the verifier from the same reviewed release for older distributions. Starting with the beta.27 candidate the format-4 inventory also requires `Clc.Deployment/compatibility.json`. Compare the extracted policy with the toolkit release manifest. It lists existing supported packages. Selecting a new ZIP does not install a NuGet dependency or change an application lock.
+Use the verifier from the same reviewed release for older distributions. Starting with beta.27, the format-4 inventory also requires `Clc.Deployment/compatibility.json`. Compare the extracted policy with the toolkit release manifest. It lists existing supported packages. Selecting a new ZIP does not install a NuGet dependency or change an application lock.
 
 The extractor verifies the format-4 archive and module inventory and creates a new extraction directory. ProgramData is reserved for the initialized application and its deployment state. Upgrade by selecting another reviewed version in workflow configuration. Prepare Windows, IIS and the Hosting Bundle separately as described in the [setup guide](setup-guide.md).
 
-Keep the existing pin for a flat host until [storage cutover](programdata-migration.md). Run the one-time migration utility from the reviewed checkout. The distribution includes the six lifecycle commands.
+Keep the existing pin for flat or previous nested hosts until [storage cutover](programdata-migration.md). The beta.28 candidate requires `clc-apps` and a compatible application-side resolver. Run the checkout migration utility only for supported flat sources. The distribution includes the six lifecycle commands.
 
 Use a fresh PowerShell process when switching toolkits. PowerShell retains loaded helper types for the lifetime of its process. Use the [adoption procedure](setup-guide.md#adopt-an-existing-host) to set up records for an existing host after preserving obsolete deployment evidence. Qualify unpublished changes on the disposable IIS runner. [Testing](testing.md)

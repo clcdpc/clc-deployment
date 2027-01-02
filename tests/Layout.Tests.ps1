@@ -13,7 +13,7 @@ BeforeAll {
                 [Security.Principal.SecurityIdentifier]::new($grant[0]),$grant[1],$grant[2],$grant[3],'Allow'))
         }
         Set-Acl $Data $acl
-        $parent=[IO.Directory]::CreateDirectory("$Data\clc")
+        $parent=[IO.Directory]::CreateDirectory("$Data\clc-apps")
         if (Invoke-TestPrivate Test-ClcAdministratorToken) {
             $owner=Get-Acl $parent.FullName
             $owner.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
@@ -55,14 +55,15 @@ Describe 'Machine storage on NTFS' {
     }
 
     It 'keeps the canonical ID and distinguishes a flat root even without records' {
-        $layout.root | Should -BeExactly "$data\clc\clc-api"
-        $layout.config | Should -BeExactly "$data\clc\clc-api\Config\application.json"
+        $layout.root | Should -BeExactly "$data\clc-apps\clc-api"
+        $layout.config | Should -BeExactly "$data\clc-apps\clc-api\Config\application.json"
         $flat.root | Should -BeExactly "$data\clc-clc-api"
         $null=[IO.Directory]::CreateDirectory("$data\clc-other")
-        $null=[IO.Directory]::CreateDirectory("$data\clc\other")
+        $null=[IO.Directory]::CreateDirectory("$data\clc-apps\other")
         Invoke-TestPrivate Assert-ClcStandardLayout @($layout)
-        Invoke-TestPrivate Assert-ClcProtectedPath @("$data\clc\clc-api\Inbox\publish.zip")
-        foreach ($path in "$data\clc\publish.zip","$data\clc-clc-api\publish.zip") {
+        Invoke-TestPrivate Assert-ClcProtectedPath @("$data\clc-apps\clc-api\Inbox\publish.zip")
+        foreach ($path in "$data\clc\clc-api\publish.zip","$data\CLC-APPS\clc-api\publish.zip",
+            "$data\clc-apps\Bad\publish.zip","$data\clc-apps\publish.zip","$data\clc-clc-api\publish.zip") {
             { Invoke-TestPrivate Assert-ClcProtectedPath @($path) } | Should -Throw -ErrorId 'Clc.UnsafePath*'
         }
         $null=[IO.Directory]::CreateDirectory($flat.root)
@@ -74,10 +75,62 @@ Describe 'Machine storage on NTFS' {
         $layout.root | Should -Not -Exist
     }
 
+    It 'resolves literal ID <_> under the dedicated parent without provisioning' -ForEach @(
+        'carousels','kanbanize-jitbit-connector','link-shortener','sms-renewal','overdrive-weeder','clc-api','patron-registration','apps'
+    ) {
+        $tree=Invoke-TestPrivate Get-ClcHostLayout @($_)
+        $tree.root | Should -BeExactly "$data\clc-apps\$_"
+        Invoke-TestPrivate Assert-ClcStandardLayout @($tree)
+        $tree.parent | Should -Not -Exist
+    }
+
+    It 'allows apps and deployment as nested IDs but never moves the parent into or out of itself' {
+        foreach ($id in 'deployment','apps') {
+            $tree=Invoke-TestPrivate Get-ClcHostLayout @($id)
+            $null=[IO.Directory]::CreateDirectory($tree.deployment)
+            Write-TestJson $tree.hostRecord @{applicationId=$id}
+            Invoke-TestPrivate Assert-ClcStandardLayout @($tree)
+        }
+        Mock Assert-ClcPlatform -ModuleName Clc.Deployment {}
+        $inputs=@{ApplicationId='apps';TargetId='apps-dev';ExpectedRuntimeAccount='test';BackupRoot="$workspace\backup"}
+        $before=Get-TestTreeHashes $layout.parent
+        foreach ($reverse in $false,$true) {
+            { & $move @inputs -Operation Preview -Rollback:$reverse } | Should -Throw -ErrorId 'Clc.ExistingResources*'
+            { & $move @inputs -Operation Apply -Rollback:$reverse -MaintenanceConfirmed } | Should -Throw -ErrorId 'Clc.ExistingResources*'
+        }
+        (Get-TestTreeHashes $layout.parent) | Should -BeExactly $before
+    }
+
+    It 'rejects an incomplete flat apps scaffold even before the first host record' {
+        $null=[IO.Directory]::CreateDirectory("$data\clc-apps\Application")
+        $null=[IO.Directory]::CreateDirectory("$data\clc-apps\Deployment")
+        { Invoke-TestPrivate Assert-ClcStandardLayout @($layout) } | Should -Throw -ErrorId 'Clc.ExistingResources*'
+        $layout.root | Should -Not -Exist
+    }
+
+    It 'rejects flat apps evidence <_> before setup, packaging or migrating another ID' -ForEach @('host.json','state.json','deployment.lock') {
+        $records=[IO.Directory]::CreateDirectory("$data\clc-apps\Deployment")
+        [IO.File]::WriteAllText("$records\$_",'preserve')
+        $before=Get-TestTreeHashes $layout.parent
+        $security=Get-TestSecurity $layout.parent
+        Mock Assert-ClcPlatform -ModuleName Clc.Deployment {}
+        foreach ($id in 'apps','clc-api') {
+            $inputs=@{ApplicationId=$id;TargetId="$id-dev"}
+            (Initialize-ClcDeploymentHost @inputs -Operation Preview).status | Should -Be Blocked
+            { Initialize-ClcDeploymentHost @inputs -Operation Initialize } | Should -Throw -ErrorId 'Clc.ExistingResources*'
+            { Invoke-TestPrivate Assert-ClcProtectedPath @("$data\clc-apps\$id\out.zip") } | Should -Throw -ErrorId 'Clc.ExistingResources*'
+            "$data\clc-apps\$id" | Should -Not -Exist
+        }
+        $inputs=@{ApplicationId='clc-api';TargetId='clc-api-dev';ExpectedRuntimeAccount='test';BackupRoot="$workspace\backup"}
+        { & $move @inputs -Operation Apply -MaintenanceConfirmed } | Should -Throw -ErrorId 'Clc.ExistingResources*' -ExpectedMessage '*flat*apps*'
+        (Get-TestTreeHashes $layout.parent) | Should -BeExactly $before
+        (Get-TestSecurity $layout.parent) | Should -BeExactly $security
+    }
+
     It 'rejects persistent redirects to a sibling without traversing it' {
         $null=[IO.Directory]::CreateDirectory($layout.application)
         $null=[IO.Directory]::CreateDirectory($layout.deployment)
-        $sibling=[IO.Directory]::CreateDirectory("$data\clc\example\Keys")
+        $sibling=[IO.Directory]::CreateDirectory("$data\clc-apps\example\Keys")
         $null=New-Item -ItemType Junction -Path $layout.keys -Target $sibling.FullName
         try { { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } | Should -Throw -ErrorId 'Clc.UnsafePath*' }
         finally { [IO.Directory]::Delete($layout.keys) }
@@ -87,12 +140,12 @@ Describe 'Machine storage on NTFS' {
         $null=New-Item -ItemType Junction -Path $layout.parent -Target $TestDrive
         try { { Invoke-TestPrivate Assert-ClcStandardLayout @($layout) } | Should -Throw -ErrorId 'Clc.UnsafePath*' }
         finally { [IO.Directory]::Delete($layout.parent) }
-        $null=[IO.Directory]::CreateDirectory("$data\CLC")
+        $null=[IO.Directory]::CreateDirectory("$data\CLC-APPS")
         { Invoke-TestPrivate Assert-ClcStandardLayout @($layout) } | Should -Throw -ErrorId 'Clc.UnsafePath*'
     }
 
     It 'adds only noninheriting metadata and traversal rights and retains unrelated grants, owner, deny and inheritance' {
-        $sibling=[IO.Directory]::CreateDirectory("$data\clc\other").FullName
+        $sibling=[IO.Directory]::CreateDirectory("$data\clc-apps\other").FullName
         Add-TestAccess $layout.parent $sid Delete Deny
         Add-TestAccess $layout.parent $sid Traverse
         $before=Get-TestSecurity $layout.parent
@@ -145,6 +198,17 @@ Describe 'Machine storage on NTFS' {
 
     It 'commissions clc-api beside the original api and migrates an undeployed flat target with three unrelated children' {
         New-TestSharedParent $data
+        # Establish inherited and explicit rules before capturing any child baseline.
+        $unrelated=[IO.Directory]::CreateDirectory("$data\CLC\clc-api\Config")
+        [IO.File]::WriteAllText("$unrelated\application.json",'unrelated')
+        $null=[IO.Directory]::CreateDirectory("$data\CLC\carousels")
+        Add-TestAccess "$data\CLC" $sid Read
+        Add-TestAccess "$data\CLC" $sid Delete Deny
+        $originalFiles=Get-TestTreeHashes "$data\CLC"
+        $originalSecurity=@{}
+        foreach ($item in @(Get-Item "$data\CLC") + @(Get-ChildItem "$data\CLC" -Recurse)) {
+            $originalSecurity[$item.FullName]=(Get-Acl $item.FullName).Sddl
+        }
         $parent=Get-Acl $layout.parent
         $parent.AreAccessRulesProtected | Should -BeFalse
         $inherited=$parent.GetAccessRules($false,$true,[Security.Principal.SecurityIdentifier])
@@ -232,6 +296,8 @@ Describe 'Machine storage on NTFS' {
         (& $move @migration -Operation Apply -MaintenanceConfirmed).status | Should -Be Migrated
         (Get-TestSecurity $new.root) | Should -BeExactly $migrated
         (Get-TestSecurity $layout.parent) | Should -BeExactly $provisioned
+        (Get-TestTreeHashes "$data\CLC") | Should -BeExactly $originalFiles
+        foreach ($path in $originalSecurity.Keys) { (Get-Acl $path).Sddl | Should -BeExactly $originalSecurity[$path] }
         $records.Remove($old.root)
         foreach ($path in $records.Keys) { (Get-TestTreeHashes $path) | Should -BeExactly $records[$path] }
         foreach ($path in $saved.Keys) { (Get-Acl $path).Sddl | Should -BeExactly $saved[$path] }
@@ -252,7 +318,7 @@ Describe 'Explicit migration with real NTFS and simulated IIS' {
         $layout=Invoke-TestPrivate Get-ClcHostLayout @('probe')
         $flat=Get-FlatLayout probe
         New-TestSharedParent $data
-        $sibling="$data\clc\one"
+        $sibling="$data\clc-apps\one"
         $other=(Get-Acl $sibling).Sddl
         $backup=Join-Path (Split-Path $data) 'backup'
         $inputs=@{ApplicationId='probe';TargetId='probe-dev';ExpectedRuntimeAccount='test';BackupRoot=$backup}
@@ -262,7 +328,7 @@ Describe 'Explicit migration with real NTFS and simulated IIS' {
         $attempt=[guid]::NewGuid().ToString()
         $release=@{tag='v1.0.0-dev.1';repository='synthetic/probe';sourceCommit='a'*40;archiveSha256='b'*64}
         foreach ($name in 'Application\app.dll','Config\application.json','Keys\web\key.xml','Logs\Worker\worker.log',
-            'Inbox\pending.zip','Extra\key.xml',"Deployment\attempt-$attempt\backup\data") {
+            'Inbox\pending.zip','Worker\worker.dll','Extra\key.xml',"Deployment\attempt-$attempt\backup\data") {
             $path=Join-Path $flat.root $name
             $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
             [IO.File]::WriteAllText($path,$name)

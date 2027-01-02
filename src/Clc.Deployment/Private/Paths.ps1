@@ -220,10 +220,12 @@ function Assert-ClcProtectedPath {
         }
     }
     $root=Get-ClcProgramDataRoot
-    if ((Test-ClcPathAncestry $root $Path) -and
-        $Path.Substring($root.Length).TrimStart('\') -cnotmatch '^clc\\[a-z0-9][a-z0-9-]{0,63}\\') {
+    if (-not (Test-ClcPathAncestry $root $Path)) { return }
+    $parts=$Path.Substring($root.Length).TrimStart('\').Split('\',3)
+    if ($parts.Count -ne 3 -or $parts[0] -cne $script:ClcStorageParent -or $parts[1] -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}$') {
         Stop-ClcError Clc.UnsafePath 'Use an assigned CLC application namespace for package output in ProgramData.'
     }
+    Assert-ClcStandardNamespace (Get-ClcHostLayout $parts[1])
 }
 
 function Open-ClcReadFile {

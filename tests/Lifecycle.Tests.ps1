@@ -169,8 +169,13 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
     }
 
     It 'installs without validation, backs up the actual edited application on upgrade and preserves persistent data' {
+        $old=[IO.Directory]::CreateDirectory((Join-Path $layout.programData 'CLC/probe/Config'))
+        [IO.File]::WriteAllText("$old\application.json",'unrelated')
+        $prior=Get-TestTreeHashes $old.Parent.FullName
+        $security=(Get-Acl $old.FullName).Sddl
         $first=New-LifecycleRelease 1
         (Invoke-ClcIisDeployment @first).status | Should -Be 'Deployed'
+        (Test-ClcDeploymentHost @hostInput).status | Should -Be ReadyForDeployment
         Should -Invoke Invoke-ClcApplicationValidation -ModuleName Clc.Deployment -Times 0 -Exactly
         $dll=Join-Path $layout.application 'Probe.dll'
         [IO.File]::WriteAllText($dll,'administrator edit')
@@ -182,6 +187,8 @@ Describe 'Deployment lifecycle with real NTFS and a dedicated simulated IIS targ
         [IO.File]::ReadAllText($layout.config) | Should -BeExactly '{"allowed":true}'
         [IO.File]::ReadAllText((Join-Path $layout.keys 'key.xml')) | Should -BeExactly 'key evidence'
         [IO.File]::ReadAllText((Join-Path $layout.logs 'app.log')) | Should -BeExactly 'application evidence'
+        (Get-TestTreeHashes $old.Parent.FullName) | Should -BeExactly $prior
+        (Get-Acl $old.FullName).Sddl | Should -BeExactly $security
         $state=Get-LifecycleState
         $state.current.release.archiveSha256 | Should -BeExactly $upgrade.ExpectedSha256
         $state.current.workflow.runId | Should -Be 1

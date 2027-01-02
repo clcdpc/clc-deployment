@@ -63,13 +63,21 @@ Describe 'Deployment filesystem boundaries' {
 
 Describe 'Persistent storage isolation on NTFS' {
     BeforeEach {
-        $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'clc/namespace')).FullName
+        $root=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'clc-apps/namespace')).FullName
         $layout=@{root=$root;parent=(Split-Path $root);application=(Join-Path $root 'Application');deployment=(Join-Path $root 'Deployment')}
         $keys=Join-Path $root 'Keys'
         $separate=Join-Path $TestDrive 'data'
         foreach ($path in @($layout.application,$layout.deployment,$keys,$separate)) {
             $null=[IO.Directory]::CreateDirectory($path)
         }
+    }
+
+    It 'rejects redirects back into unrelated CLC storage' {
+        $old=[IO.Directory]::CreateDirectory((Join-Path $TestDrive 'CLC/namespace'))
+        $link=Join-Path $keys 'store'
+        $null=New-Item -ItemType Junction -Path $link -Target $old.FullName
+        try { { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } | Should -Throw -ErrorId 'Clc.UnsafePath*' }
+        finally { [IO.Directory]::Delete($link) }
     }
 
     It 'permits ordinary directories and top-level or nested redirects to separate storage' {
