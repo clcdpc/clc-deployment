@@ -5,7 +5,7 @@
 Use the conventional build for a single framework-dependent .NET 10 web application on win-x64 with in-process IIS hosting. The [example project](examples/Example.csproj) can target `net10.0` or `net10.0-windows`. Include referenced projects as usual. Choose the custom path if you need specialized SQL, browser or accessibility qualification, a different pinned SDK, or a custom publish layout.
 
 1. Select a reviewed [toolkit release](releasing.md) and record its full source commit. Use that commit for **every** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` example pin. If using the [companion](aspnetcore-integration.md), choose an exact version listed by the pinned toolkit. The synthetic SHA in the [configuration](examples/shared-release.json) selects only the toolkit. Never add a package allowlist to consumer configuration.
-2. Choose an application ID, independently of the repository name. ID `carousels` gives native `ProgramData\clc\carousels`, `carousels-dev` and `carousels-production`. Keep CLC API on its current `api` identity and pin until the [separate identity cutover](programdata-migration.md#clc-api).
+2. Choose an application ID, independently of the repository name. ID `carousels` gives native `ProgramData\clc-apps\carousels`, `carousels-dev` and `carousels-production`. CLC API uses `clc-api`. Preserve the [historical `api` installation](programdata-migration.md#clc-api) separately.
 3. Install these files, substituting the repository, ID, project paths, DEV runtime and pin. Record your application checks and prerequisites alongside them.
 
 | Consumer path | Conventional source |
@@ -21,7 +21,7 @@ For a custom producer use the [prequalified configuration](examples/shared-prequ
 
 ## Create and maintain the locks
 
-Use the exact SDK from [sdk.lock.json](../tools/sdk.lock.json) (10.0.405 for the beta.27 candidate). If the consumer's `global.json` cannot resolve that version, align the pins or use a prequalified producer. Run from the consumer root with the selected SDK. Include each configured test project in `$projects`, or just the application when there are none.
+Use the exact SDK from [sdk.lock.json](../tools/sdk.lock.json) (10.0.405 for the beta.28 candidate). If the consumer's `global.json` cannot resolve that version, align the pins or use a prequalified producer. Run from the consumer root with the selected SDK. Include each configured test project in `$projects`, or just the application when there are none.
 
 ```powershell
 $projects = 'src/Example/Example.csproj', 'tests/Example.Tests/Example.Tests.csproj'
@@ -114,15 +114,15 @@ The GitHub.com commissioning caller has only contents read permission. The hoste
 
 ## Upgrade a pin
 
-Check the layout before changing pins. A flat installation requires a [coordinated move](programdata-migration.md) before the first nested deployment. Freeze old dispatches and release retries during cutover. The workflow inputs and release formats stay the same.
+Check the layout before changing pins. A flat installation requires a [coordinated move](programdata-migration.md). A previous nested installation needs its own plan. Do not switch the toolkit alone across layouts. Freeze old dispatches and release retries during cutover. The workflow inputs and release formats stay the same.
 
-**Beta.25 to toolkit beta.27.** Wait for the immutable toolkit release. In one consumer PR replace the old toolkit commit `92f4c59ec5a749cfe24cc56b8f05e00ed22530b0` with the actual full commit from that release in all of these locations.
+**Toolkit beta.27 to beta.28.** Wait for the immutable toolkit release and a published Clc.Configuration resolving `clc-apps`. In one consumer PR replace the old toolkit commit `ca6497abc793202513bf2df95e7b8b0b331ebaa1` with the actual full commit from that release in all of these locations.
 
 - `.clc/release.json` → `orchestration.sharedRevision`
 - Applicable `application-build.yml`, `application-release.yml`, `application-initialize.yml` and `application-verify.yml` references
 - Each custom toolkit checkout, including a prequalified producer
 
-Keep application source, the direct `[0.1.0-beta.25]` reference, any central package setting and all application, library, test and separate release locks unchanged. The same procedure works for `[0.1.0-beta.26]`. Run locked restores and [verify the consumer](#verify-a-consumer). Inspect the diff for lock changes before approval. Use the verified toolkit ZIP or matching checkout for manual work.
+Keep the direct companion reference `[0.1.0-beta.25]` or `[0.1.0-beta.26]`. Toolkit pins alone require no dependency edits. For the storage change, upgrade Configuration across all processes, review paths and overrides, and [regenerate affected application, library, test and release locks](#create-and-maintain-the-locks). Verify configuration, keys, Worker storage and log collectors before startup. Run locked restores and [verify the consumer](#verify-a-consumer). Inspect the diff for lock changes before approval. Use the verified toolkit ZIP or matching checkout for manual work.
 
 **Deliberate companion upgrade.** Check support in the pinned toolkit, change the exact reference or central version, review startup and validation changes and [regenerate only affected locks](#create-and-maintain-the-locks). Old paired toolkit pins still require their own package. If verification reports an undeclared package, choose a supporting toolkit or a declared package. For source, hash or DLL differences, preserve evidence, compare the release and NuGet downloads, then repeat the locked restore with an isolated cache. Never edit the policy in the application or accept a new hash to silence verification.
 

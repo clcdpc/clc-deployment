@@ -15,7 +15,7 @@ Use canonical lowercase IDs of at most 64 characters. The `RuntimeEnvironment` i
 
 ## Storage identity
 
-The trusted machine ProfileList value selects CommonApplicationData. The only standard namespace is `<CommonApplicationData>\clc\<application-id>`. Use the validated ID unchanged, including any `clc-` prefix. Windows reserved device names cannot serve as directory components. Application overrides, environment variables and release metadata cannot choose an elevated root. If writing a new package under ProgramData, supply an explicit path inside a standard application namespace. Prefer a separate build workspace.
+The trusted machine ProfileList value selects CommonApplicationData. The only standard namespace is `<CommonApplicationData>\clc-apps\<application-id>`. Use the validated ID unchanged, including any `clc-` prefix. Windows reserved device names cannot serve as directory components. Application overrides, environment variables and release metadata cannot choose an elevated root. If writing a new package under ProgramData, supply an explicit path inside a standard application namespace. Prefer a separate build workspace.
 
 | Relative path | Responsibility |
 | --- | --- |
@@ -26,7 +26,7 @@ The trusted machine ProfileList value selects CommonApplicationData. The only st
 | `Inbox\` | Operator transfer storage |
 | `Keys\`, `Logs\` and application-owned data | Persistent resources, including independent `Logs\Worker\` |
 
-An existing `clc-<application-id>` entry blocks standard operations for that ID. Keep the previous pin or use the [checkout migration utility](programdata-migration.md). No fallback, dual writes or automatic adoption. Host v3 records the absolute Application path. State and historical receipts are layout independent.
+An existing `clc-<application-id>` entry blocks standard host operations for that ID, except where the name itself denotes the shared parent. A new `apps` application can use `clc-apps\apps`. A flat `apps` installation would occupy `clc-apps` itself. Direct deployment evidence there blocks use as a shared parent, including package output. The flat migration command cannot move that ID in either direction. Keep the previous pin or use the [checkout migration utility](programdata-migration.md). Never repurpose the previous `clc` parent, even when an ID matches. No fallback, dual writes or automatic adoption. Host v3 records the absolute Application path. State and historical receipts are layout independent.
 
 ## Host initialization
 

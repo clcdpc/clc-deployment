@@ -83,9 +83,10 @@ other consumer repositories requires separate scope.
 
 - Support Windows Server 2022 x64, stable PowerShell 7.6.6 or later within 7.x, .NET 10 in-process
   IIS hosting and a dedicated site, root application and one-worker pool. Use native ProgramData
-  with one `clc\<application-id>` root per server. Keep DEV and Production on separate servers.
+  with one `clc-apps\<application-id>` root per server. Keep DEV and Production on separate servers.
   Use the ID verbatim. Use the [explicit migration procedure](docs/programdata-migration.md) for
-  flat roots. Preserve existing owners, permissions, inheritance, data and deployment history.
+  eligible flat roots. Never adopt the previous `clc` parent or migrate flat `apps` in place.
+  Preserve existing owners, permissions, inheritance, data and deployment history.
 - Keep Preview and Validate read-only. Fresh initialization provisions default ACLs, creates a
   stopped pool and disables automatic startup for the site and pool. Bind HTTPS only from explicit
   configuration and verify bound sites are stopped. Refuse unowned or partial installations during

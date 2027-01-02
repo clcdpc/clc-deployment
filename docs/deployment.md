@@ -2,9 +2,9 @@
 
 ## Routine deployment
 
-For a [toolkit-only upgrade](shared-release-orchestration.md#upgrade-a-pin) keep a supported companion and its dependency locks. A retry uses the exact original publication. Changing tooling does not requalify or rewrite an older release.
+For a [toolkit-only upgrade](shared-release-orchestration.md#upgrade-a-pin) retain a supported companion. Regenerate locks when a coordinated Configuration upgrade changes the dependency graph. A retry uses the exact original publication. Changing tooling does not requalify or rewrite an older release.
 
-Use the toolkit pin matching the layout throughout deployment and recovery. This revision reads only `<CommonApplicationData>\clc\<application-id>`. For an interrupted storage move, keep writers stopped and follow the [migration procedure](programdata-migration.md) before using normal recovery. A release built for flat storage can fail or write to the old path even after its files have been restored. Confirm path compatibility before activating any prior release.
+Use the toolkit pin matching the layout throughout deployment and recovery. This revision reads only `<CommonApplicationData>\clc-apps\<application-id>`. For an interrupted storage move, keep writers stopped and follow the [migration procedure](programdata-migration.md) before using normal recovery. A release built for flat storage or the previous `clc` parent can fail or write to the old path even after its files have been restored. Confirm path compatibility before activating any prior release.
 
 1. For a new target, [commission the host](setup-guide.md) and provision application configuration and dependencies. Keep existing managed records for upgrades.
 2. Run `Test-ClcDeploymentHost` or the consumer's **Validate** workflow from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility). Resolve its findings.

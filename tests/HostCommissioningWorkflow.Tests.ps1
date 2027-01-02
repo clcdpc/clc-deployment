@@ -90,7 +90,7 @@ Describe 'Commissioning workflow output' {
                 'NativeFailure' { throw [ComponentModel.Win32Exception]::new(5,($nativeSentinel+$passwordSentinel+$configSentinel)) }
             }
             $preview=$Operation -ceq 'Preview'
-            $resources=@('C:\ProgramData\clc\example','C:\ProgramData\clc\example\Application','C:\ProgramData\clc\example\Config')
+            $resources=@('C:\ProgramData\clc-apps\example','C:\ProgramData\clc-apps\example\Application','C:\ProgramData\clc-apps\example\Config')
             $result.status=if ($preview) { 'Preview' } else { 'InitializedNeedsConfiguration' }
             $result.planned=if ($preview) { $resources } else { @() }
             $result.created=if ($preview) { @() } else { $resources }
@@ -138,7 +138,7 @@ Describe 'Commissioning workflow output' {
         $result.failure | Should -BeNullOrEmpty
         foreach ($expected in @(
             'Planned commissioning','Application** example','Target** example-dev','Reports Site','Reports.Pool','Planned resources',
-            'clc&#92;example&#92;Config','example&#92;reports','Shared parent and namespace root | Traverse, ReadAttributes','Config | ReadAndExecute','Runtime environment | Staging',
+            'clc-apps&#92;example&#92;Config','example&#92;reports','Shared parent and namespace root | Traverse, ReadAttributes','Config | ReadAndExecute','Runtime environment | Staging',
             'Anonymous authentication | Enabled using the pool identity','Pool identity | ApplicationPoolIdentity','External configuration provisioning | Deferred',
             'ANCM shutdown (seconds) | 60','ANCM shutdown locked | True',
             'Pool shutdown (seconds) | 90','Pool idle timeout (seconds) | 0','Pool start mode | AlwaysRunning',
