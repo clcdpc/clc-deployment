@@ -1,6 +1,6 @@
 # Integrate an ASP.NET Core application
 
-Use a .NET 10 Web SDK project with a direct, exact package reference supported by your [pinned toolkit](shared-release-orchestration.md#upgrade-a-pin). The beta.27 toolkit candidate accepts published `[0.1.0-beta.25]` and `[0.1.0-beta.26]`. Its workflow SHA can differ from the package source commit. With central package management put the bracketed version in `PackageVersion` and keep the direct `PackageReference` in the web project. [Caller files and locks](shared-release-orchestration.md)
+Use a .NET 10 Web SDK project with a direct, exact package reference supported by your [pinned toolkit](shared-release-orchestration.md#upgrade-a-pin). The beta.28 toolkit candidate accepts published `[0.1.0-beta.25]` and `[0.1.0-beta.26]`. Its workflow SHA can differ from the package source commit. With central package management put the bracketed version in `PackageVersion` and keep the direct `PackageReference` in the web project. [Caller files and locks](shared-release-orchestration.md)
 
 ## Minimal integration
 
