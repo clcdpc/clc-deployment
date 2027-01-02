@@ -153,7 +153,7 @@ BeforeAll {
             $manager.CommitChanges()
         } finally { $manager.Dispose() }
         $root=[IO.Path]::GetFullPath($Layout.root)
-        if ([IO.Path]::GetDirectoryName($root) -ine (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'clc') -or
+        if ([IO.Path]::GetDirectoryName($root) -ine (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'clc-apps') -or
             [IO.Path]::GetFileName($root) -cnotmatch '^clc-probe-[a-f0-9]{10}$') { throw 'Unexpected native fixture cleanup path.' }
         if ([IO.Directory]::Exists($root)) { Remove-Item -LiteralPath $root -Recurse -Force }
     }

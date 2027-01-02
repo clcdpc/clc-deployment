@@ -1,16 +1,18 @@
 # Move a managed IIS application to standard ProgramData
 
-**One application, one server, one maintenance window.** Select the toolkit by reviewed pin. Older pins keep using `<CommonApplicationData>\clc-<application-id>`. This revision uses only `<CommonApplicationData>\clc\<application-id>`. The ID is literal. Different IDs can stay on different pins on one server. Never allow both layouts for one ID. Keep DEV and Production on separate servers.
+**One application, one server, one maintenance window.** Select the toolkit by reviewed pin. Flat pins use `<CommonApplicationData>\clc-<application-id>`. Beta.25 through beta.27 use `<CommonApplicationData>\clc\<application-id>`. This revision uses only `<CommonApplicationData>\clc-apps\<application-id>`. The ID is literal. Different IDs can stay on different pins on one server. Never allow both layouts for one ID. Keep DEV and Production on separate servers.
 
 | Installation | Route |
 | --- | --- |
 | Fresh | Follow [setup](setup-guide.md) with a standard-compatible consumer. Preview and Initialize create no legacy installation. |
-| Initialized without a release | Keep the stopped pool, site and records. Move them below, finish credentials and HTTPS commissioning, Validate and deploy the first standard release. |
-| Previously deployed | Preserve the current receipt and every attempt. Prepare a compatible upgrade and a rollback plan before moving. Do this even for pilots such as SSRS Web and Favorite Authors. |
+| Flat, initialized without a release | Keep the stopped pool, site and records. Move them below, finish credentials and HTTPS commissioning, Validate and deploy the first standard release. |
+| Flat, previously deployed | Preserve the current receipt and every attempt. Prepare a compatible upgrade and a rollback plan before moving. Do this even for pilots such as SSRS Web and Favorite Authors. |
 | Missing, foreign, partial or obsolete records | Preserve the evidence and investigate ownership with the original pin. Do not initialize or adopt to bypass a failed move. |
 | CLC API | Stop here and use the [identity plan](#clc-api). |
 
-A beta.25 or beta.26 installation already on the standard layout needs only the [toolkit pin upgrade](shared-release-orchestration.md#upgrade-a-pin) for beta.27. Retain a supported companion and locks. The package version alone does not establish the installed layout.
+**Check the source before running the mover.** This utility handles flat roots only. Leave unrelated `CLC` trees alone, including their spelling and permissions. Never rename the shared parent or infer ownership from a matching directory name. The old flat ID `apps` collides with the new parent and requires a separate storage plan.
+
+For an existing beta.25–27 nested installation keep its pins and records together. Do not use this mover, switch pins alone or initialize a second host over it. Plan a separate application-specific cutover with protected backups, identity and receipt continuity, verified paths and a rehearsed rollback before switching any writer. When no managed host exists, commission fresh with matching releases after checking the intended namespace and IIS resources.
 
 ## Prepare the change
 
@@ -76,6 +78,6 @@ Rollback restores the flat path, original host bytes and IIS physical path. Addi
 
 ## CLC API
 
-Keep `api`, `api-dev`, `api-production`, the flat `clc-api` root and their pins together. Do not run this utility for the identity change. Moving `api` unchanged would produce `clc\api`. Commissioning `clc-api` on an old pin would produce `clc-clc-api`.
+Keep `api`, `api-dev`, `api-production`, the flat `clc-api` root and their pins together. Do not run this utility for the identity change. Moving `api` unchanged would produce `clc-apps\api`. Commissioning `clc-api` on an old pin would produce `clc-clc-api`.
 
-Plan a separate reviewed transition to `clc-api` and `clc\clc-api`. Coordinate consumer identity, assembly and release metadata, validator, readiness, authenticated producer and pinned callers, GitHub policies and environments, IIS resource names, runtime accounts, data and key protection. Rehearse on isolated storage. Freeze the old routes and retain all old receipts unchanged. Provision the new identity explicitly with its own records and authorized first release, migrate approved persistent data, verify readiness and client continuity, then switch traffic. Keep the old site and bindings recoverable without simultaneous writers or binding conflicts. Reverting requires the old consumer, storage, IIS routing and environment protections together, with reconciliation of intervening writes.
+Plan a separate reviewed transition to `clc-api` and `clc-apps\clc-api`. Coordinate consumer identity, assembly and release metadata, validator, readiness, authenticated producer and pinned callers, GitHub policies and environments, IIS resource names, runtime accounts, data and key protection. Rehearse on isolated storage. Freeze the old routes and retain all old receipts unchanged. Provision the new identity explicitly with its own records and authorized first release, migrate approved persistent data, verify readiness and client continuity, then switch traffic. Keep the old site and bindings recoverable without simultaneous writers or binding conflicts. Reverting requires the old consumer, storage, IIS routing and environment protections together, with reconciliation of intervening writes.

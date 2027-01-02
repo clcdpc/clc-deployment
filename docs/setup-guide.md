@@ -2,7 +2,7 @@
 
 ## Prepare the host
 
-Use this revision for new standard hosts and completed [flat-to-standard migrations](programdata-migration.md). Reserve lowercase `clc` for independent application directories. Verify that no other IIS site serves the shared parent. Never initialize a second root to upgrade a flat host.
+Use this revision for new standard hosts and completed [flat-to-standard migrations](programdata-migration.md). Reserve lowercase `clc-apps` for managed applications. Leave any existing `CLC` directory untouched. Verify that the proposed parent is available or dedicated to this layout. Verify that no other IIS site serves the shared parent. Never initialize a second root to upgrade a flat or previously nested host.
 
 Use Windows Server 2022 x64, stable x64 PowerShell 7.6.6 or later within 7.x, IIS management tools, and the x64 .NET 10 Hosting Bundle. Install IIS before the Hosting Bundle and repair the bundle if installation order differed. Add Application Initialization when requested by the site's settings. Confirm the native x64 host lists stable 10.0.x releases of Microsoft.NETCore.App and Microsoft.AspNetCore.App with `dotnet --list-runtimes`. Check the AspNetCoreModuleV2 registration and the installed x64 module (file major 20). [Hosting Bundle setup](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/iis/hosting-bundle?view=aspnetcore-10.0)
 
@@ -52,7 +52,7 @@ Initialize-ClcDeploymentHost -Operation Initialize @hostInputs
 
 For GitHub commissioning, dispatch **Preview** from `master` under the [repository protection policy](github-setup.md#private-repository-compatibility) using the [commissioning workflow](shared-release-orchestration.md#host-commissioning). Verify routing and the planned target. For `AlreadyInitialized`, keep the records and [check the planned bindings](#enable-https-on-a-managed-host). Run **Initialize** for a new namespace with unused site and pool names or for [explicit adoption](#adopt-an-existing-host). If initialization stops partway, preserve the scaffold and original findings. Have the host owner reconcile the resources independently before retrying.
 
-The toolkit creates one native ProgramData root `clc\<application-id>` with `Application`, `Config`, `Keys`, `Logs`, `Inbox`, and `Deployment`. The new pool and any bound site are stopped with automatic startup disabled. Verify these states before provisioning. Inspect both hostname bindings in IIS Manager, including SNI on 443. If the summary reports **Deferred** for the certificate, [provision it manually](#provision-a-deferred-certificate). Use the [recommended ACLs](contracts.md#runtime-access-policy) when granting or maintaining runtime access.
+The toolkit creates one native ProgramData root `clc-apps\<application-id>` with `Application`, `Config`, `Keys`, `Logs`, `Inbox`, and `Deployment`. The new pool and any bound site are stopped with automatic startup disabled. Verify these states before provisioning. Inspect both hostname bindings in IIS Manager, including SNI on 443. If the summary reports **Deferred** for the certificate, [provision it manually](#provision-a-deferred-certificate). Use the [recommended ACLs](contracts.md#runtime-access-policy) when granting or maintaining runtime access.
 
 ## Enable HTTPS on a managed host
 

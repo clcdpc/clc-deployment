@@ -15,7 +15,7 @@ Use canonical lowercase IDs of at most 64 characters. The `RuntimeEnvironment` i
 
 ## Storage identity
 
-The trusted machine ProfileList value selects CommonApplicationData. The only standard namespace is `<CommonApplicationData>\clc\<application-id>`. Use the validated ID unchanged, including any `clc-` prefix. Windows reserved device names cannot serve as directory components. Application overrides, environment variables and release metadata cannot choose an elevated root. If writing a new package under ProgramData, supply an explicit path inside a standard application namespace. Prefer a separate build workspace.
+The trusted machine ProfileList value selects CommonApplicationData. The only standard namespace is `<CommonApplicationData>\clc-apps\<application-id>`. Use the validated ID unchanged, including any `clc-` prefix. Windows reserved device names cannot serve as directory components. Application overrides, environment variables and release metadata cannot choose an elevated root. If writing a new package under ProgramData, supply an explicit path inside a standard application namespace. Prefer a separate build workspace.
 
 | Relative path | Responsibility |
 | --- | --- |
@@ -26,7 +26,7 @@ The trusted machine ProfileList value selects CommonApplicationData. The only st
 | `Inbox\` | Operator transfer storage |
 | `Keys\`, `Logs\` and application-owned data | Persistent resources, including independent `Logs\Worker\` |
 
-An existing `clc-<application-id>` entry blocks standard operations for that ID. Keep the previous pin or use the [checkout migration utility](programdata-migration.md). No fallback, dual writes or automatic adoption. Host v3 records the absolute Application path. State and historical receipts are layout independent.
+An existing `clc-<application-id>` entry blocks standard operations for that ID. Keep the previous pin or use the [checkout migration utility](programdata-migration.md) for eligible flat installations. For ID `apps` the old flat path is the shared parent itself. A fresh `clc-apps\apps` is supported. Parent-level host or state records block commissioning. Never move a flat `apps` tree into itself. No fallback, dual writes or automatic adoption. Host v3 records the absolute Application path. State and historical receipts are layout independent.
 
 ## Host initialization
 

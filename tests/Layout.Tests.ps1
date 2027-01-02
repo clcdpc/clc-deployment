@@ -13,7 +13,7 @@ BeforeAll {
                 [Security.Principal.SecurityIdentifier]::new($grant[0]),$grant[1],$grant[2],$grant[3],'Allow'))
         }
         Set-Acl $Data $acl
-        $parent=[IO.Directory]::CreateDirectory("$Data\clc")
+        $parent=[IO.Directory]::CreateDirectory("$Data\clc-apps")
         if (Invoke-TestPrivate Test-ClcAdministratorToken) {
             $owner=Get-Acl $parent.FullName
             $owner.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
@@ -55,14 +55,14 @@ Describe 'Machine storage on NTFS' {
     }
 
     It 'keeps the canonical ID and distinguishes a flat root even without records' {
-        $layout.root | Should -BeExactly "$data\clc\clc-api"
-        $layout.config | Should -BeExactly "$data\clc\clc-api\Config\application.json"
+        $layout.root | Should -BeExactly "$data\clc-apps\clc-api"
+        $layout.config | Should -BeExactly "$data\clc-apps\clc-api\Config\application.json"
         $flat.root | Should -BeExactly "$data\clc-clc-api"
         $null=[IO.Directory]::CreateDirectory("$data\clc-other")
-        $null=[IO.Directory]::CreateDirectory("$data\clc\other")
+        $null=[IO.Directory]::CreateDirectory("$data\clc-apps\other")
         Invoke-TestPrivate Assert-ClcStandardLayout @($layout)
-        Invoke-TestPrivate Assert-ClcProtectedPath @("$data\clc\clc-api\Inbox\publish.zip")
-        foreach ($path in "$data\clc\publish.zip","$data\clc-clc-api\publish.zip") {
+        Invoke-TestPrivate Assert-ClcProtectedPath @("$data\clc-apps\clc-api\Inbox\publish.zip")
+        foreach ($path in "$data\clc\clc-api\Inbox\publish.zip","$data\clc-apps\publish.zip","$data\clc-clc-api\publish.zip") {
             { Invoke-TestPrivate Assert-ClcProtectedPath @($path) } | Should -Throw -ErrorId 'Clc.UnsafePath*'
         }
         $null=[IO.Directory]::CreateDirectory($flat.root)
@@ -74,10 +74,25 @@ Describe 'Machine storage on NTFS' {
         $layout.root | Should -Not -Exist
     }
 
+    It 'keeps the shared parent distinct from a legacy flat apps installation' {
+        { Get-FlatLayout apps } | Should -Throw -ErrorId 'Clc.ExistingResources*'
+        $nested=Invoke-TestPrivate Get-ClcHostLayout @('apps')
+        $null=[IO.Directory]::CreateDirectory($layout.parent)
+        Invoke-TestPrivate Assert-ClcStandardLayout @($nested)
+        $nested.root | Should -BeExactly "$data\clc-apps\apps"
+        $records=[IO.Directory]::CreateDirectory("$data\clc-apps\Deployment")
+        foreach ($file in 'host.json','state.json') {
+            [IO.File]::WriteAllText("$records\$file",'preserve')
+            { Invoke-TestPrivate Assert-ClcStandardLayout @($layout) } | Should -Throw -ErrorId 'Clc.ExistingResources*'
+            [IO.File]::ReadAllText("$records\$file") | Should -BeExactly 'preserve'
+            [IO.File]::Delete("$records\$file")
+        }
+    }
+
     It 'rejects persistent redirects to a sibling without traversing it' {
         $null=[IO.Directory]::CreateDirectory($layout.application)
         $null=[IO.Directory]::CreateDirectory($layout.deployment)
-        $sibling=[IO.Directory]::CreateDirectory("$data\clc\example\Keys")
+        $sibling=[IO.Directory]::CreateDirectory("$data\clc-apps\example\Keys")
         $null=New-Item -ItemType Junction -Path $layout.keys -Target $sibling.FullName
         try { { Invoke-TestPrivate Assert-ClcPersistentIsolation @($layout) } | Should -Throw -ErrorId 'Clc.UnsafePath*' }
         finally { [IO.Directory]::Delete($layout.keys) }
@@ -87,12 +102,12 @@ Describe 'Machine storage on NTFS' {
         $null=New-Item -ItemType Junction -Path $layout.parent -Target $TestDrive
         try { { Invoke-TestPrivate Assert-ClcStandardLayout @($layout) } | Should -Throw -ErrorId 'Clc.UnsafePath*' }
         finally { [IO.Directory]::Delete($layout.parent) }
-        $null=[IO.Directory]::CreateDirectory("$data\CLC")
+        $null=[IO.Directory]::CreateDirectory("$data\CLC-APPS")
         { Invoke-TestPrivate Assert-ClcStandardLayout @($layout) } | Should -Throw -ErrorId 'Clc.UnsafePath*'
     }
 
     It 'adds only noninheriting metadata and traversal rights and retains unrelated grants, owner, deny and inheritance' {
-        $sibling=[IO.Directory]::CreateDirectory("$data\clc\other").FullName
+        $sibling=[IO.Directory]::CreateDirectory("$data\clc-apps\other").FullName
         Add-TestAccess $layout.parent $sid Delete Deny
         Add-TestAccess $layout.parent $sid Traverse
         $before=Get-TestSecurity $layout.parent
@@ -144,6 +159,9 @@ Describe 'Machine storage on NTFS' {
     }
 
     It 'commissions clc-api beside the original api and migrates an undeployed flat target with three unrelated children' {
+        $unrelated=[IO.Directory]::CreateDirectory("$data\CLC")
+        [IO.File]::WriteAllText("$unrelated\keep.txt",'unrelated')
+        $unrelatedAcl=Get-TestSecurity $unrelated.FullName
         New-TestSharedParent $data
         $parent=Get-Acl $layout.parent
         $parent.AreAccessRulesProtected | Should -BeFalse
@@ -232,6 +250,9 @@ Describe 'Machine storage on NTFS' {
         (& $move @migration -Operation Apply -MaintenanceConfirmed).status | Should -Be Migrated
         (Get-TestSecurity $new.root) | Should -BeExactly $migrated
         (Get-TestSecurity $layout.parent) | Should -BeExactly $provisioned
+        (Get-TestSecurity $unrelated.FullName) | Should -BeExactly $unrelatedAcl
+        [IO.File]::ReadAllText("$unrelated\keep.txt") | Should -BeExactly 'unrelated'
+        [IO.Directory]::GetFileSystemEntries($unrelated.FullName).Count | Should -Be 1
         $records.Remove($old.root)
         foreach ($path in $records.Keys) { (Get-TestTreeHashes $path) | Should -BeExactly $records[$path] }
         foreach ($path in $saved.Keys) { (Get-Acl $path).Sddl | Should -BeExactly $saved[$path] }
@@ -252,7 +273,7 @@ Describe 'Explicit migration with real NTFS and simulated IIS' {
         $layout=Invoke-TestPrivate Get-ClcHostLayout @('probe')
         $flat=Get-FlatLayout probe
         New-TestSharedParent $data
-        $sibling="$data\clc\one"
+        $sibling="$data\clc-apps\one"
         $other=(Get-Acl $sibling).Sddl
         $backup=Join-Path (Split-Path $data) 'backup'
         $inputs=@{ApplicationId='probe';TargetId='probe-dev';ExpectedRuntimeAccount='test';BackupRoot=$backup}

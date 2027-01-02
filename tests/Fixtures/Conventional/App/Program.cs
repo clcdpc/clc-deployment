@@ -10,7 +10,7 @@ var metadata = Assembly.GetExecutingAssembly().GetCustomAttributes<AssemblyMetad
     .ToDictionary(attribute => attribute.Key, attribute => attribute.Value, StringComparer.Ordinal);
 var applicationId = metadata["Clc.ApplicationId"];
 var configurationPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-    "clc", applicationId, "Config", "application.json");
+    "clc-apps", applicationId, "Config", "application.json");
 
 if (args is ["--validate-deployment", "--configuration-path", var path, "--environment", var environment])
 {

@@ -1,8 +1,8 @@
 # Toolkit and companion releases
 
-## Preparing v0.1.0-beta.27
+## Preparing v0.1.0-beta.28
 
-This is the first **toolkit-only candidate**. It keeps beta.26 administrator-managed permissions, the lowercase ProgramData layout, host v3, state v2 and the existing deployment and recovery operations. No companion beta.27 is needed. Use the full commit from the eventual protected release for the [pin-only consumer upgrade](shared-release-orchestration.md#upgrade-a-pin). Do not use a candidate or predict the merge SHA.
+This **toolkit-only candidate** moves the standard parent to `clc-apps`. It retains administrator-managed permissions, host v3, state v2 and the existing companion compatibility set. No companion publication is required. Coordinate the [consumer update](shared-release-orchestration.md#upgrade-a-pin) with a compatible configuration package. Use the full release commit after publication.
 
 | Published companion | Reviewed source in clcdpc/clc-deployment | Package evidence |
 | --- | --- | --- |
@@ -25,7 +25,7 @@ The [release plan](../tools/release-plan.json) approves one component and one ex
 
 | Plan | Protected tag | GitHub assets in addition to `release-manifest.json` |
 | --- | --- | --- |
-| `{"component":"toolkit","version":"0.1.0-beta.27"}` | `v0.1.0-beta.27` | `Clc.Deployment-0.1.0-beta.27.zip` |
+| `{"component":"toolkit","version":"0.1.0-beta.28"}` | `v0.1.0-beta.28` | `Clc.Deployment-0.1.0-beta.28.zip` |
 | `{"component":"companion","version":"1.2.3"}` (example) | `v-companion-1.2.3` | `Clc.Deployment.AspNetCore.1.2.3.nupkg` |
 
 Use three numeric components within System.Version bounds, optionally with dot-separated SemVer prerelease identifiers. No leading zeroes on numeric components, build metadata or floating versions. Leave `VERSION` and the source module manifest at the untagged development fallback. The ZIP builder stamps only the output module. A Git checkout records its source module version and exact commit. The .NET development default is `0.0.0-local`. Only the companion route packs a publishable package from the approved version and tag commit.

@@ -7,8 +7,11 @@ function Get-ClcHostLayout {
     param([string] $ApplicationId,[switch] $Flat)
     Assert-ClcId $ApplicationId
     $programData=Get-ClcProgramDataRoot
-    $parent=[IO.Path]::Combine($programData,'clc')
+    $parent=[IO.Path]::Combine($programData,'clc-apps')
     $legacy=[IO.Path]::Combine($programData,'clc-'+$ApplicationId)
+    if ($Flat -and $legacy -eq $parent) {
+        Stop-ClcError Clc.ExistingResources 'The flat apps root is the shared parent. Preserve it for a separate cutover.'
+    }
     $root=if ($Flat) { $legacy } else { [IO.Path]::Combine($parent,$ApplicationId) }
     Assert-ClcPathSpelling $root
     $deployment=[IO.Path]::Combine($root,'Deployment')
@@ -29,12 +32,25 @@ function Assert-ClcNamespaceDirectory {
 
 function Assert-ClcStandardLayout {
     param($Layout)
-    if (Test-ClcStorageEntry $Layout.legacy) {
+    if ($Layout.legacy -ne $Layout.parent -and (Test-ClcStorageEntry $Layout.legacy)) {
         Stop-ClcError Clc.ExistingResources 'Flat storage exists for this ID. Keep the matching old toolkit pin or complete the explicit ProgramData migration. Never initialize over it.'
     }
-    Assert-ClcNamespaceDirectory $Layout.parent
+    Assert-ClcSharedParent $Layout.parent
     if (Test-ClcStorageEntry $Layout.parent) {
         Assert-ClcNamespaceDirectory $Layout.root
+    }
+}
+
+function Assert-ClcSharedParent {
+    param([string] $Path)
+    Assert-ClcNamespaceDirectory $Path
+    # A flat application named apps would have owned clc-apps itself.
+    $records=[IO.Path]::Combine($Path,'Deployment')
+    if (Test-ClcStorageEntry $records) {
+        Assert-ClcStoragePath $records -Directory
+        if ((Test-ClcStorageEntry "$records\host.json") -or (Test-ClcStorageEntry "$records\state.json")) {
+            Stop-ClcError Clc.ExistingResources 'Deployment records at the shared parent indicate a flat installation. Preserve it for a separate cutover.'
+        }
     }
 }
 
