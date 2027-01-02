@@ -159,10 +159,11 @@ Describe 'Machine storage on NTFS' {
     }
 
     It 'commissions clc-api beside the original api and migrates an undeployed flat target with three unrelated children' {
+        # Set up inheritable ProgramData permissions before capturing the sibling's ACL.
+        New-TestSharedParent $data
         $unrelated=[IO.Directory]::CreateDirectory("$data\CLC")
         [IO.File]::WriteAllText("$unrelated\keep.txt",'unrelated')
         $unrelatedAcl=Get-TestSecurity $unrelated.FullName
-        New-TestSharedParent $data
         $parent=Get-Acl $layout.parent
         $parent.AreAccessRulesProtected | Should -BeFalse
         $inherited=$parent.GetAccessRules($false,$true,[Security.Principal.SecurityIdentifier])
